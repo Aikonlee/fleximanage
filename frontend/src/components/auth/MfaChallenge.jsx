@@ -2,9 +2,22 @@ import React, { useEffect, useState } from 'react';
 import { Alert, Button, Form } from 'react-bootstrap';
 import api from '../../services/api';
 import { decodeJwtPayload } from '../../auth/permissions';
-import { setSessionToken } from '../../auth/session';
+import { setSessionTokens } from '../../auth/session';
 
-export default function MfaChallenge({ loginToken, onAuthenticated, onCancel }) {
+const isReauthRequired = (reason) => (
+  reason?.response?.data?.code === 'REAUTH_REQUIRED' ||
+  (reason?.response?.status === 403 &&
+    /recent reauthentication required/i.test(reason?.response?.data?.error || ''))
+);
+
+export default function MfaChallenge({
+  loginToken,
+  onAuthenticated,
+  onCancel,
+  onReauthRequired,
+  expectedUserId,
+  expectedUsername
+}) {
   const [methods, setMethods] = useState(null);
   const [setupUri, setSetupUri] = useState('');
   const [method, setMethod] = useState('authenticator');
@@ -23,11 +36,19 @@ export default function MfaChallenge({ loginToken, onAuthenticated, onCancel }) 
         const result = await api.get('/users/mfa/getMfaConfigUri', options);
         if (active) setSetupUri(result.data.configUri);
       }
-    }).catch(reason => { if (active) setError(reason.response?.data?.error || 'Unable to load two-factor authentication.'); });
+    }).catch(reason => {
+      if (!active) return;
+      const msg = reason.response?.data?.error || 'Unable to load two-factor authentication.';
+      if (isReauthRequired(reason) && onReauthRequired) {
+        onReauthRequired(msg);
+        return;
+      }
+      setError(msg);
+    });
     const expires = decodeJwtPayload(loginToken)?.exp;
     const timer = expires ? setTimeout(() => { if (active) setExpired(true); }, Math.max(0, expires * 1000 - Date.now())) : null;
     return () => { active = false; clearTimeout(timer); };
-  }, [loginToken]);
+  }, [loginToken, onReauthRequired]);
   const verify = async event => {
     event.preventDefault(); setBusy(true); setError('');
     try {
@@ -35,10 +56,26 @@ export default function MfaChallenge({ loginToken, onAuthenticated, onCancel }) 
       const response = await api.post(`/users/mfa/${recovery ? 'verifyRecoveryCode' : 'verify'}`,
         recovery ? { recoveryCode: code.trim() } : { token: code.trim() }, { headers, authFlow: true });
       const token = response.headers['refresh-jwt'];
-      if (!token || decodeJwtPayload(token)?.type === 'login' || decodeJwtPayload(token)?.mfaVerified !== true) throw new Error('No authenticated session returned');
-      setSessionToken(token); onAuthenticated();
+      const refreshToken = response.headers['refresh-token'];
+      const tokenPayload = decodeJwtPayload(token);
+      if (!token || !refreshToken || tokenPayload?.type === 'login' || tokenPayload?.mfaVerified !== true) {
+        throw new Error('No authenticated session returned');
+      }
+      if (expectedUserId && String(tokenPayload?._id || '') !== String(expectedUserId)) {
+        throw new Error('Authenticated account does not match the current session');
+      }
+      if (expectedUsername && tokenPayload?.username &&
+        tokenPayload.username.toLowerCase() !== expectedUsername.toLowerCase()) {
+        throw new Error('Authenticated account does not match the current session');
+      }
+      setSessionTokens(token, refreshToken); onAuthenticated();
     } catch (reason) {
-      setError(reason.response?.data?.error || reason.message || 'Verification failed');
+      const msg = reason.response?.data?.error || reason.message || 'Verification failed';
+      if (isReauthRequired(reason) && onReauthRequired) {
+        onReauthRequired(msg);
+        return;
+      }
+      setError(msg);
     } finally { setBusy(false); }
   };
   let secret = '';

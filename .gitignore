@@ -1,20 +1,49 @@
-# Logs and temporary files
+# Logs, PIDs, and temporary files
 *.log
+*.pid
 *.tmp
 *.swp
 *.swo
-logs/
-tmp/
+*.bak
+*.backup
+*.orig
+*.rej
+*~
+/logs/
+/backend/logs/
+/tmp/
+/backend/tmp/
 
-# Archives and builds
+# Dependencies and local caches
+node_modules
+.npm/
+.cache/
+.eslintcache
+.vite/
+.vitest/
+/backend/public_backup/
+
+# Archives, builds, coverage, and generated outputs
 *.tar.gz
 *.tgz
-build
-coverage/
-dist/
-
-# Dependencies
-node_modules/
+/build/
+/frontend/build/
+/dist/
+/backend/dist/
+/frontend/dist/
+/coverage/
+/backend/coverage/
+/frontend/coverage/
+/backend/public/
+/debian/fleximanage
+/backend/audit-*.json
+/frontend/audit-*.json
+/playwright-report/
+/test-results/
+/frontend/playwright-report/
+/frontend/test-results/
+/frontend/e2e/fixture-state.json*
+/frontend/e2e/results.json
 
 # Operating System
 .DS_Store
@@ -26,35 +55,23 @@ Thumbs.db
 *.sublime-project
 *.sublime-workspace
 
-# Certificates and keys
+# Certificates, private keys, and runtime TLS directories
 *.pem
 *.key
 *.crt
 *.csr
-backend/bin/cert.*/
-cert.*/
+*.p12
+*.pfx
+/backend/bin/tls/
+/backend/bin/cert.*/
+/cert.*/
 
-# Environment and configuration
+# Environment and local configuration
 .env
-.env.local
-.env.*.local
-backend/.env
+.env.*
+!.env.example
 
-# Build artifacts and generated files
-backend/public/
-debian/fleximanage
-
-# Backend temporary files
-backend/tmp/openvpn_pki*
-backend/logs/
-
-# Frontend build artifacts
-frontend/build/
-
-# myself readme
-docs/
-scripts/
-# Frontend CI cache and local integration credentials/results
-frontend/.npm/
-frontend/e2e/fixture-state.json*
-frontend/e2e/results.json
+# Internal operator artifacts (kept locally, not tracked in public tip)
+/audits/
+/sbom/
+/security-fixes.patch

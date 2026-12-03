@@ -1,11 +1,173 @@
 /**
  * This module sends info to web hooks
  */
+const dns = require('dns');
+const http = require('http');
+const https = require('https');
+const net = require('net');
 const fetch = require('fetch-with-proxy').default;
 const logger = require('../logging/logging')({
   module: module.filename,
   type: 'req'
 });
+
+const blockedWebhookTargets = new net.BlockList();
+blockedWebhookTargets.addSubnet('0.0.0.0', 8, 'ipv4');
+blockedWebhookTargets.addSubnet('127.0.0.0', 8, 'ipv4');
+blockedWebhookTargets.addSubnet('10.0.0.0', 8, 'ipv4');
+blockedWebhookTargets.addSubnet('100.64.0.0', 10, 'ipv4');
+blockedWebhookTargets.addSubnet('172.16.0.0', 12, 'ipv4');
+blockedWebhookTargets.addSubnet('192.168.0.0', 16, 'ipv4');
+blockedWebhookTargets.addSubnet('169.254.0.0', 16, 'ipv4');
+blockedWebhookTargets.addAddress('::1', 'ipv6');
+blockedWebhookTargets.addSubnet('fc00::', 7, 'ipv6');
+blockedWebhookTargets.addSubnet('fe80::', 10, 'ipv6');
+
+const WEBHOOK_TARGET_ERROR =
+  'Webhook URL must not target a loopback, link-local, or private network address';
+const WEBHOOK_TIMEOUT_MS = 5000;
+const WEBHOOK_MAX_RESPONSE_BYTES = 1024 * 1024; // 1MB response body cap
+
+/**
+ * Host or address portion of a webhook URL, hostname, or IP literal.
+ * @param {string} value URL or hostname
+ * @return {string} normalized host, or an empty string when it cannot be read
+ */
+function webhookHost (value) {
+  if (value === null || value === undefined) return '';
+  let host = String(value).trim().toLowerCase();
+  if (!host) return '';
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname;
+    } catch (err) {
+      return '';
+    }
+  }
+  if (host.startsWith('[') && host.includes(']')) {
+    host = host.slice(1, host.indexOf(']'));
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(host)) {
+    host = host.slice(0, host.lastIndexOf(':'));
+  }
+  const zone = host.indexOf('%');
+  if (zone !== -1) host = host.slice(0, zone);
+  while (host.endsWith('.')) host = host.slice(0, -1);
+  return host;
+}
+
+/**
+ * True when the webhook URL or hostname is a blocked destination.
+ * Literal addresses are rejected here. Names are resolved in sendToWebHook.
+ * @param {string} urlOrHostname webhook URL, hostname, or IP
+ * @return {boolean} true when the destination must be rejected
+ */
+/**
+ * IPv4-mapped IPv6 literals (::ffff:a.b.c.d) are judged as IPv4.
+ * @param {string} host normalized hostname or address
+ * @return {{address: string, family: 'ipv4'|'ipv6'}|null}
+ */
+function addressForBlockCheck (host) {
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice('::ffff:'.length);
+    if (net.isIP(mapped) === 4) return { address: mapped, family: 'ipv4' };
+  }
+  const family = net.isIP(host);
+  if (family === 4) return { address: host, family: 'ipv4' };
+  if (family === 6) return { address: host, family: 'ipv6' };
+  return null;
+}
+
+function isBlockedWebhookTarget (urlOrHostname) {
+  const host = webhookHost(urlOrHostname);
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  const parsed = addressForBlockCheck(host);
+  if (!parsed) return false;
+  try {
+    return blockedWebhookTargets.check(parsed.address, parsed.family);
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * DNS lookup that always returns the address already accepted by the guard.
+ * @param {string} address validated IP
+ * @return {Function} lookup(hostname, options, callback)
+ */
+function lookupPinnedTo (address) {
+  const family = net.isIP(address) === 6 ? 6 : 4;
+  return (hostname, options, callback) => {
+    if (typeof options === 'function') {
+      callback = options;
+      options = {};
+    }
+    if (options && options.all) {
+      callback(null, [{ address, family }]);
+      return;
+    }
+    callback(null, address, family);
+  };
+}
+
+function agentPinnedTo (url, address) {
+  const Agent = String(url).startsWith('https:') ? https.Agent : http.Agent;
+  return new Agent({ lookup: lookupPinnedTo(address) });
+}
+
+function forbiddenWebhookError (detail) {
+  const error = new Error(detail ? `${WEBHOOK_TARGET_ERROR}: ${detail}` : WEBHOOK_TARGET_ERROR);
+  error.code = 'WEBHOOK_TARGET_FORBIDDEN';
+  return error;
+}
+
+/**
+ * Reject loopback, link-local (including cloud metadata), and RFC1918 targets
+ * before any outbound request. Hostnames are resolved with dns.promises.lookup.
+ * @param {string} url destination passed to sendToWebHook
+ * @return {Promise<string|null>} address to pin into the fetch lookup, or null for an IP literal
+ */
+async function assertWebhookTargetAllowed (url) {
+  if (isBlockedWebhookTarget(url)) {
+    throw forbiddenWebhookError(webhookHost(url) || url);
+  }
+
+  let parsedUrl;
+  let host;
+  try {
+    parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error('Unsupported protocol');
+    }
+    host = webhookHost(parsedUrl.href);
+  } catch (err) {
+    const error = new Error('Invalid webhook URL');
+    error.code = 'WEBHOOK_TARGET_FORBIDDEN';
+    throw error;
+  }
+  if (!host || net.isIP(host)) return null;
+
+  let records;
+  try {
+    records = await dns.promises.lookup(host, { all: true, verbatim: true });
+  } catch (err) {
+    const error = new Error(`Webhook target "${host}" could not be resolved`);
+    error.code = 'WEBHOOK_TARGET_UNRESOLVED';
+    throw error;
+  }
+
+  const list = Array.isArray(records) ? records : [records];
+  let pinned = null;
+  for (const record of list) {
+    const address = typeof record === 'string' ? record : record && record.address;
+    if (!address) continue;
+    if (isBlockedWebhookTarget(address)) {
+      throw forbiddenWebhookError(`${host} resolves to ${address}`);
+    }
+    if (!pinned) pinned = address;
+  }
+  return pinned;
+}
 
 class WebHooks {
   constructor () {
@@ -25,6 +187,23 @@ class WebHooks {
   async sendToWebHook (url, message, secret = null, msgTitle = null) {
     // For an empty url (development), return true
     if (url === '') return Promise.resolve(true);
+    let pinnedAddress = null;
+    try {
+      pinnedAddress = await assertWebhookTargetAllowed(url);
+    } catch (error) {
+      // Configuration-time checks stay strict. A delivery that cannot resolve
+      // the name is a background failure: log it and skip the request.
+      if (error.code === 'WEBHOOK_TARGET_UNRESOLVED') {
+        logger.error('Webhook delivery skipped because the target domain did not resolve', {
+          params: { url, error: error.message }
+        });
+        return false;
+      }
+      logger.error('Rejected webhook target', {
+        params: { url, error: error.message }
+      });
+      throw error;
+    }
     let messageObject;
 
     // Check if the URL belongs to Slack or MS Teams
@@ -57,7 +236,7 @@ class WebHooks {
       messageObject = message;
     }
 
-    messageObject = { ...messageObject, ...(secret && { secret: secret }) };
+    messageObject = { ...messageObject, ...(secret && { secret }) };
     const data = JSON.stringify(messageObject);
 
     const headers = {
@@ -66,12 +245,34 @@ class WebHooks {
       'User-Agent': 'flexiWAN webhook plugin'
     };
 
-    return fetch(url, {
+    const fetchOptions = {
       method: 'POST',
-      headers: headers,
-      body: data
-    })
+      headers,
+      body: data,
+      redirect: 'error',
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      size: WEBHOOK_MAX_RESPONSE_BYTES
+    };
+    if (pinnedAddress) fetchOptions.agent = agentPinnedTo(url, pinnedAddress);
+
+    return fetch(url, fetchOptions)
       .then(response => {
+        if (response && response.status >= 300 && response.status < 400) {
+          throw new Error(`Webhook redirect responses are not allowed (HTTP ${response.status})`);
+        }
+        const contentLength = response?.headers && typeof response.headers.get === 'function'
+          ? Number(response.headers.get('content-length'))
+          : NaN;
+        if (Number.isFinite(contentLength) && contentLength > WEBHOOK_MAX_RESPONSE_BYTES) {
+          if (response.body && typeof response.body.destroy === 'function') {
+            response.body.destroy();
+          } else if (response.body && typeof response.body.cancel === 'function') {
+            Promise.resolve(response.body.cancel()).catch(() => {});
+          }
+          throw new Error(
+            `Webhook response exceeds maximum allowed size (${WEBHOOK_MAX_RESPONSE_BYTES} bytes)`
+          );
+        }
         return response.json()
           .then(json => {
             response.message = json;
@@ -100,10 +301,13 @@ class WebHooks {
 }
 
 let webHooksHandler = null;
-module.exports = function (secretKey) {
+function webHooks (secretKey) {
   if (webHooksHandler) return webHooksHandler;
-  else {
-    webHooksHandler = new WebHooks();
-    return webHooksHandler;
-  }
-};
+  webHooksHandler = new WebHooks();
+  return webHooksHandler;
+}
+webHooks.isBlockedWebhookTarget = isBlockedWebhookTarget;
+webHooks.lookupPinnedTo = lookupPinnedTo;
+webHooks.WEBHOOK_TIMEOUT_MS = WEBHOOK_TIMEOUT_MS;
+webHooks.WEBHOOK_MAX_RESPONSE_BYTES = WEBHOOK_MAX_RESPONSE_BYTES;
+module.exports = webHooks;

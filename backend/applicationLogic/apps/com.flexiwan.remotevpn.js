@@ -18,6 +18,7 @@
 const Joi = require('joi');
 const pick = require('lodash/pick');
 const omit = require('lodash/omit');
+const escapeRegExp = require('lodash/escapeRegExp');
 const applications = require('../../models/applications');
 const vpnUniqueUsers = require('../../models/vpnUniqueUsers');
 const organizations = require('../../models/organizations');
@@ -60,7 +61,7 @@ class RemoteVpn extends IApplication {
 
     // check if unique networkId already taken
     const networkId = configurationRequest.networkId;
-    const regex = new RegExp(`\\b${networkId}\\b`, 'i');
+    const regex = new RegExp(`\\b${escapeRegExp(networkId)}\\b`, 'i');
     const existsNetworkId = await applications.findOne(
       {
         _id: { $ne: application._id },
@@ -511,6 +512,21 @@ class RemoteVpn extends IApplication {
     const keysExist = configuration.keys && 1; // "&& 1" to return a boolean, not the keys object.
     const res = omit(configuration, secretFields);
     res.keysExist = keysExist;
+    const domains = res.authentications &&
+      res.authentications.gsuite &&
+      res.authentications.gsuite.domains;
+    if (Array.isArray(domains)) {
+      res.authentications = {
+        ...res.authentications,
+        gsuite: {
+          ...res.authentications.gsuite,
+          domains: domains.map(domain => {
+            if (!domain || typeof domain !== 'object') return domain;
+            return omit(domain, 'privateKey');
+          })
+        }
+      };
+    }
     return res;
   };
 
@@ -553,7 +569,6 @@ const allowedFields = [
 
 const secretFields = [
   'keys'
-  // TODO: what about private key of gsuite service account?
 ];
 const vpnConfigSchema = Joi.object().keys({
   networkId: Joi.string().pattern(/^[A-Za-z0-9]+$/).min(3).max(20)

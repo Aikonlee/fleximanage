@@ -35,6 +35,7 @@ const pick = require('lodash/pick');
 const isEqual = require('lodash/isEqual');
 const uniqBy = require('lodash/uniqBy');
 const keyBy = require('lodash/keyBy');
+const cloneDeep = require('lodash/cloneDeep');
 const logger = require('../logging/logging')({ module: module.filename, type: 'req' });
 const flexibilling = require('../flexibilling');
 const dispatcher = require('../deviceLogic/dispatcher');
@@ -58,7 +59,7 @@ const deviceQueues = require('../utils/deviceQueue')(
 );
 const cidr = require('../utils/cidr');
 const { TypedError, ErrorTypes } = require('../utils/errors');
-const { getMatchFilters } = require('../utils/filterUtils');
+const { getMatchFilters, validateFilters, validateSortField } = require('../utils/filterUtils');
 const TunnelsService = require('./TunnelsService');
 const { pendingTypes, getReason } = require('../deviceLogic/events/eventReasons');
 const {
@@ -76,6 +77,270 @@ const { getAgentBroker } = require('../utils/httpUtils');
 const Joi = require('joi');
 const { getStartEndIp } = require('../utils/networks');
 const errorCodes = require('../errorCodes');
+
+const plainSubdoc = (value) => {
+  if (!value) return {};
+  return typeof value.toObject === 'function' ? value.toObject() : value;
+};
+
+const sanitizeOspf = (ospf) => {
+  const plain = plainSubdoc(ospf);
+  const sanitized = {
+    area: plain.area !== undefined && plain.area !== null ? plain.area : '0',
+    keyId: plain.keyId || '',
+    keyConfigured: Boolean(plain.key)
+  };
+  if (plain.cost !== undefined) {
+    sanitized.cost = plain.cost;
+  }
+  return sanitized;
+};
+
+// Explicit allowlist of non-sensitive device fields permitted in query filters
+// and sortField, inventoried from backend/models/devices.js and lookup/computed
+// fields while excluding credentials, tokens, keys, secrets, passwords, and
+// arbitrary nested configuration objects.
+const DEVICE_FILTER_ALLOWLIST = new Set([
+  '_id',
+  'account',
+  'org',
+  'org._id',
+  'org.name',
+  'org.vxlanPort',
+  'name',
+  'description',
+  'site',
+  'hostname',
+  'defaultRoute',
+  'serial',
+  'machineId',
+  'ipList',
+  'isApproved',
+  'isConnected',
+  'status',
+  'state',
+  'deviceStatus.state',
+  'deviceState',
+  'deviceSpecificRulesEnabled',
+  'labels',
+  'coords',
+  'createdAt',
+  'updatedAt',
+  'distro.version',
+  'distro.codename',
+  'sync.state',
+  'sync.statePrev',
+  'sync.autoSync',
+  'sync.trials',
+  'sync.hash',
+  'versions.agent',
+  'versions.router',
+  'versions.device',
+  'versions.vpp',
+  'versions.frr',
+  'cpuInfo.hwCores',
+  'cpuInfo.grubCores',
+  'cpuInfo.vppCores',
+  'cpuInfo.configuredVppCores',
+  'cpuInfo.powerSaving',
+  'upgradeSchedule._id',
+  'upgradeSchedule.jobQueued',
+  'upgradeSchedule.time',
+  'upgradeSchedule.latestTry',
+  'appIdentification.clients',
+  'appIdentification.lastRequestTime',
+  'appIdentification.lastUpdateTime',
+  'qosTrafficMap.lastRequestTime',
+  'qosTrafficMap.lastUpdateTime',
+  'IKEv2.certificate',
+  'IKEv2.expireTime',
+  'IKEv2.jobQueued',
+  'policies.multilink.policy',
+  'policies.multilink.status',
+  'policies.multilink.requestTime',
+  'policies.multilink.policy._id',
+  'policies.multilink.policy.name',
+  'policies.multilink.policy.description',
+  'policies.firewall.policy',
+  'policies.firewall.status',
+  'policies.firewall.requestTime',
+  'policies.firewall.policy._id',
+  'policies.firewall.policy.name',
+  'policies.firewall.policy.description',
+  'policies.qos.policy',
+  'policies.qos.status',
+  'policies.qos.requestTime',
+  'policies.qos.policy._id',
+  'policies.qos.policy.name',
+  'policies.qos.policy.description',
+  'pathlabels._id',
+  'pathlabels.name',
+  'pathlabels.description',
+  'pathlabels.color',
+  'pathlabels.type',
+  'vrrp._id',
+  'vrrp.name',
+  'vrrp.virtualIp',
+  'interfaces._id',
+  'interfaces.name',
+  'interfaces.type',
+  'interfaces.isAssigned',
+  'interfaces.IPv4',
+  'interfaces.IPv4Mask',
+  'interfaces.IPv6',
+  'interfaces.IPv6Mask',
+  'interfaces.PublicIP',
+  'interfaces.PublicPort',
+  'interfaces.NatType',
+  'interfaces.useStun',
+  'interfaces.useFixedPublicPort',
+  'interfaces.gateway',
+  'interfaces.metric',
+  'interfaces.mtu',
+  'interfaces.MAC',
+  'interfaces.devId',
+  'interfaces.parentDevId',
+  'interfaces.locked',
+  'interfaces.vlanTag',
+  'interfaces.driver',
+  'interfaces.dhcp',
+  'interfaces.dnsServers',
+  'interfaces.dnsDomains',
+  'interfaces.useDhcpDnsServers',
+  'interfaces.routing',
+  'interfaces.pathlabels',
+  'interfaces.monitorInternet',
+  'interfaces.internetAccess',
+  'interfaces.linkStatus',
+  'interfaces.deviceType',
+  'interfaces.bandwidthMbps.tx',
+  'interfaces.bandwidthMbps.rx',
+  'interfaces.qosPolicy',
+  'interfaces.hasIpOnDevice',
+  'interfaces.status',
+  'interfaces.isConnected',
+  'interfaces.createdAt',
+  'interfaces.updatedAt',
+  'interfaces.ospf.area',
+  'interfaces.ospf.cost',
+  'staticroutes._id',
+  'staticroutes.destination',
+  'staticroutes.gateway',
+  'staticroutes.ifname',
+  'staticroutes.metric',
+  'staticroutes.redistributeViaOSPF',
+  'staticroutes.redistributeViaBGP',
+  'staticroutes.onLink',
+  'staticroutes.isPending',
+  'staticroutes.pendingType',
+  'staticroutes.pendingReason',
+  'staticroutes.pendingTime',
+  'staticroutes.conditions.destination',
+  'staticroutes.conditions.type',
+  'staticroutes.conditions.via.devId',
+  'staticroutes.conditions.via.tunnelId',
+  'staticroutes.createdAt',
+  'staticroutes.updatedAt',
+  'dhcp._id',
+  'dhcp.interface',
+  'dhcp.rangeStart',
+  'dhcp.rangeEnd',
+  'dhcp.dns',
+  'dhcp.defaultLeaseTime',
+  'dhcp.maxLeaseTime',
+  'dhcp.status',
+  'dhcp.macAssign.host',
+  'dhcp.macAssign.mac',
+  'dhcp.macAssign.ipv4',
+  'dhcp.macAssign.useHostNameAsDhcpOption',
+  'dhcp.options.option',
+  'dhcp.options.code',
+  'dhcp.options.value',
+  'dhcp.createdAt',
+  'dhcp.updatedAt',
+  'firewall.rules._id',
+  'firewall.rules.description',
+  'firewall.rules.direction',
+  'firewall.rules.inbound',
+  'firewall.rules.internalIP',
+  'firewall.rules.internalPortStart',
+  'firewall.rules.priority',
+  'firewall.rules.enabled',
+  'firewall.rules.action',
+  'firewall.rules.interfaces',
+  'firewall.rules.system',
+  'firewall.rules.reference',
+  'firewall.rules.referenceModel',
+  'firewall.rules.referenceNumber',
+  'firewall.rules.classification.source.ipPort.ip',
+  'firewall.rules.classification.source.ipPort.ports',
+  'firewall.rules.classification.source.trafficId',
+  'firewall.rules.classification.source.lanNat.interface',
+  'firewall.rules.classification.source.lanNat.match',
+  'firewall.rules.classification.source.lanNat.action',
+  'firewall.rules.classification.destination.ipProtoPort.ip',
+  'firewall.rules.classification.destination.ipProtoPort.ports',
+  'firewall.rules.classification.destination.ipProtoPort.protocols',
+  'firewall.rules.classification.destination.ipProtoPort.interface',
+  'firewall.rules.classification.destination.trafficId',
+  'firewall.rules.classification.destination.trafficTags.category',
+  'firewall.rules.classification.destination.trafficTags.serviceClass',
+  'firewall.rules.classification.destination.trafficTags.importance',
+  'firewall.rules.classification.destination.lanNat.match',
+  'firewall.rules.classification.destination.lanNat.action',
+  'ospf.routerId',
+  'ospf.helloInterval',
+  'ospf.deadInterval',
+  'ospf.redistributeBgp',
+  'ospf.custom',
+  'bgp.enable',
+  'bgp.routerId',
+  'bgp.localASN',
+  'bgp.keepaliveInterval',
+  'bgp.holdInterval',
+  'bgp.redistributeOspf',
+  'bgp.custom',
+  'bgp.neighbors._id',
+  'bgp.neighbors.ip',
+  'bgp.neighbors.remoteASN',
+  'bgp.neighbors.inboundFilter',
+  'bgp.neighbors.outboundFilter',
+  'bgp.neighbors.sendCommunity',
+  'bgp.neighbors.multiHop',
+  'bgp.neighbors.custom',
+  'bgp.neighbors.createdAt',
+  'bgp.neighbors.updatedAt',
+  'advancedRouting.custom',
+  'routingFilters._id',
+  'routingFilters.name',
+  'routingFilters.description',
+  'routingFilters.rules._id',
+  'routingFilters.rules.route',
+  'routingFilters.rules.action',
+  'routingFilters.rules.nextHop',
+  'routingFilters.rules.priority',
+  'routingFilters.rules.custom',
+  'edgeLoopbacks._id',
+  'edgeLoopbacks.name',
+  'edgeLoopbacks.ip',
+  'applications.app',
+  'applications.app._id',
+  'applications.identifier',
+  'applications.status',
+  'applications.requestTime',
+  'applications.app.installedVersion',
+  'applications.app.appStoreApp.name',
+  'applications.app.appStoreApp.identifier'
+]);
+
+const sanitizeDeviceOspf = (ospf) => {
+  const plain = plainSubdoc(ospf);
+  const { key, keyConfigured: _ignored, ...rest } = plain;
+  return {
+    ...rest,
+    keyConfigured: Boolean(key)
+  };
+};
 
 class DevicesService {
   /**
@@ -158,7 +423,6 @@ class DevicesService {
       const retDevice = pick(item, [
         'org',
         'description',
-        'deviceToken',
         'machineId',
         'site',
         'hostname',
@@ -187,6 +451,12 @@ class DevicesService {
       retDevice.isConnected = connections.isConnected(retDevice.machineId);
       const deviceStatusObj = deviceStatus.getDeviceStatus(retDevice.machineId);
       retDevice.state = (deviceStatusObj && deviceStatusObj.state) || 'pending';
+      if (retDevice.ospf && typeof retDevice.ospf === 'object') {
+        const plainDeviceOspf = plainSubdoc(retDevice.ospf);
+        if ('key' in plainDeviceOspf) {
+          retDevice.ospf = sanitizeDeviceOspf(plainDeviceOspf);
+        }
+      }
 
       // pick interfaces
       let retInterfaces;
@@ -238,6 +508,9 @@ class DevicesService {
           if (retIf.qosPolicy) {
             retIf.qosPolicy = (retIf.qosPolicy._id ? retIf.qosPolicy._id : retIf.qosPolicy)
               .toString();
+          }
+          if (retIf.ospf !== undefined) {
+            retIf.ospf = sanitizeOspf(retIf.ospf);
           }
           // if device is not connected then internet access status is unknown
           retIf.internetAccess = retDevice.isConnected ? retIf.internetAccess : '';
@@ -328,7 +601,8 @@ class DevicesService {
             retRule._id = retRule._id.toString();
           }
           return retRule;
-        }) : [];
+        })
+        : [];
 
       logger.info('selectDeviceParams before org handling', { params: { deviceId } });
       // "org" can be "populated" or by aggregation "lookup".
@@ -361,7 +635,8 @@ class DevicesService {
           retDevice.upgradeSchedule._id = retDevice.upgradeSchedule._id.toString();
         }
         retDevice.upgradeSchedule.time = (retDevice.upgradeSchedule.time && retDevice.upgradeSchedule.time.toISOString)
-          ? retDevice.upgradeSchedule.time.toISOString() : null;
+          ? retDevice.upgradeSchedule.time.toISOString()
+          : null;
       } else {
         retDevice.upgradeSchedule = { jobQueued: false, _id: null, time: null };
       }
@@ -376,7 +651,8 @@ class DevicesService {
       };
       // Add interface stats to mongoose response
       retDevice.deviceStatus = retDevice.isConnected
-        ? deviceStatus.getDeviceStatus(retDevice.machineId) || {} : {};
+        ? deviceStatus.getDeviceStatus(retDevice.machineId) || {}
+        : {};
 
       logger.info('selectDeviceParams end', { params: { deviceId } });
       return retDevice;
@@ -396,17 +672,25 @@ class DevicesService {
   static async devicesGET (requestParams, { user }, response) {
     const { org, offset, limit, sortField, sortOrder, filters } = requestParams;
     try {
+      let parsedFilters = [];
+      if (filters) {
+        try {
+          parsedFilters = JSON.parse(filters);
+        } catch (parseErr) {
+          throw createError(400, 'Invalid filters parameter');
+        }
+        validateFilters(parsedFilters, DEVICE_FILTER_ALLOWLIST);
+      }
+      if (sortField) {
+        validateSortField(sortField, DEVICE_FILTER_ALLOWLIST);
+      }
+
       const orgList = await getAccessTokenOrgList(user, org, false);
       const updateStatusInDb = (filters && /state|isConnected|sync/.test(filters)) ||
         /state|isConnected|sync/.test(sortField);
       if (updateStatusInDb) {
         // need to update changed statuses from memory to DB
         await statusesInDb.updateDevicesStatuses(orgList);
-      }
-
-      let parsedFilters = [];
-      if (filters) {
-        parsedFilters = JSON.parse(filters);
       }
       const hasFilters = parsedFilters.length > 0;
 
@@ -416,66 +700,68 @@ class DevicesService {
             org: { $in: orgList.map(o => new mongoose.Types.ObjectId(o)) }
           }
         },
-        ...hasFilters ? ([
-          {
-            $lookup: {
-              from: 'multilinkpolicies',
-              localField: 'policies.multilink.policy',
-              foreignField: '_id',
-              as: 'policies.multilink.policy'
-            }
-          },
-          {
-            $unwind: {
-              path: '$policies.multilink.policy',
-              preserveNullAndEmptyArrays: true
-            }
-          },
-          {
-            $lookup: {
-              from: 'firewallpolicies',
-              localField: 'policies.firewall.policy',
-              foreignField: '_id',
-              as: 'policies.firewall.policy'
-            }
-          },
-          {
-            $unwind: {
-              path: '$policies.firewall.policy',
-              preserveNullAndEmptyArrays: true
-            }
-          },
-          {
-            $lookup: {
-              from: 'qospolicies',
-              localField: 'policies.qos.policy',
-              foreignField: '_id',
-              as: 'policies.qos.policy'
-            }
-          },
-          {
-            $unwind: {
-              path: '$policies.qos.policy',
-              preserveNullAndEmptyArrays: true
-            }
-          },
-          {
-            $lookup: {
-              from: 'pathlabels',
-              localField: 'interfaces.pathlabels',
-              foreignField: '_id',
-              as: 'pathlabels'
-            }
-          },
-          {
-            $lookup: {
-              from: 'vrrps',
-              localField: '_id',
-              foreignField: 'devices.device',
-              as: 'vrrp'
-            }
-          }
-        ]) : [],
+        ...hasFilters
+          ? ([
+              {
+                $lookup: {
+                  from: 'multilinkpolicies',
+                  localField: 'policies.multilink.policy',
+                  foreignField: '_id',
+                  as: 'policies.multilink.policy'
+                }
+              },
+              {
+                $unwind: {
+                  path: '$policies.multilink.policy',
+                  preserveNullAndEmptyArrays: true
+                }
+              },
+              {
+                $lookup: {
+                  from: 'firewallpolicies',
+                  localField: 'policies.firewall.policy',
+                  foreignField: '_id',
+                  as: 'policies.firewall.policy'
+                }
+              },
+              {
+                $unwind: {
+                  path: '$policies.firewall.policy',
+                  preserveNullAndEmptyArrays: true
+                }
+              },
+              {
+                $lookup: {
+                  from: 'qospolicies',
+                  localField: 'policies.qos.policy',
+                  foreignField: '_id',
+                  as: 'policies.qos.policy'
+                }
+              },
+              {
+                $unwind: {
+                  path: '$policies.qos.policy',
+                  preserveNullAndEmptyArrays: true
+                }
+              },
+              {
+                $lookup: {
+                  from: 'pathlabels',
+                  localField: 'interfaces.pathlabels',
+                  foreignField: '_id',
+                  as: 'pathlabels'
+                }
+              },
+              {
+                $lookup: {
+                  from: 'vrrps',
+                  localField: '_id',
+                  foreignField: 'devices.device',
+                  as: 'vrrp'
+                }
+              }
+            ])
+          : [],
         {
           $lookup: {
             from: 'organizations',
@@ -595,7 +881,6 @@ class DevicesService {
         const respFields = [
           'org',
           'description',
-          'deviceToken',
           'machineId',
           'site',
           'hostname',
@@ -716,7 +1001,8 @@ class DevicesService {
             // get the actual status from memory if it was not updated in DB
             d.isConnected = connections.isConnected(d.machineId);
             d.deviceStatus = d.isConnected
-              ? deviceStatus.getDeviceStatus(d.machineId) || { state: d.deviceState } : {};
+              ? deviceStatus.getDeviceStatus(d.machineId) || { state: d.deviceState }
+              : {};
             if (d.isConnected) {
               // sync is set to 'unknown' in query for correct filtering if device not connected
               d.sync.state = d.sync.statePrev;
@@ -948,7 +1234,8 @@ class DevicesService {
       }
 
       // Skip items with empty params
-      const configuration = !Array.isArray(deviceConf.message) ? []
+      const configuration = !Array.isArray(deviceConf.message)
+        ? []
         : deviceConf.message.filter(item => item.params);
 
       return Service.successResponse({
@@ -971,7 +1258,7 @@ class DevicesService {
    **/
   static async devicesIdRecoveryInfoGET ({ id, org }, { user }) {
     try {
-      const orgList = await getAccessTokenOrgList(user, org, true);
+      const orgList = await getAccessTokenOrgList(user, org, true, null, '', true);
 
       // Find device for ID
       const deviceObject = await devices.findOne({
@@ -1485,7 +1772,7 @@ class DevicesService {
         } else if (filters && (!Array.isArray(filters) || filters.length === 0)) {
           throw createError(400, 'To delete ALL devices please add filters=\'all\' parameter');
         } else if (filters) {
-          const matchFilters = getMatchFilters(filters);
+          const matchFilters = getMatchFilters(filters, { allowedKeys: DEVICE_FILTER_ALLOWLIST });
           if (matchFilters.length > 0) {
             query.$and = matchFilters;
           } else {
@@ -1688,7 +1975,8 @@ class DevicesService {
    * returns Device
    **/
   static async devicesIdPUT (request, { user, server }, response) {
-    const { id, org, allowOverlapping, ...deviceRequest } = request;
+    const { id, org, allowOverlapping, ...rawDeviceRequest } = request;
+    const MAX_UPDATE_RETRIES = 3;
 
     let sessionCopy;
     let errorData = null;
@@ -1699,67 +1987,119 @@ class DevicesService {
       let updDevice;
 
       let isNeedToReleasePendingTunnels = false;
+      // Hoisted outside mainDBwithTransaction so MongoDB WriteConflict callback retries
+      // and inner __v conflict retries both remember the initial interface snapshot.
+      // Any interface added to the DB after that initial read is carried forward into
+      // deviceRequest.interfaces rather than looking like a client-requested deletion.
+      let initialOrigInterfaceIds = null;
+      let initialOrigInterfaceDevIds = null;
 
       // We set closeSession to false since apply uses documents with the session
       // The session is closed at the end of the API
       sessionCopy = await mongoConns.mainDBwithTransaction(async (session) => {
         orgList = await getAccessTokenOrgList(user, org, true);
-        origDevice = await devices.findOne({
-          _id: id,
-          org: { $in: orgList }
-        })
-          .session(session)
-          .populate('policies.firewall.policy', '_id name rules')
-          .populate('interfaces.pathlabels', '_id name description color type')
-          .populate('org')
-          .populate({
-            path: 'applications.app',
-            populate: {
-              path: 'appStoreApp'
+
+        for (let attempt = 0; attempt <= MAX_UPDATE_RETRIES; attempt++) {
+          const deviceRequest = cloneDeep(rawDeviceRequest);
+          isNeedToReleasePendingTunnels = false;
+          updDevice = null;
+
+          origDevice = await devices.findOne({
+            _id: id,
+            org: { $in: orgList }
+          })
+            .session(session)
+            .populate('policies.firewall.policy', '_id name rules')
+            .populate('interfaces.pathlabels', '_id name description color type')
+            .populate('org')
+            .populate({
+              path: 'applications.app',
+              populate: {
+                path: 'appStoreApp'
+              }
+            });
+
+          if (!origDevice) {
+            throw createError(404, 'Device not found');
+          }
+
+          if (initialOrigInterfaceIds === null) {
+            initialOrigInterfaceIds = new Set(
+              (origDevice.interfaces || [])
+                .filter(i => i && i._id)
+                .map(i => i._id.toString())
+            );
+            initialOrigInterfaceDevIds = new Set(
+              (origDevice.interfaces || [])
+                .filter(i => i && i.devId)
+                .map(i => i.devId)
+            );
+          } else if (Array.isArray(deviceRequest.interfaces)) {
+            // On any retry (transaction WriteConflict or inner __v mismatch), carry
+            // forward every newly discovered interface absent from the initial read
+            // so successive conflicts never drop carried-forward rows.
+            const reqIds = new Set(
+              deviceRequest.interfaces
+                .filter(i => i && i._id)
+                .map(i => i._id.toString())
+            );
+            const reqDevIds = new Set(
+              deviceRequest.interfaces
+                .filter(i => i && i.devId)
+                .map(i => i.devId)
+            );
+            for (const origIfc of origDevice.interfaces) {
+              const origIfcId = origIfc._id ? origIfc._id.toString() : null;
+              const isNewSinceInitialRead =
+                (origIfcId && !initialOrigInterfaceIds.has(origIfcId)) &&
+                (!origIfc.devId || !initialOrigInterfaceDevIds.has(origIfc.devId));
+              if (isNewSinceInitialRead &&
+                !reqIds.has(origIfcId) && (!origIfc.devId || !reqDevIds.has(origIfc.devId))) {
+                const plainNewIfc = typeof origIfc.toObject === 'function'
+                  ? origIfc.toObject({ minimize: false })
+                  : cloneDeep(origIfc);
+                deviceRequest.interfaces.push(plainNewIfc);
+              }
             }
-          });
+          }
+          const majorVersion = getMajorVersion(origDevice?.versions?.agent);
+          const minorVersion = getMinorVersion(origDevice?.versions?.agent);
 
-        if (!origDevice) {
-          throw createError(404, 'Device not found');
-        }
-        const majorVersion = getMajorVersion(origDevice?.versions?.agent);
-        const minorVersion = getMinorVersion(origDevice?.versions?.agent);
+          const orgId = origDevice.org._id;
 
-        const orgId = origDevice.org._id;
+          // Don't allow empty device name
+          // if the 'name' parameter skipped in the request we use the original value
+          if ((!origDevice.name || deviceRequest.hasOwnProperty('name')) && !deviceRequest.name) {
+            throw new Error('Device name must be set');
+          }
 
-        // Don't allow empty device name
-        // if the 'name' parameter skipped in the request we use the original value
-        if ((!origDevice.name || deviceRequest.hasOwnProperty('name')) && !deviceRequest.name) {
-          throw new Error('Device name must be set');
-        }
-
-        // Don't allow any changes if the device is not approved
-        if (!origDevice.isApproved && !deviceRequest.isApproved) {
+          // Don't allow any changes if the device is not approved
+          if (!origDevice.isApproved && !deviceRequest.isApproved) {
           // Exception: name, description, site and isApproved itself may always be
           // submitted. Anything else (interfaces, routing, firewall, etc.) requires
           // the device to be approved first - reject with a clear error instead of
           // silently discarding it, which used to return a false "success" while
           // applying none of the submitted changes.
-          const allowedKeys = ['name', 'description', 'site', 'isApproved'];
-          const rejectedKeys = Object.keys(deviceRequest).filter(key => !allowedKeys.includes(key));
-          if (rejectedKeys.length > 0) {
-            throw createError(400,
+            const allowedKeys = ['name', 'description', 'site', 'isApproved'];
+            const rejectedKeys = Object.keys(deviceRequest).filter(key => !allowedKeys.includes(key));
+            if (rejectedKeys.length > 0) {
+              throw createError(400,
               `Device must be approved before changing: ${rejectedKeys.join(', ')}`
-            );
+              );
+            }
           }
-        }
 
-        // check LAN subnet overlap if updated device is running
-        const devStatus = deviceStatus.getDeviceStatus(origDevice.machineId);
-        const isRunning = (devStatus && devStatus.state && devStatus.state === 'running');
+          // check LAN subnet overlap if updated device is running
+          const devStatus = deviceStatus.getDeviceStatus(origDevice.machineId);
+          const isRunning = (devStatus && devStatus.state && devStatus.state === 'running');
 
-        const origTunnels = await tunnelsModel.find({
-          isActive: true,
-          $or: [{ deviceA: origDevice._id }, { deviceB: origDevice._id }]
-        }).session(session).lean();
+          const origTunnels = await tunnelsModel.find({
+            isActive: true,
+            $or: [{ deviceA: origDevice._id }, { deviceB: origDevice._id }]
+          }).session(session).lean();
 
-        // Make sure interfaces are not deleted, only modified
-        if (Array.isArray(deviceRequest.interfaces)) {
+          // Make sure interfaces are not deleted, only modified
+          if (Array.isArray(deviceRequest.interfaces)) {
           // Guard against losing an interface's devId (its stable hardware bus
           // address, e.g. a PCI/USB address). All the matching logic below keys
           // interfaces by devId, so a client that submits an interface without
@@ -1768,685 +2108,737 @@ class DevicesService {
           // that interface's identity. _id is server-assigned and never
           // changes, so use it to recover a dropped/blanked devId before any
           // devId-keyed matching happens.
-          const origInterfacesById = keyBy(origDevice.interfaces, (ifc) => ifc._id.toString());
-          deviceRequest.interfaces.forEach((updIntf) => {
-            if (!updIntf.devId && updIntf._id) {
-              const matchById = origInterfacesById[updIntf._id.toString()];
-              if (matchById && matchById.devId) {
-                logger.warn('Recovered devId dropped by client for interface update', {
-                  params: { deviceId: origDevice._id, interfaceId: updIntf._id, devId: matchById.devId }
-                });
-                updIntf.devId = matchById.devId;
+            const origInterfacesById = keyBy(origDevice.interfaces, (ifc) => ifc._id.toString());
+            deviceRequest.interfaces.forEach((updIntf) => {
+              if (!updIntf.devId && updIntf._id) {
+                const matchById = origInterfacesById[updIntf._id.toString()];
+                if (matchById && matchById.devId) {
+                  logger.warn('Recovered devId dropped by client for interface update', {
+                    params: { deviceId: origDevice._id, interfaceId: updIntf._id, devId: matchById.devId }
+                  });
+                  updIntf.devId = matchById.devId;
+                }
               }
-            }
-          });
+            });
 
-          const interfacesByDevId = keyBy(deviceRequest.interfaces, 'devId');
+            const interfacesByDevId = keyBy(deviceRequest.interfaces, 'devId');
 
-          // not allowed to assign path labels of a different organization
-          let orgPathLabels = await pathLabelsModel.find({ org: orgId }, '_id')
-            .session(session).lean();
-          orgPathLabels = orgPathLabels.map(pl => pl._id.toString());
-          const notAllowedPathLabels = [];
+            // not allowed to assign path labels of a different organization
+            let orgPathLabels = await pathLabelsModel.find({ org: orgId }, '_id')
+              .session(session).lean();
+            orgPathLabels = orgPathLabels.map(pl => pl._id.toString());
+            const notAllowedPathLabels = [];
 
-          // request interfaces first loop: simple validation of input data
-          deviceRequest.interfaces.forEach(ifc => {
-            if (ifc.parentDevId) {
-              if (majorVersion < 6 || (majorVersion === 6 && minorVersion < 2)) {
-                throw createError(400,
-                  'The device does not run the required flexiWAN version for VLAN. ' +
+            // request interfaces first loop: simple validation of input data
+            deviceRequest.interfaces.forEach(ifc => {
+              if (ifc.parentDevId) {
+                if (majorVersion < 6 || (majorVersion === 6 && minorVersion < 2)) {
+                  throw createError(400,
+                    'The device does not run the required flexiWAN version for VLAN. ' +
                   'Please remove sub-interfaces or upgrade the device');
-              }
-              const parentIfc = interfacesByDevId[ifc.parentDevId];
-              if (!parentIfc) {
-                logger.error('Unknown parent interface', { params: { ifc } });
-                throw createError(400, `Unknown parent interface ${ifc.parentDevId}`);
-              }
+                }
+                const parentIfc = interfacesByDevId[ifc.parentDevId];
+                if (!parentIfc) {
+                  logger.error('Unknown parent interface', { params: { ifc } });
+                  throw createError(400, `Unknown parent interface ${ifc.parentDevId}`);
+                }
 
-              if (ifc.isAssigned && !parentIfc.isAssigned) {
-                throw createError(
-                  400,
+                if (ifc.isAssigned && !parentIfc.isAssigned) {
+                  throw createError(
+                    400,
                   `Assigning a VLAN sub-interface (${ifc.name}) ` +
                   'requires a parent interface to be assigned'
-                );
-              }
-              // update isAssigned and MTU of the parent for VLAN sub-interfaces
-              ifc.isAssigned = parentIfc.isAssigned;
-              ifc.mtu = parentIfc.mtu;
-            }
-            if (ifc.isAssigned && ifc.type === 'WAN' && ifc.bandwidthMbps) {
-              const { tx, rx } = ifc.bandwidthMbps;
-              if (+tx < 0.5 || +rx < 0.5) {
-                throw createError(400, `${ifc.name} Bandwidth value must be greater than 0.5 Mbps`);
-              }
-            }
-            if (Array.isArray(ifc.pathlabels)) {
-              ifc.pathlabels.forEach(pl => {
-                if (!orgPathLabels.includes(pl._id.toString())) {
-                  notAllowedPathLabels.push(pl);
+                  );
                 }
-              });
-            }
-          });
+                // update isAssigned and MTU of the parent for VLAN sub-interfaces
+                ifc.isAssigned = parentIfc.isAssigned;
+                ifc.mtu = parentIfc.mtu;
+              }
+              if (ifc.isAssigned && ifc.type === 'WAN' && ifc.bandwidthMbps) {
+                const { tx, rx } = ifc.bandwidthMbps;
+                if (+tx < 0.5 || +rx < 0.5) {
+                  throw createError(400, `${ifc.name} Bandwidth value must be greater than 0.5 Mbps`);
+                }
+              }
+              if (Array.isArray(ifc.pathlabels)) {
+                ifc.pathlabels.forEach(pl => {
+                  if (!orgPathLabels.includes(pl._id.toString())) {
+                    notAllowedPathLabels.push(pl);
+                  }
+                });
+              }
+            });
 
-          if (notAllowedPathLabels.length) {
-            logger.error('Not allowed path labels', { params: { notAllowedPathLabels } });
-            throw createError(400, 'Not allowed to assign path labels of a different organization');
-          };
-
-          // original interfaces loop: removed, unassigned and modified interfaces validation
-          const origInterfacesByDevId = {};
-          for (const origIntf of origDevice.interfaces) {
-            origInterfacesByDevId[origIntf.devId] = origIntf;
-            const updIntf = interfacesByDevId[origIntf.devId];
-            if (!updIntf && (!origIntf.parentDevId || origIntf.locked)) {
-              // we allow to remove only not locked sub-interfaces
-              logger.error('Not allowed to remove interfaces', { params: { origIntf } });
-              throw createError(400, 'Not allowed to remove interfaces');
+            if (notAllowedPathLabels.length) {
+              logger.error('Not allowed path labels', { params: { notAllowedPathLabels } });
+              throw createError(400, 'Not allowed to assign path labels of a different organization');
             };
-            const ifcType = !updIntf ? 'Removed'
-              : updIntf.isAssigned ? updIntf.type : 'Unassigned';
 
-            // Check tunnels connectivity and static routes for removed or modified interfaces
-            if (origIntf.isAssigned) {
-              const interfaceRemoved = !updIntf || !updIntf.isAssigned;
-              if ((interfaceRemoved || !['LAN', 'WAN'].includes(updIntf.type)) &&
+            // original interfaces loop: removed, unassigned and modified interfaces validation
+            const origInterfacesByDevId = {};
+            for (const origIntf of origDevice.interfaces) {
+              origInterfacesByDevId[origIntf.devId] = origIntf;
+              const updIntf = interfacesByDevId[origIntf.devId];
+              if (!updIntf && (!origIntf.parentDevId || origIntf.locked)) {
+              // we allow to remove only not locked sub-interfaces
+                logger.error('Not allowed to remove interfaces', { params: { origIntf } });
+                throw createError(400, 'Not allowed to remove interfaces');
+              };
+              const ifcType = !updIntf
+                ? 'Removed'
+                : updIntf.isAssigned ? updIntf.type : 'Unassigned';
+
+              // Check tunnels connectivity and static routes for removed or modified interfaces
+              if (origIntf.isAssigned) {
+                const interfaceRemoved = !updIntf || !updIntf.isAssigned;
+                if ((interfaceRemoved || !['LAN', 'WAN'].includes(updIntf.type)) &&
                 Array.isArray(deviceRequest.staticroutes) &&
                 (deviceRequest.staticroutes.some(r => r.ifname === origIntf.devId))) {
                 // eslint-disable-next-line max-len
-                throw new Error(`${ifcType} interface ${origIntf.name} used by existing static routes, please delete related static routes before`);
-              }
-              const hasTunnels = origTunnels.some(({ interfaceA, interfaceB }) => {
-                return interfaceA.toString() === origIntf._id.toString() ||
+                  throw new Error(`${ifcType} interface ${origIntf.name} used by existing static routes, please delete related static routes before`);
+                }
+                const hasTunnels = origTunnels.some(({ interfaceA, interfaceB }) => {
+                  return interfaceA.toString() === origIntf._id.toString() ||
                   (interfaceB && interfaceB.toString() === origIntf._id.toString());
-              });
-              if (hasTunnels && (interfaceRemoved || updIntf.type !== 'WAN')) {
+                });
+                if (hasTunnels && (interfaceRemoved || updIntf.type !== 'WAN')) {
                 // eslint-disable-next-line max-len
-                throw new Error(`${ifcType} interface ${origIntf.name} used by existing tunnels, please delete related tunnels before`);
+                  throw new Error(`${ifcType} interface ${origIntf.name} used by existing tunnels, please delete related tunnels before`);
+                }
               }
-            }
 
-            // check firewall rules
-            if (deviceRequest.firewall) {
-              let hasInbound = false;
-              let hasOutbound = false;
-              for (const rule of deviceRequest.firewall.rules) {
-                if (rule.direction === 'inbound') {
-                  if (rule.classification.destination.ipProtoPort.interface === origIntf.devId) {
-                    hasInbound = true;
+              // check firewall rules
+              if (deviceRequest.firewall) {
+                let hasInbound = false;
+                let hasOutbound = false;
+                for (const rule of deviceRequest.firewall.rules) {
+                  if (rule.direction === 'inbound') {
+                    if (rule.classification.destination.ipProtoPort.interface === origIntf.devId) {
+                      hasInbound = true;
+                    }
+                  }
+                  if (rule.direction === 'outbound') {
+                    if (rule.interfaces.includes(origIntf.devId)) {
+                      hasOutbound = true;
+                    }
                   }
                 }
-                if (rule.direction === 'outbound') {
-                  if (rule.interfaces.includes(origIntf.devId)) {
-                    hasOutbound = true;
-                  }
-                }
-              }
-              if (updIntf && origIntf.type !== updIntf.type) {
-                if (hasInbound && updIntf.type !== 'WAN') {
-                  throw createError(400,
+                if (updIntf && origIntf.type !== updIntf.type) {
+                  if (hasInbound && updIntf.type !== 'WAN') {
+                    throw createError(400,
                     `WAN interface ${origIntf.name} \
                     has firewall rules. Please remove rules before modifying.`
+                    );
+                  }
+                  if (hasOutbound && updIntf.type !== 'LAN') {
+                    throw createError(400,
+                    `LAN Interface ${origIntf.name} \
+                    has firewall rules. Please remove rules before modifying.`
+                    );
+                  }
+                }
+                if ((hasOutbound || hasInbound) && (!updIntf || !updIntf.isAssigned)) {
+                  throw createError(400,
+                  `${ifcType} interface ${origIntf.name} configured with firewall rules. \
+                  Please delete related rules before`
                   );
                 }
                 if (hasOutbound && updIntf.type !== 'LAN') {
                   throw createError(400,
-                    `LAN Interface ${origIntf.name} \
-                    has firewall rules. Please remove rules before modifying.`
-                  );
-                }
-              }
-              if ((hasOutbound || hasInbound) && (!updIntf || !updIntf.isAssigned)) {
-                throw createError(400,
-                  `${ifcType} interface ${origIntf.name} configured with firewall rules. \
-                  Please delete related rules before`
-                );
-              }
-              if (hasOutbound && updIntf.type !== 'LAN') {
-                throw createError(400,
                   `${updIntf.type} interface ${origIntf.name} configured with outbound rules. \
                   Outbound rules are allowed on LAN only.`
-                );
-              }
-              if (hasInbound && updIntf.type !== 'WAN') {
-                throw createError(400,
+                  );
+                }
+                if (hasInbound && updIntf.type !== 'WAN') {
+                  throw createError(400,
                   `${updIntf.type} interface ${origIntf.name} configured with inbound rules. \
                   Inbound rules are allowed on WAN only.`
-                );
-              }
-            }
-          };
-
-          // prepare request interfaces loop
-          deviceRequest.interfaces = deviceRequest.interfaces.map(updIntf => {
-            const origIntf = origInterfacesByDevId[updIntf.devId];
-            // these parameters can be empty in case of DHCP or TRUNK interface
-            updIntf.IPv4 = updIntf.IPv4 || '';
-            updIntf.IPv4Mask = updIntf.IPv4Mask || '';
-            updIntf.gateway = updIntf.gateway || '';
-            // to prevent overlap and other validation issues IPv4 should be empty
-            if (updIntf.isAssigned && updIntf.type === 'TRUNK') {
-              updIntf.IPv4 = '';
-              updIntf.IPv4Mask = '';
-              updIntf.gateway = '';
-            }
-
-            if (origIntf) {
-              // if the user disabled the STUN for this interface
-              // we release the high rate blockage if exists
-              const isStunDisabledNow = origIntf.useStun === true && updIntf.useStun === false;
-
-              // if the user changed the static IP/port for this interface
-              // we release the high rate blockage if exists
-              let isStaticPublicInfoChanged = false;
-              if (updIntf.useStun === false) {
-                const isPublicPortChanged = origIntf.PublicPort !== updIntf.PublicPort;
-                const isPublicIpChanged = origIntf.PublicIP !== updIntf.PublicIP;
-                if (isPublicPortChanged || isPublicIpChanged) {
-                  isStaticPublicInfoChanged = true;
+                  );
                 }
               }
+            };
 
-              // if the user changed the portForwarding option
-              // we release the high rate blockage if exists
-              const isPortForwardingChanged =
-                origIntf.useFixedPublicPort !== updIntf.useFixedPublicPort;
-
-              if (isStunDisabledNow || isStaticPublicInfoChanged || isPortForwardingChanged) {
-                isNeedToReleasePendingTunnels = true;
+            // prepare request interfaces loop
+            deviceRequest.interfaces = deviceRequest.interfaces.map(updIntf => {
+              const origIntf = origInterfacesByDevId[updIntf.devId];
+              // these parameters can be empty in case of DHCP or TRUNK interface
+              updIntf.IPv4 = updIntf.IPv4 || '';
+              updIntf.IPv4Mask = updIntf.IPv4Mask || '';
+              updIntf.gateway = updIntf.gateway || '';
+              // to prevent overlap and other validation issues IPv4 should be empty
+              if (updIntf.isAssigned && updIntf.type === 'TRUNK') {
+                updIntf.IPv4 = '';
+                updIntf.IPv4Mask = '';
+                updIntf.gateway = '';
               }
 
-              // Public port and NAT type is assigned by system only
-              updIntf.PublicPort = updIntf.useStun
-                ? origIntf.PublicPort : configs.get('tunnelPort');
-              updIntf.NatType = updIntf.useStun ? origIntf.NatType : 'Static';
-              updIntf.internetAccess = origIntf.internetAccess;
-              updIntf.linkStatus = origIntf.linkStatus;
-              // Device type is assigned by system only
-              updIntf.deviceType = origIntf.deviceType;
+              if (origIntf) {
+              // Preserve the stored server-assigned _id for existing interfaces matched
+              // by devId so clients omitting or altering _id do not break downstream
+              // _id-keyed assignment diffs (e.g. true->false unassignment in modifyDevice).
+                if (origIntf._id !== undefined && origIntf._id !== null) {
+                  updIntf._id = origIntf._id;
+                }
 
-              // This field is set by changed to true by events logic only
-              updIntf.hasIpOnDevice = origIntf.hasIpOnDevice;
+                // if the user disabled the STUN for this interface
+                // we release the high rate blockage if exists
+                const isStunDisabledNow = origIntf.useStun === true && updIntf.useStun === false;
 
-              if (updIntf.isAssigned) {
-                // interface is assigned, check if removed path labels not used by any tunnel
-                const pathlabels = (Array.isArray(updIntf.pathlabels))
-                  ? updIntf.pathlabels.map(p => p._id.toString()) : [];
-                const remLabels = (Array.isArray(origIntf.pathlabels))
-                  ? origIntf.pathlabels.filter(
-                    p => !pathlabels.includes(p._id.toString())
-                  ) : [];
-                if (remLabels.length > 0) {
-                  const hasTunnels = origTunnels.some(({ interfaceA, interfaceB, pathlabel }) => {
-                    return (interfaceA.toString() === origIntf._id.toString() ||
-                      (interfaceB && interfaceB.toString() === origIntf._id.toString())) &&
-                      remLabels.some(p => p._id.toString() === pathlabel?.toString());
-                  });
-                  if (hasTunnels) {
-                  // eslint-disable-next-line max-len
-                    throw createError(400, 'Removed label used by existing tunnels, please delete related tunnels before');
+                // if the user changed the static IP/port for this interface
+                // we release the high rate blockage if exists
+                let isStaticPublicInfoChanged = false;
+                if (updIntf.useStun === false) {
+                  const isPublicPortChanged = origIntf.PublicPort !== updIntf.PublicPort;
+                  const isPublicIpChanged = origIntf.PublicIP !== updIntf.PublicIP;
+                  if (isPublicPortChanged || isPublicIpChanged) {
+                    isStaticPublicInfoChanged = true;
                   }
                 }
-              }
 
-              // Unassigned interfaces are not controlled from manage
-              // we only get these parameters from the device itself.
-              // It might be that the IP of the LTE interface is changed when a user
-              // changes the unassigned LTE configuration.
-              // In this case, we don't want to throw the below error
-              if (!updIntf.isAssigned && updIntf.deviceType !== 'lte') {
-                if ((updIntf.IPv4 && updIntf.IPv4 !== origIntf.IPv4) ||
+                // if the user changed the portForwarding option
+                // we release the high rate blockage if exists
+                const isPortForwardingChanged =
+                origIntf.useFixedPublicPort !== updIntf.useFixedPublicPort;
+
+                if (isStunDisabledNow || isStaticPublicInfoChanged || isPortForwardingChanged) {
+                  isNeedToReleasePendingTunnels = true;
+                }
+
+                // Public port and NAT type is assigned by system only
+                updIntf.PublicPort = updIntf.useStun
+                  ? origIntf.PublicPort
+                  : configs.get('tunnelPort');
+                updIntf.NatType = updIntf.useStun ? origIntf.NatType : 'Static';
+                updIntf.internetAccess = origIntf.internetAccess;
+                updIntf.linkStatus = origIntf.linkStatus;
+                // Device type is assigned by system only
+                updIntf.deviceType = origIntf.deviceType;
+
+                // This field is set by changed to true by events logic only
+                updIntf.hasIpOnDevice = origIntf.hasIpOnDevice;
+
+                // Inventory capability flags are system-managed; preserve stored values
+                // so payloads omitting or altering them cannot reset non-VPP/unassignable flags.
+                updIntf.assignable = origIntf.assignable !== undefined ? origIntf.assignable : true;
+                updIntf.vppManaged = origIntf.vppManaged !== undefined ? origIntf.vppManaged : true;
+
+                if (updIntf.isAssigned && updIntf.assignable === false) {
+                  throw createError(400, `Interface ${origIntf.name} is not assignable`);
+                }
+
+                if (updIntf.isAssigned) {
+                // interface is assigned, check if removed path labels not used by any tunnel
+                  const pathlabels = (Array.isArray(updIntf.pathlabels))
+                    ? updIntf.pathlabels.map(p => p._id.toString())
+                    : [];
+                  const remLabels = (Array.isArray(origIntf.pathlabels))
+                    ? origIntf.pathlabels.filter(
+                      p => !pathlabels.includes(p._id.toString())
+                    )
+                    : [];
+                  if (remLabels.length > 0) {
+                    const hasTunnels = origTunnels.some(({ interfaceA, interfaceB, pathlabel }) => {
+                      return (interfaceA.toString() === origIntf._id.toString() ||
+                      (interfaceB && interfaceB.toString() === origIntf._id.toString())) &&
+                      remLabels.some(p => p._id.toString() === pathlabel?.toString());
+                    });
+                    if (hasTunnels) {
+                      // eslint-disable-next-line max-len
+                      throw createError(400, 'Removed label used by existing tunnels, please delete related tunnels before');
+                    }
+                  }
+                }
+
+                // Unassigned interfaces are not controlled from manage
+                // we only get these parameters from the device itself.
+                // It might be that the IP of the LTE interface is changed when a user
+                // changes the unassigned LTE configuration.
+                // In this case, we don't want to throw the below error
+                if (!updIntf.isAssigned && updIntf.deviceType !== 'lte') {
+                  if ((updIntf.IPv4 && updIntf.IPv4 !== origIntf.IPv4) ||
                   (updIntf.IPv4Mask && updIntf.IPv4Mask !== origIntf.IPv4Mask) ||
                   (updIntf.gateway && updIntf.gateway !== origIntf.gateway)) {
-                  logger.warn(
-                    'Unassigned interface is managed by the device host, parameters not applied',
-                    { params: { deviceId: id, request: updIntf } }
-                  );
-                  return origIntf;
-                }
-              };
-              // Not allowed to modify parameters of PPPoE interfaces
-              if (updIntf.deviceType === 'pppoe') {
-                if ((updIntf.IPv4 && updIntf.IPv4 !== origIntf.IPv4) ||
+                    logger.warn(
+                      'Unassigned interface is managed by the device host, parameters not applied',
+                      { params: { deviceId: id, request: updIntf } }
+                    );
+                    return origIntf;
+                  }
+                };
+                // Not allowed to modify parameters of PPPoE interfaces
+                if (updIntf.deviceType === 'pppoe') {
+                  if ((updIntf.IPv4 && updIntf.IPv4 !== origIntf.IPv4) ||
                   (updIntf.IPv4Mask && updIntf.IPv4Mask !== origIntf.IPv4Mask) ||
                   (updIntf.hasOwnProperty('dhcp') && updIntf.dhcp !== 'yes') ||
                   (updIntf.hasOwnProperty('metric') && updIntf.metric !== origIntf.metric) ||
                   (updIntf.hasOwnProperty('mtu') && updIntf.mtu !== origIntf.mtu) ||
                   (updIntf.gateway && updIntf.gateway !== origIntf.gateway)) {
-                  throw createError(400,
+                    throw createError(400,
                     `Not allowed to modify parameters of PPPoE interfaces (${origIntf.name})`
-                  );
-                }
-                // For PPPoE interfaces we use linux network parameters
-                updIntf.IPv4 = origIntf.IPv4;
-                updIntf.IPv4Mask = origIntf.IPv4Mask;
-                updIntf.gateway = origIntf.gateway;
-                updIntf.dhcp = 'yes';
-                updIntf.metric = origIntf.metric;
-                updIntf.mtu = origIntf.mtu;
-              };
-              // For unasigned and non static interfaces we use linux network parameters
-              if (!updIntf.isAssigned || updIntf.dhcp === 'yes') {
-                updIntf.IPv4 = origIntf.IPv4;
-                updIntf.IPv4Mask = origIntf.IPv4Mask;
-                updIntf.gateway = origIntf.gateway;
-              };
-              // don't update metric on an unassigned interface,
-              // except lte interface because we enable lte connection on it,
-              // hence we need the metric fo it
-              if (!updIntf.isAssigned && updIntf.deviceType !== 'lte') {
-                if (updIntf.metric && updIntf.metric !== origIntf.metric) {
-                  throw createError(400,
+                    );
+                  }
+                  // For PPPoE interfaces we use linux network parameters
+                  updIntf.IPv4 = origIntf.IPv4;
+                  updIntf.IPv4Mask = origIntf.IPv4Mask;
+                  updIntf.gateway = origIntf.gateway;
+                  updIntf.dhcp = 'yes';
+                  updIntf.metric = origIntf.metric;
+                  updIntf.mtu = origIntf.mtu;
+                };
+                // For unasigned and non static interfaces we use linux network parameters
+                if (!updIntf.isAssigned || updIntf.dhcp === 'yes') {
+                  updIntf.IPv4 = origIntf.IPv4;
+                  updIntf.IPv4Mask = origIntf.IPv4Mask;
+                  updIntf.gateway = origIntf.gateway;
+                };
+                // don't update metric on an unassigned interface,
+                // except lte interface because we enable lte connection on it,
+                // hence we need the metric fo it
+                if (!updIntf.isAssigned && updIntf.deviceType !== 'lte') {
+                  if (updIntf.metric && updIntf.metric !== origIntf.metric) {
+                    throw createError(400,
                     `Changing metric of unassigned interfaces (${origIntf.name}) is not allowed`
+                    );
+                  }
+                  updIntf.metric = origIntf.metric;
+                };
+                // don't update MTU on an unassigned interface,
+                if (!updIntf.isAssigned && updIntf.mtu && updIntf.mtu !== origIntf.mtu) {
+                  throw createError(400,
+                  `Changing MTU of unassigned interfaces (${origIntf.name}) is not allowed`
                   );
                 }
-                updIntf.metric = origIntf.metric;
-              };
-              // don't update MTU on an unassigned interface,
-              if (!updIntf.isAssigned && updIntf.mtu && updIntf.mtu !== origIntf.mtu) {
-                throw createError(400,
-                  `Changing MTU of unassigned interfaces (${origIntf.name}) is not allowed`
-                );
-              }
 
-              if (updIntf.isAssigned !== origIntf.isAssigned ||
+                if (updIntf.isAssigned !== origIntf.isAssigned ||
                 updIntf.type !== origIntf.type ||
                 updIntf.dhcp !== origIntf.dhcp ||
                 updIntf.IPv4 !== origIntf.IPv4 ||
                 updIntf.IPv4Mask !== origIntf.IPv4Mask ||
                 updIntf.gateway !== origIntf.gateway
-              ) {
-                updIntf.modified = true;
-              }
-            } else {
+                ) {
+                  updIntf.modified = true;
+                }
+              } else {
               // only allow to add sub-interfaces
-              if (!updIntf.parentDevId) {
-                logger.error('Not allowed to add interfaces', { params: { updIntf } });
-                throw createError(400, 'Not allowed to add interfaces');
+                if (!updIntf.parentDevId) {
+                  logger.error('Not allowed to add interfaces', { params: { updIntf } });
+                  throw createError(400, 'Not allowed to add interfaces');
+                }
+                // remove _id for added or modified VLAN interfaces
+                delete updIntf._id;
+                updIntf.locked = false;
               }
-              // remove _id for added or modified VLAN interfaces
-              delete updIntf._id;
-              updIntf.locked = false;
-            }
 
-            // check interface specific validation
-            if (updIntf?.qosPolicy) {
-              const { valid, err } = validateQOSPolicy([origDevice]);
-              if (!valid) {
-                throw new Error(err);
+              // check interface specific validation
+              if (updIntf?.qosPolicy) {
+                const { valid, err } = validateQOSPolicy([origDevice]);
+                if (!valid) {
+                  throw new Error(err);
+                }
               }
-            }
 
-            // don't allow set OSPF keyID without key and vise versa
-            const keyId = updIntf.ospf.keyId;
-            const key = updIntf.ospf.key;
-            if ((keyId && !key) || (!keyId && key)) {
-              throw createError(400,
+              // Preserve stored OSPF key when omitted in an update and ignore read-only keyConfigured.
+              const origOspf = origIntf && origIntf.ospf ? plainSubdoc(origIntf.ospf) : {};
+              if (updIntf.ospf && typeof updIntf.ospf === 'object') {
+                const { keyConfigured: _ignoredKeyConfigured, ...ospfUpdate } = updIntf.ospf;
+                if (ospfUpdate.key === undefined) {
+                  delete ospfUpdate.key;
+                }
+                updIntf.ospf = {
+                  ...origOspf,
+                  ...ospfUpdate
+                };
+              } else if (origIntf && origIntf.ospf) {
+                updIntf.ospf = { ...origOspf };
+              }
+
+              // don't allow set OSPF keyID without key and vise versa
+              const keyId = updIntf.ospf?.keyId;
+              const key = updIntf.ospf?.key;
+              if ((keyId && !key) || (!keyId && key)) {
+                throw createError(400,
                 `(${updIntf.name}) Not allowed to save OSPF key ID without key and vice versa`
-              );
-            }
+                );
+              }
 
-            if (updIntf.isAssigned && updIntf.routing === 'BGP' && !deviceRequest.bgp.enable) {
-              throw new Error(
+              if (updIntf.isAssigned && updIntf.routing === 'BGP' && !deviceRequest.bgp.enable) {
+                throw new Error(
                 `Can't set BGP on ${updIntf.name}. ` +
                 'BGP is disabled, please configure BGP from routing settings first'
-              );
-            }
-
-            if (updIntf.isAssigned && updIntf.type === 'WAN') {
-              const dhcp = updIntf.dhcp;
-              const servers = updIntf.dnsServers;
-              const domains = updIntf.dnsDomains;
-
-              // Prevent static IP without dns servers
-              if (dhcp === 'no' && servers.length === 0) {
-                throw createError(400, `DNS ip address is required for ${updIntf.name}`);
+                );
               }
 
-              // Prevent override dhcp DNS info without dns servers
-              if (dhcp === 'yes' && !updIntf.useDhcpDnsServers && servers.length === 0) {
-                throw createError(400, `DNS ip address is required for ${updIntf.name}`);
+              if (updIntf.isAssigned && updIntf.type === 'WAN') {
+                const dhcp = updIntf.dhcp;
+                const servers = updIntf.dnsServers;
+                const domains = updIntf.dnsDomains;
+
+                // Prevent static IP without dns servers
+                if (dhcp === 'no' && servers.length === 0) {
+                  throw createError(400, `DNS ip address is required for ${updIntf.name}`);
+                }
+
+                // Prevent override dhcp DNS info without dns servers
+                if (dhcp === 'yes' && !updIntf.useDhcpDnsServers && servers.length === 0) {
+                  throw createError(400, `DNS ip address is required for ${updIntf.name}`);
+                }
+
+                const isValidIpList = servers.every(ip => net.isIPv4(ip));
+                if (!isValidIpList) {
+                  throw createError(400, `DNS ip addresses are not valid for (${updIntf.name})`);
+                }
+
+                const isValidDomainList = domains.every(domain => {
+                  return validator.isFQDN(domain, { require_tld: false });
+                });
+                if (!isValidDomainList) {
+                  throw createError(400, `DNS domain list is not valid for (${updIntf.name})`);
+                }
               }
-
-              const isValidIpList = servers.every(ip => net.isIPv4(ip));
-              if (!isValidIpList) {
-                throw createError(400, `DNS ip addresses are not valid for (${updIntf.name})`);
-              }
-
-              const isValidDomainList = domains.every(domain => {
-                return validator.isFQDN(domain, { require_tld: false });
-              });
-              if (!isValidDomainList) {
-                throw createError(400, `DNS domain list is not valid for (${updIntf.name})`);
-              }
-            }
-            return updIntf;
-          });
-
-          await DevicesService.validateVrrp(orgId, origDevice._id, interfacesByDevId);
-        };
-
-        // add device id to device request
-        const deviceToValidate = {
-          ...deviceRequest,
-          org: origDevice.org,
-          _id: origDevice._id
-        };
-        // unspecified 'interfaces' are allowed for backward compatibility of some integrations
-        if (!deviceToValidate.interfaces) {
-          deviceToValidate.interfaces = origDevice.interfaces;
-        }
-
-        // Map dhcp config if needed
-        if (Array.isArray(deviceRequest.dhcp)) {
-          deviceRequest.dhcp = deviceRequest.dhcp.map(d => {
-            // ensure useHostNameAsDhcpOption is passed with boolean value
-            d.macAssign = d.macAssign.map(m => {
-              return {
-                ...m,
-                useHostNameAsDhcpOption: !!m.useHostNameAsDhcpOption
-              };
+              return updIntf;
             });
 
-            const ifc = deviceRequest.interfaces.find(i => i.devId === d.interface);
-            if (!ifc) return d;
+            await DevicesService.validateVrrp(orgId, origDevice._id, interfacesByDevId);
+          };
 
-            const origIfc = origDevice.interfaces.find(i => i.devId === ifc.devId);
-            if (!origIfc) return d;
+          // add device id to device request
+          const deviceToValidate = {
+            ...deviceRequest,
+            org: origDevice.org,
+            _id: origDevice._id
+          };
+          // unspecified 'interfaces' are allowed for backward compatibility of some integrations
+          if (!deviceToValidate.interfaces) {
+            deviceToValidate.interfaces = origDevice.interfaces;
+          }
 
-            if (origIfc.IPv4 === '' || origIfc.IPv4Mask === '') return d;
+          // Map dhcp config if needed
+          if (Array.isArray(deviceRequest.dhcp)) {
+            deviceRequest.dhcp = deviceRequest.dhcp.map(d => {
+            // ensure useHostNameAsDhcpOption is passed with boolean value
+              d.macAssign = d.macAssign.map(m => {
+                return {
+                  ...m,
+                  useHostNameAsDhcpOption: !!m.useHostNameAsDhcpOption
+                };
+              });
 
-            const origIp = `${origIfc.IPv4}/${origIfc.IPv4Mask}`;
+              const ifc = deviceRequest.interfaces.find(i => i.devId === d.interface);
+              if (!ifc) return d;
 
-            const oldBridges = getBridges(origDevice.interfaces);
-            const newBridges = getBridges(deviceRequest.interfaces);
+              const origIfc = origDevice.interfaces.find(i => i.devId === ifc.devId);
+              if (!origIfc) return d;
 
-            // ********************************************************* //
-            // The following checks are relate to the bridged interface
-            // if the orig interface wasn't in a bridge, skip the checks
-            // ********************************************************* //
-            if (!(origIp in oldBridges)) {
+              if (origIfc.IPv4 === '' || origIfc.IPv4Mask === '') return d;
+
+              const origIp = `${origIfc.IPv4}/${origIfc.IPv4Mask}`;
+
+              const oldBridges = getBridges(origDevice.interfaces);
+              const newBridges = getBridges(deviceRequest.interfaces);
+
+              // ********************************************************* //
+              // The following checks are relate to the bridged interface
+              // if the orig interface wasn't in a bridge, skip the checks
+              // ********************************************************* //
+              if (!(origIp in oldBridges)) {
+                return d;
+              }
+
+              // if the interface is going to be unassigned now but it was assigned
+              // we check if we can re-associate the dhcp to another assigned interface in the bridge.
+              // For example: eth3, eth4, eth5 was in a bridge and dhcp was configured to eth3.
+              // now, the user unassigned the eth3. In this case we re-associate the dhcp to the eth4.
+              if (!ifc.isAssigned && origIfc.isAssigned && origIp in newBridges) {
+                const reassociatedBridgedIfc = newBridges[origIp][0];
+                if (reassociatedBridgedIfc) {
+                  return { ...d, interface: reassociatedBridgedIfc };
+                }
+              }
+
+              // if the IP of the interface is changed and its going to be removed from the bridge,
+              // we check if we can re-associate the dhcp to one of the existing
+              // bridged interfaces.
+              // For example: eth3, eth4 and eth5 was in a bridge and dhcp was configured to eth3.
+              // now, the user changed the eth3 IP. In this case we re-associate the dhcp to the eth4.
+              if (ifc.isAssigned && ifc.IPv4 !== origIfc.IPv4 && origIp in newBridges) {
+                const reassociatedBridgedIfc = newBridges[origIp][0];
+                if (reassociatedBridgedIfc) {
+                  return { ...d, interface: reassociatedBridgedIfc };
+                }
+              }
+
               return d;
+            });
+
+            // Verify there is no DHCP interfaces duplication
+            const uniqInterfaces = uniqBy(deviceRequest.dhcp, 'interface');
+            if (uniqInterfaces.length !== deviceRequest.dhcp.length) {
+              throw new Error('Multiple DHCP for the same interface not allowed');
             }
 
-            // if the interface is going to be unassigned now but it was assigned
-            // we check if we can re-associate the dhcp to another assigned interface in the bridge.
-            // For example: eth3, eth4, eth5 was in a bridge and dhcp was configured to eth3.
-            // now, the user unassigned the eth3. In this case we re-associate the dhcp to the eth4.
-            if (!ifc.isAssigned && origIfc.isAssigned && origIp in newBridges) {
-              const reassociatedBridgedIfc = newBridges[origIp][0];
-              if (reassociatedBridgedIfc) {
-                return { ...d, interface: reassociatedBridgedIfc };
-              }
+            // validate DHCP info if it exists
+            for (const dhcpRequest of deviceRequest.dhcp) {
+              DevicesService.validateDhcpRequest(deviceToValidate, dhcpRequest);
             }
-
-            // if the IP of the interface is changed and its going to be removed from the bridge,
-            // we check if we can re-associate the dhcp to one of the existing
-            // bridged interfaces.
-            // For example: eth3, eth4 and eth5 was in a bridge and dhcp was configured to eth3.
-            // now, the user changed the eth3 IP. In this case we re-associate the dhcp to the eth4.
-            if (ifc.isAssigned && ifc.IPv4 !== origIfc.IPv4 && origIp in newBridges) {
-              const reassociatedBridgedIfc = newBridges[origIp][0];
-              if (reassociatedBridgedIfc) {
-                return { ...d, interface: reassociatedBridgedIfc };
-              }
-            }
-
-            return d;
-          });
-
-          // Verify there is no DHCP interfaces duplication
-          const uniqInterfaces = uniqBy(deviceRequest.dhcp, 'interface');
-          if (uniqInterfaces.length !== deviceRequest.dhcp.length) {
-            throw new Error('Multiple DHCP for the same interface not allowed');
           }
 
-          // validate DHCP info if it exists
-          for (const dhcpRequest of deviceRequest.dhcp) {
-            DevicesService.validateDhcpRequest(deviceToValidate, dhcpRequest);
-          }
-        }
-
-        if (deviceRequest?.bgp?.enable) {
-          if (majorVersion < 5 || (majorVersion === 5 && minorVersion < 3)) {
-            throw createError(400,
-              'The device does not run the required flexiWAN version for BGP. ' +
+          if (deviceRequest?.bgp?.enable) {
+            if (majorVersion < 5 || (majorVersion === 5 && minorVersion < 3)) {
+              throw createError(400,
+                'The device does not run the required flexiWAN version for BGP. ' +
               'Please disable BGP or upgrade the device');
-          }
-        } else {
+            }
+          } else {
           // if bgp disabled, make sure no tunnel created with BGP on this device
-          if (origTunnels.some(t => t?.advancedOptions?.routing === 'bgp')) {
-            throw createError(400,
-              'BGP cannot be disabled because there are tunnels created with BGP ' +
+            if (origTunnels.some(t => t?.advancedOptions?.routing === 'bgp')) {
+              throw createError(400,
+                'BGP cannot be disabled because there are tunnels created with BGP ' +
               'routing protocol. Please delete them first');
+            }
           }
-        }
 
-        // validate static routes
-        if (Array.isArray(deviceRequest.staticroutes)) {
+          // validate static routes
+          if (Array.isArray(deviceRequest.staticroutes)) {
           // if route is via a pending tunnel, set it as pending
-          const incompleteTunnels = origTunnels.filter(t => t.isPending);
-          const interfacesWithoutIp = deviceToValidate.interfaces.filter(i => i.IPv4 === '');
+            const incompleteTunnels = origTunnels.filter(t => t.isPending);
+            const interfacesWithoutIp = deviceToValidate.interfaces.filter(i => i.IPv4 === '');
 
-          deviceRequest.staticroutes = deviceRequest.staticroutes.map(s => {
+            deviceRequest.staticroutes = deviceRequest.staticroutes.map(s => {
             // if _id exists in the orig device object - dont allow to change the pending fields
-            const origRoute = origDevice.staticroutes.find(
-              os => s._id && os._id.toString() === s._id);
-            if (origRoute) {
-              s.isPending = origRoute.isPending;
-              s.pendingReason = origRoute.pendingReason;
-              s.pendingTime = origRoute.pendingTime;
-            }
-
-            for (const t of incompleteTunnels) {
-              const { ip1, ip2 } = generateTunnelParams(t.num, origDevice.org.tunnelRange);
-              if (ip1 === s.gateway || ip2 === s.gateway) {
-                s.isPending = true;
-                s.pendingType = pendingTypes.tunnelIsPending;
-                s.pendingReason = getReason(s.pendingType, t.num);
-                s.pendingTime = new Date();
-                return s;
+              const origRoute = origDevice.staticroutes.find(
+                os => s._id && os._id.toString() === s._id);
+              if (origRoute) {
+                s.isPending = origRoute.isPending;
+                s.pendingReason = origRoute.pendingReason;
+                s.pendingTime = origRoute.pendingTime;
               }
-            }
 
-            // don't set as pending for old version since we don't sent the IP for bridged interface
-            if (majorVersion >= 5) {
-              for (const ifc of interfacesWithoutIp) {
-                if (ifc.IPv4 === s.gateway) {
+              for (const t of incompleteTunnels) {
+                const { ip1, ip2 } = generateTunnelParams(t.num, origDevice.org.tunnelRange);
+                if (ip1 === s.gateway || ip2 === s.gateway) {
                   s.isPending = true;
-                  s.pendingType = pendingTypes.interfaceHasNoIp;
-                  s.pendingReason = getReason(s.pendingType, ifc.name, origDevice.name);
+                  s.pendingType = pendingTypes.tunnelIsPending;
+                  s.pendingReason = getReason(s.pendingType, t.num);
                   s.pendingTime = new Date();
                   return s;
                 }
               }
+
+              // don't set as pending for old version since we don't sent the IP for bridged interface
+              if (majorVersion >= 5) {
+                for (const ifc of interfacesWithoutIp) {
+                  if (ifc.IPv4 === s.gateway) {
+                    s.isPending = true;
+                    s.pendingType = pendingTypes.interfaceHasNoIp;
+                    s.pendingReason = getReason(s.pendingType, ifc.name, origDevice.name);
+                    s.pendingTime = new Date();
+                    return s;
+                  }
+                }
+              }
+
+              return s;
+            });
+
+            if (deviceRequest?.advancedRouting?.custom) {
+              const advancedRoutingVersion = '6.3.30';
+              if (!isVersionGreaterEquals(origDevice?.versions?.agent, advancedRoutingVersion)) {
+                throw createError(
+                  400,
+                `Upgrade to ${advancedRoutingVersion} for advanced routing`
+                );
+              }
             }
 
-            return s;
-          });
-
-          if (deviceRequest?.advancedRouting?.custom) {
-            const advancedRoutingVersion = '6.3.30';
-            if (!isVersionGreaterEquals(origDevice?.versions?.agent, advancedRoutingVersion)) {
-              throw createError(
-                400,
-                `Upgrade to ${advancedRoutingVersion} for advanced routing`
-              );
+            const staticRoutesUniqueKeys = {};
+            for (const route of deviceRequest.staticroutes) {
+              const { valid, err } = validateStaticRoute(deviceToValidate, origTunnels, route);
+              if (!valid) {
+                logger.warn('Wrong static route parameters',
+                  {
+                    params: { route, err }
+                  });
+                throw createError(400, err);
+              }
+              const staticRouteKey = `${route.destination} via ${route.gateway}`;
+              if (staticRoutesUniqueKeys.hasOwnProperty(staticRouteKey)) {
+                const errorMsg = `Duplicated static routes detected: ${staticRouteKey}`;
+                logger.warn(errorMsg, { params: { route } });
+                throw createError(400, errorMsg);
+              }
+              staticRoutesUniqueKeys[staticRouteKey] = true;
             }
           }
 
-          const staticRoutesUniqueKeys = {};
-          for (const route of deviceRequest.staticroutes) {
-            const { valid, err } = validateStaticRoute(deviceToValidate, origTunnels, route);
+          // Don't allow to modify/assign/unassign
+          // interfaces that are assigned with DHCP
+          if (Array.isArray(deviceRequest.interfaces)) {
+            let dhcp = [...origDevice.dhcp];
+            if (Array.isArray(deviceRequest.dhcp)) {
+            // check only for the remaining dhcp configs
+              dhcp = dhcp.filter(orig =>
+                deviceRequest.dhcp.find(upd => orig.interface === upd.interface)
+              );
+            }
+            const modifiedInterfaces = deviceRequest.interfaces
+              .filter(intf => intf.modified)
+              .map(intf => {
+                return {
+                  devId: intf.devId,
+                  type: intf.type,
+                  addr: intf.IPv4 && intf.IPv4Mask ? `${intf.IPv4}/${intf.IPv4Mask}` : '',
+                  gateway: intf.gateway
+                };
+              });
+            const { valid, err } = validateDhcpConfig(
+              { ...origDevice.toObject(), dhcp },
+              modifiedInterfaces
+            );
             if (!valid) {
-              logger.warn('Wrong static route parameters',
+              logger.warn('Device update failed',
                 {
-                  params: { route, err }
+                  params: { device: deviceRequest, err }
                 });
               throw createError(400, err);
             }
-            const staticRouteKey = `${route.destination} via ${route.gateway}`;
-            if (staticRoutesUniqueKeys.hasOwnProperty(staticRouteKey)) {
-              const errorMsg = `Duplicated static routes detected: ${staticRouteKey}`;
-              logger.warn(errorMsg, { params: { route } });
-              throw createError(400, errorMsg);
-            }
-            staticRoutesUniqueKeys[staticRouteKey] = true;
           }
-        }
 
-        // Don't allow to modify/assign/unassign
-        // interfaces that are assigned with DHCP
-        if (Array.isArray(deviceRequest.interfaces)) {
-          let dhcp = [...origDevice.dhcp];
-          if (Array.isArray(deviceRequest.dhcp)) {
-            // check only for the remaining dhcp configs
-            dhcp = dhcp.filter(orig =>
-              deviceRequest.dhcp.find(upd => orig.interface === upd.interface)
-            );
+          // make sure that system rules not deleted or modified
+          const origSystemRules = (origDevice.firewall && Array.isArray(origDevice.firewall.rules))
+            ? origDevice.firewall.rules.filter(r => r.system)
+            : [];
+          if ('firewall' in deviceRequest && Array.isArray(deviceRequest.firewall.rules)) {
+            for (const origSystemRule of origSystemRules) {
+              const origId = origSystemRule._id.toString();
+              const idx = deviceRequest.firewall.rules.findIndex(r => r._id === origId);
+              if (idx === -1) {
+              // system rule doesn't exist in the incoming rules
+                throw new Error('Firewall system rule cannot be deleted');
+              } else {
+              // system rule cannot be modified but disabled/enabled only.
+              // set it back to the orig rule except of the "enabled" field
+                deviceRequest.firewall.rules[idx] = {
+                  ...origSystemRule.toObject(),
+                  enabled: deviceRequest.firewall.rules[idx].enabled
+                };
+              }
+            }
+
+            for (const newRule of deviceRequest.firewall.rules) {
+            // prevent user to set negative value for non system rule
+              if (!newRule.system && newRule.priority < 0) {
+                throw new Error('A user\'s firewall rule cannot have a priority lower than 0');
+              }
+
+              if (!newRule._id) {
+              // don't allow to create new rule as system rule
+                if (newRule.system) {
+                  throw new Error('A system rule cannot be created by a user');
+                }
+              } else {
+              // don't allow to change existing user rule to a system rule
+                const newRuleId = newRule._id.toString();
+                if (newRule.system && !origSystemRules.some(o => newRuleId === o._id.toString())) {
+                  throw new Error('A system rule cannot be created by a user');
+                }
+              }
+            };
+          } else if ('firewall' in deviceRequest && origSystemRules.length > 0) {
+          // there are system rules in the origDevice,
+          // but incoming modified device has no system rules
+            throw new Error('Firewall system rule cannot be deleted');
           }
-          const modifiedInterfaces = deviceRequest.interfaces
-            .filter(intf => intf.modified)
-            .map(intf => {
-              return {
-                devId: intf.devId,
-                type: intf.type,
-                addr: intf.IPv4 && intf.IPv4Mask ? `${intf.IPv4}/${intf.IPv4Mask}` : '',
-                gateway: intf.gateway
-              };
-            });
-          const { valid, err } = validateDhcpConfig(
-            { ...origDevice.toObject(), dhcp },
-            modifiedInterfaces
+
+          // Need to validate device specific rules combined with global policy rules
+          if (deviceToValidate.firewall) {
+            deviceToValidate.policies = {
+              firewall: origDevice.policies.firewall.toObject()
+            };
+          }
+
+          // don't  allow to change "versions", "cpuInfo" or "distro"
+          deviceToValidate.versions = origDevice.versions;
+          deviceToValidate.cpuInfo = getCpuInfo(origDevice.cpuInfo);
+          deviceToValidate.distro = origDevice.distro;
+          deviceRequest.cpuInfo = deviceToValidate.cpuInfo;
+
+          const { valid, err, errCode = null } = await validateDevice(
+            deviceToValidate,
+            origDevice.org,
+            isRunning,
+            allowOverlapping,
+            origDevice
           );
+
           if (!valid) {
             logger.warn('Device update failed',
               {
-                params: { device: deviceRequest, err }
+                params: { device: deviceRequest, devStatus, err }
               });
+            if (errCode) {
+              errorData = { errorCodes: [errCode] };
+            }
             throw createError(400, err);
           }
-        }
 
-        // make sure that system rules not deleted or modified
-        const origSystemRules = (origDevice.firewall && Array.isArray(origDevice.firewall.rules))
-          ? origDevice.firewall.rules.filter(r => r.system)
-          : [];
-        if ('firewall' in deviceRequest && Array.isArray(deviceRequest.firewall.rules)) {
-          for (const origSystemRule of origSystemRules) {
-            const origId = origSystemRule._id.toString();
-            const idx = deviceRequest.firewall.rules.findIndex(r => r._id === origId);
-            if (idx === -1) {
-              // system rule doesn't exist in the incoming rules
-              throw new Error('Firewall system rule cannot be deleted');
-            } else {
-              // system rule cannot be modified but disabled/enabled only.
-              // set it back to the orig rule except of the "enabled" field
-              deviceRequest.firewall.rules[idx] = {
-                ...origSystemRule.toObject(),
-                enabled: deviceRequest.firewall.rules[idx].enabled
-              };
-            }
-          }
+          // TBD: Remove these fields from the yaml PUT request
+          delete deviceRequest.machineId;
+          delete deviceRequest.org;
+          delete deviceRequest.hostname;
+          delete deviceRequest.ipList;
+          delete deviceRequest.fromToken;
+          delete deviceRequest.deviceToken;
+          delete deviceRequest.state;
+          delete deviceRequest.emailTokens;
+          delete deviceRequest.defaultAccount;
+          delete deviceRequest.defaultOrg;
+          delete deviceRequest.sync;
+          delete deviceRequest.account;
+          delete deviceRequest.versions;
+          delete deviceRequest.bgp;
+          delete deviceRequest.__v;
 
-          for (const newRule of deviceRequest.firewall.rules) {
-            // prevent user to set negative value for non system rule
-            if (!newRule.system && newRule.priority < 0) {
-              throw new Error('A user\'s firewall rule cannot have a priority lower than 0');
-            }
+          const versionFilter = typeof origDevice.__v === 'number'
+            ? origDevice.__v
+            : { $exists: false };
 
-            if (!newRule._id) {
-              // don't allow to create new rule as system rule
-              if (newRule.system) {
-                throw new Error('A system rule cannot be created by a user');
-              }
-            } else {
-              // don't allow to change existing user rule to a system rule
-              const newRuleId = newRule._id.toString();
-              if (newRule.system && !origSystemRules.some(o => newRuleId === o._id.toString())) {
-                throw new Error('A system rule cannot be created by a user');
-              }
-            }
-          };
-        } else if ('firewall' in deviceRequest && origSystemRules.length > 0) {
-          // there are system rules in the origDevice,
-          // but incoming modified device has no system rules
-          throw new Error('Firewall system rule cannot be deleted');
-        }
-
-        // Need to validate device specific rules combined with global policy rules
-        if (deviceToValidate.firewall) {
-          deviceToValidate.policies = {
-            firewall: origDevice.policies.firewall.toObject()
-          };
-        }
-
-        // don't  allow to change "versions", "cpuInfo" or "distro"
-        deviceToValidate.versions = origDevice.versions;
-        deviceToValidate.cpuInfo = getCpuInfo(origDevice.cpuInfo);
-        deviceToValidate.distro = origDevice.distro;
-        deviceRequest.cpuInfo = deviceToValidate.cpuInfo;
-
-        const { valid, err, errCode = null } = await validateDevice(
-          deviceToValidate,
-          origDevice.org,
-          isRunning,
-          allowOverlapping,
-          origDevice
-        );
-
-        if (!valid) {
-          logger.warn('Device update failed',
-            {
-              params: { device: deviceRequest, devStatus, err }
-            });
-          if (errCode) {
-            errorData = { errorCodes: [errCode] };
-          }
-          throw createError(400, err);
-        }
-
-        // reset the reconfig hash to update the info of unassigned interfaces
-        connections.devices.updateDeviceInfo(origDevice.machineId, 'reconfig', '');
-
-        // If device changed to not approved disconnect it's socket
-        if (deviceRequest.isApproved === false) connections.deviceDisconnect(origDevice.machineId);
-
-        // TBD: Remove these fields from the yaml PUT request
-        delete deviceRequest.machineId;
-        delete deviceRequest.org;
-        delete deviceRequest.hostname;
-        delete deviceRequest.ipList;
-        delete deviceRequest.fromToken;
-        delete deviceRequest.deviceToken;
-        delete deviceRequest.state;
-        delete deviceRequest.emailTokens;
-        delete deviceRequest.defaultAccount;
-        delete deviceRequest.defaultOrg;
-        delete deviceRequest.sync;
-        delete deviceRequest.account;
-        delete deviceRequest.versions;
-        delete deviceRequest.bgp;
-
-        updDevice = await devices.findOneAndUpdate(
-          { _id: id, org: { $in: orgList } },
-          { $set: deviceRequest },
-          { new: true, upsert: false, runValidators: true }
-        )
-          .session(session)
+          updDevice = await devices.findOneAndUpdate(
+            { _id: id, org: { $in: orgList }, __v: versionFilter },
+            { $set: deviceRequest, $inc: { __v: 1 } },
+            { new: true, upsert: false, runValidators: true }
+          )
+            .session(session)
           // should be populated exactly as devicesIdGet response
-          .populate('interfaces.pathlabels', '_id name description color type')
-          .populate('policies.firewall.policy', '_id name description rules')
-          .populate('policies.multilink.policy', '_id name description')
-          .populate('policies.qos.policy', '_id name description')
-          .populate('org')
-          .populate({
-            path: 'applications.app',
-            populate: {
-              path: 'appStoreApp'
-            }
-          });
+            .populate('interfaces.pathlabels', '_id name description color type')
+            .populate('policies.firewall.policy', '_id name description rules')
+            .populate('policies.multilink.policy', '_id name description')
+            .populate('policies.qos.policy', '_id name description')
+            .populate('org')
+            .populate({
+              path: 'applications.app',
+              populate: {
+                path: 'appStoreApp'
+              }
+            });
+
+          if (updDevice) {
+            break;
+          }
+        }
+
+        if (!updDevice) {
+          throw createError(409, 'Device was modified concurrently, please retry');
+        }
       }, false);
+
+      // Run externally visible connection side effects only after the transaction
+      // commits so WriteConflict retries or aborted updates never reset state or
+      // disconnect devices prematurely.
+      const committedMachineId = updDevice.machineId || origDevice.machineId;
+      connections.devices.updateDeviceInfo(committedMachineId, 'reconfig', '');
+      if (rawDeviceRequest.isApproved === false && updDevice.isApproved === false) {
+        connections.deviceDisconnect(committedMachineId);
+      }
 
       // If the change made to the device fields requires a change on the
       // device itself, add a 'modify' job to the device's queue.
@@ -2458,7 +2850,8 @@ class DevicesService {
       if (wasApproved || isApproved) {
         // if the device was not approved before then send a full sync job with updated parameters
         const method = wasApproved ? 'modify' : 'sync';
-        const opDevices = wasApproved ? [origDevice]
+        const opDevices = wasApproved
+          ? [origDevice]
           : [{ ...updDevice.toObject(), org: orgList[0] }];
         const applyData = wasApproved ? { org: orgList[0], newDevice: updDevice } : null;
 
@@ -2739,8 +3132,9 @@ class DevicesService {
    * staticRouteRequest StaticRouteRequest  (optional)
    * returns DeviceStaticRouteInformation
    **/
-  static async devicesIdStaticroutesPOST (request, { user, server }, response) {
+  static async devicesIdStaticroutesPOST (request, { user, server }, response, options = {}) {
     const { id, org, staticRouteRequest } = request;
+    const requireApproved = Boolean(options && options.requireApproved);
     try {
       const orgList = await getAccessTokenOrgList(user, org, true);
       let device = await devices.findOne({
@@ -2750,7 +3144,11 @@ class DevicesService {
       if (!device) {
         return Service.rejectResponse('Device not found', 404);
       }
-      if (!device.isApproved && !staticRouteRequest.isApproved) {
+      if (requireApproved) {
+        if (!device.isApproved) {
+          return Service.rejectResponse('Device must be first approved', 409);
+        }
+      } else if (!device.isApproved && !staticRouteRequest.isApproved) {
         return Service.rejectResponse('Device must be first approved', 400);
       }
 
@@ -2784,8 +3182,12 @@ class DevicesService {
         throw new Error(err);
       }
 
+      const updateFilter = requireApproved
+        ? { _id: device._id, org: options.expectedOrg, isApproved: true }
+        : { _id: device._id };
+
       device = await devices.findOneAndUpdate(
-        { _id: device._id },
+        updateFilter,
         {
           $push: {
             staticroutes: route
@@ -2793,6 +3195,9 @@ class DevicesService {
         },
         { new: true, runValidators: true }
       );
+      if (requireApproved && !device) {
+        return Service.rejectResponse('Device is not approved or out of scope', 409);
+      }
 
       const copy = Object.assign({}, staticRouteRequest);
       copy.org = orgList[0];
@@ -3615,15 +4020,15 @@ class DevicesService {
       if (!deviceObject.isApproved) {
         throw new Error('Device must be first approved');
       }
-      
+
       if (!deviceObject.dhcp || !Array.isArray(deviceObject.dhcp)) {
         return Service.rejectResponse('DHCP not found', 404);
       }
-      
+
       if (!deviceObject.interfaces || !Array.isArray(deviceObject.interfaces)) {
         return Service.rejectResponse('Device interfaces not found', 404);
       }
-      
+
       DevicesService.validateDhcpRequest(deviceObject, dhcpRequest);
 
       // Verify that no dhcp has been defined for the interface
@@ -3696,7 +4101,7 @@ class DevicesService {
     org, id, interfaceId, ...interfaceOperationReq
   }, { user }) {
     try {
-      const orgList = await getAccessTokenOrgList(user, org, false);
+      const orgList = await getAccessTokenOrgList(user, org, false, null, '', true);
 
       const deviceObject = await devices.findOne({
         _id: id,
@@ -3759,7 +4164,9 @@ class DevicesService {
 
       const agentAction = actions[interfaceType]
         ? actions[interfaceType][interfaceOperationReq.op]
-          ? actions[interfaceType][interfaceOperationReq.op] : null : null;
+          ? actions[interfaceType][interfaceOperationReq.op]
+          : null
+        : null;
 
       if (agentAction) {
         const params = interfaceOperationReq.params || {};
@@ -3944,7 +4351,7 @@ class DevicesService {
       if (!deviceSendRequest.api || !deviceSendRequest.entity) {
         throw new Error('Request must include entity and api fields');
       }
-      const orgList = await getAccessTokenOrgList(user, org, false);
+      const orgList = await getAccessTokenOrgList(user, org, false, null, '', true);
       const deviceObject = await devices.findOne({
         _id: new mongoose.Types.ObjectId(id),
         org: { $in: orgList }
@@ -4002,7 +4409,7 @@ class DevicesService {
 
       if (!device) return Service.rejectResponse('Device not found', 404);
 
-      return Service.successResponse(device.ospf, 200);
+      return Service.successResponse(sanitizeDeviceOspf(device.ospf), 200);
     } catch (e) {
       return Service.rejectResponse(
         e.message || 'Internal Server Error',
@@ -4033,9 +4440,19 @@ class DevicesService {
         throw new Error('Device must be first approved');
       }
 
+      const origOspf = plainSubdoc(deviceObject.ospf);
+      const { keyConfigured: _ignoredKeyConfigured, ...ospfUpdate } = ospfConfigs;
+      if (ospfUpdate.key === undefined) {
+        delete ospfUpdate.key;
+      }
+      const nextOspf = {
+        ...origOspf,
+        ...ospfUpdate
+      };
+
       const updDevice = await devices.findOneAndUpdate(
         { _id: deviceObject._id },
-        { $set: { ospf: ospfConfigs } },
+        { $set: { ospf: nextOspf } },
         { new: true, runValidators: true }
       );
 
@@ -4044,7 +4461,7 @@ class DevicesService {
         newDevice: updDevice
       });
       DevicesService.setLocationHeader(server, response, ids, orgList[0]);
-      return Service.successResponse(ospfConfigs, 202);
+      return Service.successResponse(sanitizeDeviceOspf(updDevice?.ospf ?? nextOspf), 202);
     } catch (e) {
       return Service.rejectResponse(
         e.message || 'Internal Server Error',
@@ -4211,7 +4628,7 @@ DevicesService.devicesIdCpuOptimizationGET = async ({ id, org }, { user }) => {
   try {
     // Get organization list for user access control
     const orgList = await getAccessTokenOrgList(user, org, false);
-    
+
     const device = await devices.findOne(
       { _id: new mongoose.Types.ObjectId(id), org: { $in: orgList } },
       '_id hostname cpuInfo interfaces policies versions'
@@ -4377,7 +4794,7 @@ DevicesService.devicesIdHardwarePUT = async ({ id, org, vRouterCores, powerSavin
 
     // Get organization list for access control
     const orgList = await getAccessTokenOrgList(user, org, true);
-    
+
     // Find the device using find() to get an array (required by dispatcher)
     const opDevice = await devices.find({
       _id: new mongoose.Types.ObjectId(id),
@@ -4411,7 +4828,7 @@ DevicesService.devicesIdHardwarePUT = async ({ id, org, vRouterCores, powerSavin
     const currentVppCores = device.cpuInfo?.vppCores || 1;
     const currentPowerSaving = device.cpuInfo?.powerSaving || false;
     const configuredVppCores = device.cpuInfo?.configuredVppCores || currentVppCores;
-    
+
     logger.info('Hardware configuration check', {
       deviceId: id,
       currentVppCores,
@@ -4421,10 +4838,10 @@ DevicesService.devicesIdHardwarePUT = async ({ id, org, vRouterCores, powerSavin
       requestedPowerSaving: powerSaving,
       cpuInfo: device.cpuInfo
     });
-    
+
     // Skip if both actual state and target config match the request
-    if (currentVppCores === vRouterCores && 
-        configuredVppCores === vRouterCores && 
+    if (currentVppCores === vRouterCores &&
+        configuredVppCores === vRouterCores &&
         currentPowerSaving === powerSaving) {
       return Service.successResponse({
         message: 'Hardware configuration is already set to these values and device is synchronized',
@@ -4435,7 +4852,7 @@ DevicesService.devicesIdHardwarePUT = async ({ id, org, vRouterCores, powerSavin
     // Update the device configuration in database
     device.cpuInfo = device.cpuInfo || {};
     device.cpuInfo.configuredVppCores = vRouterCores;
-    
+
     if (powerSaving !== undefined) {
       device.cpuInfo.powerSaving = powerSaving;
     }
@@ -4453,7 +4870,7 @@ DevicesService.devicesIdHardwarePUT = async ({ id, org, vRouterCores, powerSavin
     const {
       ids, status, message, errorCodes = []
     } = await dispatcher.apply(opDevice, 'modifyHardware',
-      user, { 
+      user, {
         org: orgList[0],
         meta: {
           cpuInfo: {

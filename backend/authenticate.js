@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const path = require('path');
 var passport = require('passport');
 var LocalStrategy = require('passport-local').Strategy;
 var JwtStrategy = require('passport-jwt').Strategy;
@@ -22,8 +23,9 @@ var ExtractJwt = require('passport-jwt').ExtractJwt;
 var User = require('./models/users');
 const Accounts = require('./models/accounts');
 const Accesstoken = require('./models/accesstokens');
-const { verifyToken, getToken } = require('./tokens');
-const { permissionMasks } = require('./models/membership');
+const { verifyToken, getToken, getRefreshToken } = require('./tokens');
+const { setAuthCookies } = require('./utils/authCookies');
+const { permissionMasks, getUserPermissions } = require('./models/membership');
 const { orgUpdateFromNull, getUserOrgByID } = require('./utils/membershipUtils');
 var configs = require('./configs')();
 const createError = require('http-errors');
@@ -48,10 +50,12 @@ exports.localPassport = passport.use(new LocalStrategy(User.authenticate()));
 var opts = {};
 opts.jwtFromRequest = ExtractJwt.fromAuthHeaderAsBearerToken();
 opts.secretOrKey = configs.get('userTokenSecretKey');
-exports.jwtPassport = passport.use('jwt', new JwtStrategy(opts, async (jwtPayload, done) => {
-  // prevent access sensitive resources with login token
-  if (jwtPayload.type === 'login') {
-    return done(null, false, { message: 'A login token is unauthorized to access this resource' });
+// Loaded on use so tests that never open a session do not connect to Mongo.
+const authSessions = () => require('./authSessions');
+exports.jwtPassport = passport.use('jwt', new JwtStrategy({ ...opts, passReqToCallback: true }, async (req, jwtPayload, done) => {
+  // prevent access sensitive resources with login or refresh tokens
+  if (jwtPayload.type === 'login' || jwtPayload.type === 'refresh') {
+    return done(null, false, { message: 'This token type cannot access this resource' });
   }
 
   // check if account exists on payload
@@ -61,8 +65,11 @@ exports.jwtPassport = passport.use('jwt', new JwtStrategy(opts, async (jwtPayloa
   let token = null;
   if (jwtPayload.type === 'app_access_token' || jwtPayload.type === 'app_access_key') {
     try {
+      if (!jwtPayload.id) return done(null, false, { message: 'Invalid token used' });
       token = await Accesstoken.findOne({ _id: jwtPayload.id });
-      if (!token) {
+      if (!token || token.isValid !== true ||
+          token.account?.toString() !== jwtPayload.account?.toString() ||
+          token.token !== opts.jwtFromRequest(req)) {
         return done(null, false, { message: 'Invalid token used' });
       }
     } catch (error) {
@@ -79,6 +86,14 @@ exports.jwtPassport = passport.use('jwt', new JwtStrategy(opts, async (jwtPayloa
       ]);
     
     if (user) {
+      // Application access keys and tokens are exempt from user-session checks.
+      if (!['app_access_key', 'app_access_token'].includes(jwtPayload.type)) {
+        if (!await authSessions().validateAccess(jwtPayload, user)) {
+          return done(null, false, { message: 'Session revoked' });
+        }
+        user.authSessionId = jwtPayload.sid;
+        user.authTime = Number.isFinite(jwtPayload.authTime) ? jwtPayload.authTime : null;
+      }
       const res = await setUserPerms(user, jwtPayload, token);
       return res === true
         ? done(null, user)
@@ -106,6 +121,12 @@ passport.use('jwt-login', new JwtStrategy(opts, async (jwtPayload, done) => {
       ]);
     
     if (user) {
+      if (!Number.isInteger(jwtPayload.authVersion) ||
+          jwtPayload.authVersion !== (user.authVersion ?? 0)) {
+        return done(null, false, { message: 'Login token revoked' });
+      }
+      user.accessToken = false;
+      user.authTokenType = 'login';
       return done(null, user);
     } else {
       done(null, false, { message: 'Invalid Token' });
@@ -126,8 +147,20 @@ const setUserPerms = async (user, jwtPayload, token = null) => {
       jwtPayload.mfaVerified !== true) return false;
 
   user.accessToken = isAccessToken;
+  user.authTokenType = isAccessToken ? jwtPayload.type : 'session';
   user.jwtAccount = jwtPayload.account;
-  user.perms = jwtPayload.perms;
+
+  // Normal-user perms are trusted only while the token account and org still
+  // match the current selection. Compare as strings so ObjectId and null agree
+  // with the signed claim. After organizations/select changes defaultOrg,
+  // recompute. App access keys and tokens keep their permission source below.
+  const currentOrgId = user.defaultOrg && user.defaultOrg._id;
+  const orgMatchesToken = String(currentOrgId) === String(jwtPayload.org);
+  if (!isAccessToken && !(isValidAccount && orgMatchesToken)) {
+    user.perms = await getUserPermissions(user);
+  } else {
+    user.perms = jwtPayload.perms;
+  }
 
   // override user default account with account stored on jwtPayload
   if (isAccessToken) {
@@ -135,13 +168,15 @@ const setUserPerms = async (user, jwtPayload, token = null) => {
 
     if (!userAccount) {
       logger.warn('Could not find account by jwt payload', {
-        params: { jwtPayload: jwtPayload }
+        params: { tokenId: jwtPayload.id, account: jwtPayload.account }
       });
 
       return false;
     }
 
     user.defaultAccount = userAccount;
+    // A scoped app access key or token must not inherit its creator's global admin.
+    user.admin = false;
 
     // retrieve permissions from token
     if (jwtPayload.type === 'app_access_key') {
@@ -158,6 +193,7 @@ const setUserPerms = async (user, jwtPayload, token = null) => {
 
   return true;
 };
+exports.setUserPerms = setUserPerms;
 
 // const extractUserFromToken = (req) => {
 //     if (!req.headers || !req.headers.authorization) return "";
@@ -228,13 +264,42 @@ exports.verifyUserLocal = async function (req, res, next) {
   })(req, res, next);
 };
 
+function normalizeRequestPath (req) {
+  let rawUrl = '';
+  if (typeof req.originalUrl === 'string' && req.originalUrl.length > 0) {
+    rawUrl = req.originalUrl;
+  } else if (typeof req.baseUrl === 'string' && req.baseUrl.length > 0) {
+    const subPath = typeof req.path === 'string'
+      ? req.path
+      : (typeof req.url === 'string' ? req.url : '');
+    rawUrl = req.baseUrl + subPath;
+  } else if (typeof req.url === 'string' && req.url.length > 0) {
+    rawUrl = req.url;
+  } else if (typeof req.path === 'string' && req.path.length > 0) {
+    rawUrl = req.path;
+  }
+  const pathWithoutQuery = rawUrl.split('?')[0];
+  let decodedPath = pathWithoutQuery;
+  try {
+    decodedPath = decodeURIComponent(pathWithoutQuery);
+  } catch {
+    // Keep undecoded path if percent-encoding is malformed.
+  }
+  return decodedPath.replace(/\/{2,}/g, '/').toLowerCase();
+}
+
 exports.verifyUserJWT = function (req, res, next) {
   // Allow options to pass through without verification for preflight options requests
   if (req.method === 'OPTIONS') {
     logger.debug('verifyUserJWT: OPTIONS request');
     return next();
-    // Check if an API call
-  } else if (req.originalUrl.startsWith('/api') || req.originalUrl.includes('/mfa')) {
+  }
+  // Use the full request URL (not router-relative req.path) and normalize
+  // case-insensitively so mounted routes like /api/users/me are protected and
+  // /API/... cannot skip this gate.
+  const requestPath = normalizeRequestPath(req);
+  // Check if an API call
+  if (requestPath.startsWith('/api') || requestPath.includes('/mfa')) {
     passport.authenticate('jwt', { session: false }, async (err, user, info) => {
       if (err || !user) {
         // If the JWT token has expired, but the request
@@ -242,12 +307,32 @@ exports.verifyUserJWT = function (req, res, next) {
         // and attach a new token to the response.
         // TBD: Maintain refresh tokens in database and add
         // check also if the refresh token hasn't been revoked.
-        if (info && info.name === 'TokenExpiredError' &&
-                    req.headers['refresh-token']) {
+        // The refresh cookie is authoritative for browsers. The header remains
+        // the fallback for non-browser clients.
+        const presentedRefresh = req.cookies?.refreshToken || req.headers['refresh-token'];
+        if (info && info.name === 'TokenExpiredError' && presentedRefresh) {
           try {
-            const refreshToken = req.headers['refresh-token'];
-            await verifyToken(refreshToken);
-            const decodedToken = jwt.decode(refreshToken);
+            const refreshToken = presentedRefresh;
+            const decodedToken = await verifyToken(refreshToken);
+            const expiredAccessToken = opts.jwtFromRequest(req);
+            const expiredPayload = expiredAccessToken && jwt.decode(expiredAccessToken);
+            if (decodedToken.type !== 'refresh' || !decodedToken._id ||
+                !expiredPayload?._id ||
+                decodedToken._id.toString() !== expiredPayload._id.toString()) {
+              return next(createError(401, 'Invalid refresh token'));
+            }
+            // Session-bound refresh must match the expired access token field for field.
+            // A typed bearer (including a refresh JWT) cannot be rotated.
+            const sessionBound = Boolean(decodedToken.sid || decodedToken.jti ||
+              expiredPayload.sid || expiredPayload.type);
+            if (sessionBound && (expiredPayload.type ||
+                !decodedToken.sid || !decodedToken.jti ||
+                expiredPayload.account !== decodedToken.account ||
+                expiredPayload.sid !== decodedToken.sid ||
+                expiredPayload.authVersion !== decodedToken.authVersion ||
+                expiredPayload.mfaVerified !== decodedToken.mfaVerified)) {
+              return next(createError(401, 'Invalid refresh session'));
+            }
             const userDetails = await User
               .findOne({ _id: decodedToken._id })
               .populate('defaultOrg')
@@ -265,24 +350,34 @@ exports.verifyUserJWT = function (req, res, next) {
               }
             }
 
-            // Attach the token to the headers and let
-            // the request continue to the next middleware.
+            if (!decodedToken.sid || !decodedToken.jti) {
+              return next(createError(401, 'Invalid refresh session'));
+            }
+            const rotated = await authSessions().rotateRefresh(decodedToken, userDetails);
+            userDetails.authSessionId = rotated.sid;
+            // Preserve the original interactive authentication timestamp across refreshes
+            // so token rotation never extends a recent-reauth window.
+            userDetails.authTime = Number.isFinite(decodedToken.authTime)
+              ? decodedToken.authTime
+              : null;
             req.user = userDetails;
-            const token = await getToken(req, { mfaVerified: decodedToken.mfaVerified ?? false });
-            res.setHeader('Refresh-JWT', token);
-
-            // Manually set the user details and permissions
-            // since passport's JWT strategy callback will not
-            // be called.
+            const token = await getToken(req, {
+              mfaVerified: decodedToken.mfaVerified ?? false
+            });
             const jwtPayload = jwt.decode(token);
             if (!await setUserPerms(userDetails, jwtPayload)) {
               return next(createError(401, 'Two-factor authentication required'));
             }
+            res.setHeader('Refresh-JWT', token);
+            const nextRefresh = await getRefreshToken(req, {
+              sid: rotated.sid,
+              jti: rotated.jti,
+              mfaVerified: decodedToken.mfaVerified
+            });
+            res.setHeader('Refresh-Token', nextRefresh);
+            setAuthCookies(req, res, token, nextRefresh);
             user = userDetails;
           } catch (err) {
-            if (req.header('Origin') !== undefined) {
-              res.setHeader('Access-Control-Allow-Origin', req.header('Origin'));
-            }
             if (err.name === 'TokenExpiredError') {
               logger.info('User refresh token expired', { params: { err: err.message }, req: req });
               return next(createError(401, 'session expired'));
@@ -295,9 +390,6 @@ exports.verifyUserJWT = function (req, res, next) {
               : next(createError(401));
           }
         } else {
-          if (req.header('Origin') !== undefined) {
-            res.setHeader('Access-Control-Allow-Origin', req.header('Origin'));
-          }
           const [errMsg, status, responseMsg] = err
             ? [err.message, 500, 'Internal server error']
             : [info.message, 401, info.message];
@@ -324,9 +416,12 @@ exports.verifyUserJWT = function (req, res, next) {
 };
 
 exports.verifyAdmin = function (req, res, next) {
-  // Allow access to admin users only
-  return !req.user.admin
-    ? next(createError(403, 'You are not authorized for this operation')) : next();
+  // Allow access to admin users only. An app access key or token never qualifies,
+  // even if the creator user document is a global admin.
+  if (req.user?.accessToken || !req.user?.admin) {
+    return next(createError(403, 'You are not authorized for this operation'));
+  }
+  return next();
 };
 
 /**
@@ -370,6 +465,9 @@ exports.verifyPermissionEx = function (serviceName, { method, user, openapi }) {
     case 'configurationRestServersGET':
     case 'notificationsConfEmailsPUT':
       return true;
+    case 'membersIdResetMfaPOST':
+      // Self/owner authorization and recent reauth are enforced in MembersService
+      return true;
   }
 
   return (user.perms[accessType] & permissionMasks[restCommand]);
@@ -379,9 +477,47 @@ exports.validatePassword = function (password) {
   return (password !== null && password !== undefined && password.length >= 8);
 };
 
+exports.validateRegistrationPassword = function (password) {
+  if (typeof password !== 'string' || password.length < 12) return false;
+  const classes = [
+    /[a-z]/.test(password),
+    /[A-Z]/.test(password),
+    /[0-9]/.test(password),
+    /[^a-zA-Z0-9\s]/.test(password)
+  ].filter(Boolean).length;
+  return classes >= 3;
+};
+
+const REAUTH_MAX_AGE_SECONDS = 15 * 60;
+
+function isAppCredential (user) {
+  return Boolean(
+    user?.accessToken ||
+    user?.authTokenType === 'app_access_key' ||
+    user?.authTokenType === 'app_access_token'
+  );
+}
+
+function hasRecentReauth (user, nowSeconds = Math.floor(Date.now() / 1000)) {
+  if (!user || isAppCredential(user) || user.authTokenType !== 'session') return false;
+  if (!Number.isFinite(user.authTime)) return false;
+  const age = nowSeconds - user.authTime;
+  return age >= 0 && age <= REAUTH_MAX_AGE_SECONDS;
+}
+
+function isApiUsersPath (requestPath) {
+  if (typeof requestPath !== 'string' || !requestPath.startsWith('/')) return false;
+  const normalized = path.posix.normalize(requestPath);
+  return normalized === '/api/users' || normalized.startsWith('/api/users/');
+}
+
+exports.REAUTH_MAX_AGE_SECONDS = REAUTH_MAX_AGE_SECONDS;
+exports.isAppCredential = isAppCredential;
+exports.hasRecentReauth = hasRecentReauth;
+
 exports.verifyUserOrLoginJWT = function (req, res, next) {
-  // Allow options to pass through without verification for preflight options requests
-  if (!req.originalUrl.startsWith('/api/users')) {
+  const requestPath = normalizeRequestPath(req);
+  if (!isApiUsersPath(requestPath)) {
     return next(createError(403, "You don't have permission to perform this operation"));
   }
 
@@ -389,6 +525,9 @@ exports.verifyUserOrLoginJWT = function (req, res, next) {
     if (err || !user) {
       logger.warn('JWT verification failed', { params: { err: err?.message }, req: req });
       return next(createError(401));
+    }
+    if (isAppCredential(user)) {
+      return next(createError(403, 'API credentials cannot access this resource'));
     }
     req.user = user;
     return next();

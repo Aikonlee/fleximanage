@@ -24,6 +24,7 @@ const { devices } = require('../models/devices');
 const logger = require('../logging/logging')({ module: module.filename, type: 'periodic' });
 const configs = require('../configs')();
 const ha = require('../utils/highAvailability')(configs.get('redisUrl'));
+const connectDevicePrefix = configs.get('connectDevicePrefix') ?? 'fw-conn';
 
 /***
  * This class periodically updates devices/tunnels statuses from memory to db
@@ -37,6 +38,7 @@ class StatusesInDb {
     this.runTask = this.runTask.bind(this);
     this.updateTunnelsStatuses = this.updateTunnelsStatuses.bind(this);
     this.updateDevicesStatuses = this.updateDevicesStatuses.bind(this);
+    this.tunnelWritesInProgress = new Set();
 
     // Task information
     this.taskInfo = {
@@ -236,52 +238,123 @@ class StatusesInDb {
   }
 
   /**
+  * Read the connection leases maintained by Connections on connect and pong.
+  */
+  async readConnectionLeases (machineIds) {
+    const ids = [...new Set(machineIds)];
+    if (!ids.length) return new Set();
+
+    const keys = ids.map(id => `${connectDevicePrefix}:${id}`);
+    const leases = await new Promise((resolve, reject) => {
+      connections.redisClient.mget(keys, (err, owners) => {
+        if (err) reject(err);
+        else resolve(owners);
+      });
+    });
+    return new Set(ids.filter((id, index) => leases[index]));
+  }
+
+  /**
+  * Reconcile expired leases even when the HA writer did not own the closed socket.
+  */
+  async queueExpiredTunnelStatuses (orgs) {
+    const scopedOrgs = orgs && new Set(orgs.map(String));
+    const observed = new Map(deviceStatus.getTunnelStatusDevices(scopedOrgs).map(id => [
+      id, deviceStatus.getDeviceStatus(id)
+    ]));
+    const leased = await this.readConnectionLeases(observed.keys());
+    for (const [id, status] of observed) {
+      if (!leased.has(id) && deviceStatus.getDeviceStatus(id) === status) {
+        deviceStatus.removeDeviceStatus(id);
+      }
+    }
+  }
+
+  /**
   * Stores modified tunnels statuses from memory to DB
   * @async
   * @param  {array|null} orgs organizations ids array
   * @return {void}
   */
   async updateTunnelsStatuses (orgs = null) {
-    for (const org of orgs || deviceStatus.getTunnelsStatusOrgs()) {
-      const tunnelsStatuses = deviceStatus.getTunnelsStatusByOrg(org);
-      if (tunnelsStatuses && Object.keys(tunnelsStatuses).length > 0) {
-        const tunnelsByStatus = {};
-        for (const tunnelNum in tunnelsStatuses) {
-          const sides = Object.entries(tunnelsStatuses[tunnelNum]);
-          let status = sides.length > 0 && sides.every(s => s[1] === 'up') ? 'up' : 'down';
-          if (status === 'up') {
-            // check if still connected
-            if (sides.some(s => !connections.isConnected(s[0]))) {
-              status = 'down';
-            }
+    try {
+      await this.queueExpiredTunnelStatuses(orgs);
+    } catch (err) {
+      logger.warn('Failed to read tunnel endpoint leases', { params: { message: err.message } });
+      return;
+    }
+
+    for (const orgId of orgs || deviceStatus.getTunnelsStatusOrgs()) {
+      const org = String(orgId);
+      const pending = deviceStatus.getTunnelsStatusByOrg(org);
+      if (!pending || this.tunnelWritesInProgress.has(org)) continue;
+
+      this.tunnelWritesInProgress.add(org);
+      const batch = { ...pending };
+      try {
+        const orgFilter = new mongoose.Types.ObjectId(org);
+        const affectedTunnels = await tunnels.find(
+          { org: orgFilter, num: { $in: Object.keys(batch).map(Number) } },
+          'num deviceA deviceB peer'
+        ).populate('deviceA deviceB', 'machineId').lean();
+
+        const endpointIds = tunnel => tunnel.peer
+          ? [tunnel.deviceA?.machineId]
+          : [tunnel.deviceA?.machineId, tunnel.deviceB?.machineId];
+        const leased = await this.readConnectionLeases(
+          affectedTunnels.flatMap(endpointIds).filter(Boolean)
+        );
+        const tunnelsByStatus = { up: [], down: [] };
+        const acknowledged = { ...batch };
+        for (const tunnel of affectedTunnels) {
+          const sides = deviceStatus.getTunnelsStatusByOrg(org)?.[tunnel.num];
+          if (sides !== batch[tunnel.num]) {
+            delete acknowledged[tunnel.num];
+            continue;
           }
-          if (!tunnelsByStatus[status]) tunnelsByStatus[status] = [];
-          tunnelsByStatus[status].push(+tunnelNum);
+          const endpointStates = endpointIds(tunnel).map(machineId => {
+            const status = deviceStatus.getDeviceStatus(machineId);
+            const reported = status?.tunnelStatus?.[tunnel.num]?.status;
+            if (!leased.has(machineId)) {
+              // The lease can expire after the sweep. Recheck if this report is still cached.
+              if (reported === 'up') delete acknowledged[tunnel.num];
+              return 'down';
+            }
+
+            // A surviving lease can belong to the old socket or a new owner during handoff.
+            if (sides[machineId] === 'closed') return 'pending';
+            if (reported !== 'up') return 'down';
+            const info = connections.getDeviceInfo(machineId);
+            const ready = info?.ready && (!info.socket || connections.isSocketAlive(info.socket));
+            return ready ? 'up' : 'pending';
+          });
+          if (endpointStates.includes('down')) {
+            tunnelsByStatus.down.push(tunnel.num);
+          } else if (endpointStates.includes('pending')) {
+            delete acknowledged[tunnel.num];
+          } else {
+            tunnelsByStatus.up.push(tunnel.num);
+          }
         }
+
         const updateOps = [];
-        for (const status in tunnelsByStatus) {
+        for (const [status, nums] of Object.entries(tunnelsByStatus)) {
+          if (nums.length === 0) continue;
           updateOps.push({
             updateMany: {
-              filter: {
-                org: new mongoose.Types.ObjectId(org),
-                num: { $in: tunnelsByStatus[status] }
-              },
-              update: { $set: { status: status } }
+              filter: { org: orgFilter, num: { $in: nums } },
+              update: { $set: { status } }
             }
           });
         }
-        // Update in db
-        if (updateOps.length) {
-          try {
-            // Clear in memory before updating the db
-            deviceStatus.clearTunnelsStatusByOrg(org);
-            await tunnels.collection.bulkWrite(updateOps);
-          } catch (err) {
-            logger.warn('Failed to update tunnels status in database', {
-              params: { message: err.message }
-            });
-          }
-        }
+        if (updateOps.length) await tunnels.collection.bulkWrite(updateOps);
+        deviceStatus.clearTunnelsStatusByOrg(org, acknowledged);
+      } catch (err) {
+        logger.warn('Failed to update tunnels status in database', {
+          params: { message: err.message }
+        });
+      } finally {
+        this.tunnelWritesInProgress.delete(org);
       }
     }
   }

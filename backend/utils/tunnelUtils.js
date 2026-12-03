@@ -61,16 +61,26 @@ function generateTunnelParams (tunnelNum, tunnelRange) {
   };
 };
 
+// PSK SA key lengths, in hex characters (2 hex chars = 1 byte):
+// - crypto: 16 bytes, required by aes-cbc-128
+// - integrity: 32 bytes, the full SHA-256 key size used by hmac-sha2-256-128
+// Whether older VPP/agent releases accept the 32 byte integrity key has NOT
+// been verified from source in this repository; it needs real interop evidence.
+const IPSEC_CRYPTO_KEY_HEX_LENGTH = 32;
+const IPSEC_INTEGRITY_KEY_HEX_LENGTH = 64;
+
 /**
- * Generates random keys that will be used for tunnels creation
- * @return {{key1: number, key2: number, key3: number, key4: number}}
+ * Generates random keys that will be used for tunnels creation.
+ * key1/key3 -> local/remote 'crypto-key' (16 bytes, 32 hex chars)
+ * key2/key4 -> local/remote 'integr-key' (32 bytes, 64 hex chars)
+ * @return {{key1: string, key2: string, key3: string, key4: string}}
  */
 const generateRandomKeys = () => {
   return {
-    key1: randomNum(32, 16),
-    key2: randomNum(32, 16),
-    key3: randomNum(32, 16),
-    key4: randomNum(32, 16)
+    key1: randomNum(IPSEC_CRYPTO_KEY_HEX_LENGTH, 16),
+    key2: randomNum(IPSEC_INTEGRITY_KEY_HEX_LENGTH, 16),
+    key3: randomNum(IPSEC_CRYPTO_KEY_HEX_LENGTH, 16),
+    key4: randomNum(IPSEC_INTEGRITY_KEY_HEX_LENGTH, 16)
   };
 };
 

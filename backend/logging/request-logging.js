@@ -27,15 +27,17 @@ const { combine, timestamp, json } = format;
 // expressWinston.requestWhitelist.push('body');
 // expressWinston.responseWhitelist.push('body');
 
-// Add custom request parameters
-expressWinston.requestWhitelist.push('userId');
-expressWinston.requestWhitelist.push('id');
-expressWinston.requestWhitelist.push('ip');
-
-// Sensitive data to be excluded from logs
-const headersBlackList = [
-  'authorization'
-];
+// Use an explicit allowlist: request headers and structured query parameters can
+// contain bearer tokens, cookies, reset links, or recovery material.
+const requestWhitelist = ['url', 'method', 'httpVersion', 'ip', 'userId', 'id'];
+const requestFilter = (req, key) => {
+  if (key === 'headers' || key === 'query' || key === 'body') return undefined;
+  const value = req[key];
+  if ((key === 'url' || key === 'originalUrl') && typeof value === 'string') {
+    return value.split('?', 1)[0];
+  }
+  return value;
+};
 
 // Env specific information
 const hostname = os.hostname();
@@ -71,7 +73,12 @@ const createLogEntry = (info) => {
   logEntry.periodic = {};
 
   // Event message + data
-  logEntry.event = { message: info.message, params: info.meta ? info.meta : {} };
+  const safeMessage = `HTTP ${req.method} ${requestFilter(req, 'url') || ''} ` +
+    `${info.meta?.res?.statusCode || ''}`;
+  logEntry.event = {
+    message: safeMessage.trim(),
+    params: info.meta ? info.meta : {}
+  };
 
   return logEntry;
 };
@@ -94,7 +101,8 @@ const loggerOptions = {
       format: logFileFormat
     })
   ],
-  headerBlacklist: headersBlackList,
+  requestWhitelist,
+  requestFilter,
   statusLevels: true
 };
 

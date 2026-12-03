@@ -6,6 +6,7 @@ import { FaRoute, FaTrash, FaSync, FaNetworkWired, FaExclamationTriangle } from 
 import { useNavigate } from 'react-router-dom';
 import api from '../services/api';
 import PageHeader from '../components/common/PageHeader';
+import { getTunnelStats } from './tunnelStats';
 import './Tunnels.css';
 import '../styles/unified-table.css';
 
@@ -46,17 +47,9 @@ const Tunnels = () => {
       const tunnelsResponse = await api.get('/tunnels');
       const tunnelsData = tunnelsResponse.data;
       
-      // Calculate stats
-      const connected = tunnelsData.filter(t => t.isActive).length;
-      const total = tunnelsData.length;
-      
       setDevices(deviceMap);
       setTunnels(tunnelsData);
-      setStats({
-        connected: connected,
-        disconnected: total - connected,
-        total: total
-      });
+      setStats(getTunnelStats(tunnelsData));
       setError(null);
       setLoading(false);
     } catch (error) {
@@ -299,7 +292,6 @@ const Tunnels = () => {
                 ospf: {
                   area: iface.ospf?.area || '0',
                   keyId: iface.ospf?.keyId || '',
-                  key: iface.ospf?.key || '',
                   cost: iface.ospf?.cost || 10
                 }
               };

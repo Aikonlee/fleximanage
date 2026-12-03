@@ -145,7 +145,7 @@ const handleTunnels = async (
       const deviceA = opDevices[idxA];
       const deviceB = opDevices[idxB];
 
-      // Tunnels are supported only between devices of the same router version
+      // Check router versions before applying encryption-specific requirements.
       const [verA, verB] = [deviceA.versions.router, deviceB.versions.router];
       if (!routerVersionsCompatible(verA, verB)) {
         logger.warn('Tunnel creation failed', {
@@ -158,12 +158,13 @@ const handleTunnels = async (
       // only devices with version of agent >= 4
       // are supported for creating tunnels with none encryption method
       if (encryptionMethod === 'none') {
-              let noneEncryptionValidated = true;
-              for (const device of [deviceA, deviceB]) {
-                const majorAgentVersion = getMajorVersion(device.versions?.agent);
-                if (majorAgentVersion < 4) {
-                  const reason = 'None encryption method not supported';
-                  logger.warn('Tunnel creation failed', {              params: { reason, machineId: device.machineId }
+        let noneEncryptionValidated = true;
+        for (const device of [deviceA, deviceB]) {
+          const majorAgentVersion = getMajorVersion(device.versions?.agent);
+          if (majorAgentVersion < 4) {
+            const reason = 'None encryption method not supported';
+            logger.warn('Tunnel creation failed', {
+              params: { reason, machineId: device.machineId }
             });
             reasons.add(`${reason} on some of devices.`);
             noneEncryptionValidated = false;
@@ -1509,6 +1510,45 @@ const bulkUpdate = async (updateOps) => {
 };
 
 /**
+ * Resolves the organization used for tunnel deletion. A populated org that has
+ * a tunnelRange is used as is. Otherwise the org is fetched by the requesting
+ * (authorized) organization id, never by an id taken from tunnel data alone.
+ * Query errors are logged (message only) and re-thrown unchanged.
+ * @param  {Object|string} populatedOrg org as populated/aggregated on the tunnel
+ * @param  {string|Object} requestOrgId organization id of the request
+ * @return {Object} organization with _id and tunnelRange
+ */
+const resolveOrgForTunnelDeletion = async (populatedOrg, requestOrgId) => {
+  const sameId = (a, b) => a != null && b != null && String(a) === String(b);
+  const isUsable = o => o && typeof o === 'object' &&
+    typeof o.tunnelRange === 'string' && o.tunnelRange.length > 0 && o._id != null;
+
+  if (isUsable(populatedOrg) && sameId(populatedOrg._id, requestOrgId)) {
+    return populatedOrg;
+  }
+
+  if (!requestOrgId) {
+    throw new Error('Delete tunnels failed. Organization is not specified');
+  }
+
+  let org;
+  try {
+    org = await orgModel.findById(requestOrgId).select('_id tunnelRange').lean();
+  } catch (err) {
+    logger.error('Delete tunnels failed to fetch organization',
+      { params: { orgId: requestOrgId, error: err.message } });
+    throw err;
+  }
+
+  if (!isUsable(org) || !sameId(org._id, requestOrgId)) {
+    logger.error('Delete tunnels failed. Organization not found or has no tunnel range',
+      { params: { orgId: requestOrgId } });
+    throw new Error('Delete tunnels failed. Organization not found or invalid');
+  }
+  return org;
+};
+
+/**
  * This function is called when deleting a tunnel
  * @async
  * @param  {Array}    device    an array of the devices to be modified
@@ -1555,7 +1595,7 @@ const applyTunnelDel = async (devices, user, data) => {
   }
 
   if (devices && tunnelsArray.length > 0) {
-    const org = tunnelsArray[0].org;
+    const org = await resolveOrgForTunnelDeletion(tunnelsArray[0].org, data.org);
     const userName = user.username;
 
     const delPromises = [];
@@ -1603,8 +1643,8 @@ const applyTunnelDel = async (devices, user, data) => {
           fulfilled.push(...job);
         }
       } else {
-        const errorMsg = elem.reason && typeof elem.reason === 'object' 
-          ? elem.reason.message 
+        const errorMsg = elem.reason && typeof elem.reason === 'object'
+          ? elem.reason.message
           : String(elem.reason);
         if (!reasons.includes(errorMsg)) {
           reasons.push(errorMsg);

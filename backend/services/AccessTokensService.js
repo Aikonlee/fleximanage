@@ -44,7 +44,6 @@ class AccessTokensService {
         return {
           _id: record.id,
           name: record.name,
-          token: record.token,
           isValid: record.isValid,
           group: record.group,
           organization: record?.organization?.name || null,

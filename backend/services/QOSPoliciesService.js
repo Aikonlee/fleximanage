@@ -17,6 +17,7 @@
 
 const Service = require('./Service');
 const createError = require('http-errors');
+const escapeRegExp = require('lodash/escapeRegExp');
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
 const QOSPolicies = require('../models/qosPolicies');
 const QOSTrafficMap = require('../models/qosTrafficMap');
@@ -31,7 +32,7 @@ class QOSPoliciesService {
 
     // Duplicate names are not allowed in the same organization
     const hasDuplicateName = await QOSPolicies.findOne(
-      { org, name: { $regex: new RegExp(`^${name}$`, 'i') }, _id: { $ne: _id } }
+      { org, name: { $regex: new RegExp(`^${escapeRegExp(name)}$`, 'i') }, _id: { $ne: _id } }
     );
     if (hasDuplicateName) {
       return {
@@ -407,7 +408,7 @@ class QOSPoliciesService {
       // To each policy, attach the installation status of
       // each of the devices the policy is installed on.
       const qosPoliciesMeta = await QOSPolicies.aggregate([
-        { $match: { org: { $in: orgList.map(org => ObjectId(org)) } } },
+        { $match: { org: { $in: orgList.map(org => new ObjectId(org)) } } },
         {
           $project: {
             _id: 1,
@@ -527,7 +528,7 @@ class QOSPoliciesService {
    **/
   static async qosTrafficMapPUT ({ org, ...qosTrafficMapRequest }, { user }) {
     try {
-      const orgList = await getAccessTokenOrgList(user, org, false);
+      const orgList = await getAccessTokenOrgList(user, org, false, null, '', true);
       // todo: validate qos traffic map request
       await QOSTrafficMap.findOneAndUpdate(
         { org: { $in: orgList } },

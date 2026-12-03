@@ -27,17 +27,22 @@ const logger = require('../logging/logging')({ module: module.filename, type: 'r
 const mongoose = require('mongoose');
 const configs = require('../configs')();
 const randomKey = require('../utils/random-key');
+const { RESET_PASSWORD_TTL_MS } = require('../utils/emailTokenExpiry');
+// Invite links are accepted by the 1h reset-password $gte check. Dating the
+// stamp (7 days - 1h) ahead keeps that check true for 7 days, so an unverified
+// invitee is not locked out an hour later and can still set a password.
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const mailer = require('../utils/mailer')(
   configs.get('mailerHost'),
   configs.get('mailerPort'),
   configs.get('mailerBypassCert', 'boolean')
 );
 const webHooks = require('../utils/webhooks')();
-const { getToken } = require('../tokens');
+const authSessions = require('../authSessions');
 const Users = require('../models/users');
 const Accounts = require('../models/accounts');
 const Organizations = require('../models/organizations');
-const { getUserOrganizations } = require('../utils/membershipUtils');
+const { getUserOrganizations, getAccessTokenOrgList } = require('../utils/membershipUtils');
 const mongoConns = require('../mongoConns.js')();
 const NotificationsConf = require('../models/notificationsConf');
 const users = require('../models/users');
@@ -244,6 +249,21 @@ class MembersService {
    * limit Integer The numbers of items to return (optional)
    * returns List
    **/
+  static async memberScopeQuery (user, id) {
+    const query = {};
+    if (id !== undefined) query._id = id;
+    // App access keys are scoped to the key, not the creator's selected organization.
+    if (user.accessToken) {
+      const orgIds = await getAccessTokenOrgList(user, undefined, false);
+      query.account = user.defaultAccount._id;
+      query.$or = [
+        { to: 'organization', organization: { $in: orgIds || [] } }
+      ];
+      return query;
+    }
+    return null;
+  }
+
   static async membersGET ({ offset, limit }, { user }) {
     try {
       let userPromise = null;
@@ -252,7 +272,10 @@ class MembersService {
       // Account owners or members should be able to see all account users + groups +
       // all organizations users. Organization members should be
       // able to see all organization users
-      if (user.admin === true) {
+      const accessScope = await MembersService.memberScopeQuery(user);
+      if (accessScope) {
+        userPromise = membership.find(accessScope);
+      } else if (user.admin === true) {
         // Super admin: show all users from all accounts
         userPromise = membership.find({});
       } else if (user.perms.accounts & permissionMasks.get) {
@@ -304,17 +327,20 @@ class MembersService {
         _id: id,
         account: user.defaultAccount._id
       });
+      if (!targetUserMembership) throw createError(404, 'Member not found');
+      // The affected user is the one recorded on the membership, never the request body.
+      const targetUserId = targetUserMembership.user;
 
       // avoid giving the same user different roles in the same resource level
       const userMembershipInfo = await membership.findOne(
         MembersService.getMembershipQueryParams(
-          memberRequest.userId,
+          targetUserId,
           user,
           memberRequest,
           null,
           false)
       );
-      if (userMembershipInfo && (userMembershipInfo._id.toString()) !== memberRequest._id) {
+      if (userMembershipInfo && userMembershipInfo._id.toString() !== String(id)) {
         const errMsg = `This user already has a role in this ${memberRequest.userPermissionTo},
          please delete or edit the existing role.`;
         throw createError(400, errMsg);
@@ -336,7 +362,7 @@ class MembersService {
 
       // Update
       const member = await membership.findOneAndUpdate(
-        { _id: memberRequest._id, account: user.defaultAccount._id },
+        { _id: id, account: user.defaultAccount._id },
         {
           $set: {
             group: memberRequest.userPermissionTo === 'group' ? memberRequest.userEntity : '',
@@ -358,9 +384,13 @@ class MembersService {
         throw (new Error('Member not found'));
       }
 
+      // Permissions changed: invalidate every session of the membership's user.
+      const memberUserId = member.user?._id ?? targetUserId;
+      await authSessions.revokeAll(memberUserId);
+
       // Verify if default organization still accessible by the
       // user after the change, if not switch to another org
-      const _user = await Users.findOne({ _id: memberRequest.userId })
+      const _user = await Users.findOne({ _id: memberUserId })
         .populate('defaultAccount');
       if (!_user) {
         throw (new Error('User not found'));
@@ -373,7 +403,7 @@ class MembersService {
         if (!org) {
           // Get the first org available for this user
           const org0 = orgs[Object.keys(orgs)[0]] || null;
-          await Users.updateOne({ _id: memberRequest.userId }, { defaultOrg: org0._id });
+          await Users.updateOne({ _id: memberUserId }, { defaultOrg: org0._id });
         }
       }
 
@@ -404,8 +434,12 @@ class MembersService {
     // Check the user permission:
     // Account owners or members should be able to see all account users
     // + groups + all organizations users. Organization members should
-    //  be able to see all organization users
-    if (user.perms.accounts & permissionMasks.get) {
+    //  be able to see all organization users.
+    // An app access key uses its own org list, not the creator's defaultOrg.
+    const accessScope = await MembersService.memberScopeQuery(user, id);
+    if (accessScope) {
+      userPromise = membership.find(accessScope);
+    } else if (user.perms.accounts & permissionMasks.get) {
       userPromise = membership.find({
         _id: id,
         account: user.defaultAccount._id
@@ -536,6 +570,10 @@ class MembersService {
         account: membershipData.account
       });
 
+      // The membership (and possibly defaultAccount) changed: revoke every session of
+      // the user, including sessions bound to the account they were removed from.
+      if (userToDelete) await authSessions.revokeAll(userToDeleteId);
+
       const userDoc = await users.findOne({ _id: userToDeleteId });
       const userOrgList = await getUserOrganizations(userDoc);
       const userOrgsIds = Object.keys(userOrgList);
@@ -619,7 +657,12 @@ class MembersService {
           phoneNumber: '',
           admin: false,
           state: 'unverified',
-          emailTokens: { verify: '', invite: '', resetPassword: resetPWKey },
+          emailTokens: {
+            verify: '',
+            invite: '',
+            resetPassword: resetPWKey,
+            resetPasswordIssuedAt: new Date(Date.now() + (INVITE_TTL_MS - RESET_PASSWORD_TTL_MS))
+          },
           defaultAccount: user.defaultAccount._id,
           defaultOrg: memberRequest.userPermissionTo === 'organization'
             ? memberRequest.userEntity : null
@@ -683,7 +726,7 @@ class MembersService {
           ? `<b>Click below to set your password</b>
         <p><a href="${restUiUrl}/reset-password?id=${
           registerUser._id
-        }&t=${resetPWKey}">
+        }#t=${resetPWKey}">
           <button style="color:#fff;background-color:#F99E5B;
           border-color:#F99E5B;font-weight:400;text-align:center;
           vertical-align:middle;border:1px solid transparent;
@@ -696,6 +739,9 @@ class MembersService {
 
       await session.commitTransaction();
       session = null;
+
+      // An existing user gained a membership: drop sessions carrying the old privileges.
+      if (existingUser) await authSessions.revokeAll(existingUser._id);
 
       // Send webhooks only for users invited as account owners
       // changing the user role later will not send another hook
@@ -748,45 +794,89 @@ class MembersService {
    * id String numeric ID of the user to reset MFA for
    * returns 204
    */
-  static async membersIdResetMfaGET ({ id }, { user }, response) {
-    // user can reset MFA for himself only.
-    // Account owner can reset 2fa for all users in his account.
-    let allowedToReset = user._id.toString() === id; // user for himself.
-    if (!allowedToReset) {
-      // if user tried to reset someone else - make sure he is account owner.
-      const isAccountOwner = await membership.findOne({
-        user: user._id,
-        account: user.defaultAccount._id,
-        to: 'account',
-        role: 'owner'
-      });
-      allowedToReset = isAccountOwner !== null;
-    }
-    if (!allowedToReset) {
-      return Service.rejectResponse(
-        'No sufficient permissions for this operation', 400);
-    }
+  static async membersIdResetMfaPOST ({ id }, { user }) {
+    try {
+      // Lazy-require to avoid loading the auth module at service module-load time.
+      const { hasRecentReauth, isAppCredential } = require('../authenticate');
+      if (isAppCredential(user)) {
+        return Service.rejectResponse('API credentials cannot access this resource', 403);
+      }
+      if (!hasRecentReauth(user)) {
+        return Service.rejectResponse(
+          'Recent reauthentication is required for this operation',
+          403
+        );
+      }
 
-    // reset user mfa settings
-    await Users.findOneAndUpdate(
-      { _id: id },
-      {
-        $set: {
-          mfa: {
-            enabled: false,
-            secret: null,
-            unverifiedSecrets: [],
-            recoveryCodes: []
-          }
+      // user can reset MFA for himself only.
+      // Account owner can reset 2fa for users that are members of the account he owns.
+      const isSelf = user._id.toString() === String(id);
+      let targetId;
+      let currentAuthVersion;
+      if (isSelf) {
+        targetId = user._id;
+        currentAuthVersion = user.authVersion ?? 0;
+      } else {
+        const accountId = user.defaultAccount?._id;
+        if (!accountId || !mongoose.isValidObjectId(id)) {
+          return Service.rejectResponse('No sufficient permissions for this operation', 400);
         }
-      },
-      { upsert: false }
-    );
+        // The caller must own the account AND the target must belong to that same account.
+        const [isAccountOwner, targetMembership] = await Promise.all([
+          membership.findOne({
+            user: user._id,
+            account: accountId,
+            to: 'account',
+            role: 'owner'
+          }),
+          membership.findOne({ user: id, account: accountId })
+        ]);
+        if (!isAccountOwner || !targetMembership) {
+          return Service.rejectResponse('No sufficient permissions for this operation', 400);
+        }
+        const existingTarget = await Users.findOne({ _id: id }, { _id: 1, authVersion: 1 });
+        if (!existingTarget) return Service.rejectResponse('User not found', 404);
+        targetId = existingTarget._id ?? id;
+        currentAuthVersion = existingTarget.authVersion ?? 0;
+      }
 
-    const token = await getToken({ user }, { mfaVerified: false });
-    response.setHeader('Refresh-JWT', token);
+      const versionFilter = currentAuthVersion === 0
+        ? { _id: targetId, $or: [{ authVersion: 0 }, { authVersion: { $exists: false } }] }
+        : { _id: targetId, authVersion: currentAuthVersion };
 
-    return Service.successResponse(null, 204);
+      // Atomically reset user MFA settings and increment authVersion on matching version.
+      const target = await Users.findOneAndUpdate(
+        versionFilter,
+        {
+          $set: {
+            mfa: {
+              enabled: false,
+              secret: null,
+              unverifiedSecrets: [],
+              recoveryCodes: []
+            }
+          },
+          $inc: { authVersion: 1 }
+        },
+        { upsert: false, new: true }
+      );
+      if (!target) {
+        return Service.rejectResponse('Conflict: user authentication state changed', 409);
+      }
+
+      // Invalidate all prior sessions of the target; no replacement token is issued.
+      await authSessions.revokeAll(target._id, {
+        incrementAuthVersion: false,
+        expectedAuthVersion: target.authVersion
+      });
+
+      return Service.successResponse(null, 204);
+    } catch (e) {
+      return Service.rejectResponse(
+        e.message || 'Internal Server Error',
+        e.status || 500
+      );
+    }
   }
 
   static async membersOptionsTypeGET ({ type }, { user }) {

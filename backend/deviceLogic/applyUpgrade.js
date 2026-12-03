@@ -23,7 +23,9 @@ const deviceQueues = require('../utils/deviceQueue')(
   configs.get('redisUrl')
 );
 const { devices } = require('../models/devices');
-const { getMajorVersion, getMinorVersion } = require('../versioning');
+const {
+  getMajorVersion, getMinorVersion, isSemVer, isVersionGreaterEquals
+} = require('../versioning');
 const logger = require('../logging/logging')({ module: module.filename, type: 'job' });
 
 // Hold scripts to run before a version. Key = Major.Minor version, value = script to execute
@@ -135,8 +137,11 @@ const queueOsUpgradeJobs = (devices, user, orgId, reasons) => {
   return jobs;
 };
 
+const isComparableVersion = version =>
+  typeof version === 'string' && isSemVer(version) && version.split('.').length === 3;
+
 /**
- * Applies the upgrade request on all requested devices
+ * Applies the upgrade request on eligible devices
  * @async
  * @param  {Array}    device    an array of the devices to be modified
  * @param  {Object}   user      User object
@@ -148,9 +153,39 @@ const apply = async (opDevices, user, data) => {
 
   const swUpdater = DevSwUpdater.getSwVerUpdaterInstance();
   const version = await swUpdater.getLatestDevSwVersion();
+  if (!isComparableVersion(version)) {
+    return {
+      ids: [],
+      status: 'partially completed',
+      message: 'No upgrade jobs queued because of an invalid or missing target version.'
+    };
+  }
+
+  const reasons = new Set();
+  const eligibleDevices = opDevices.filter(dev => {
+    const installed = dev.versions?.device;
+    if (!isComparableVersion(installed)) {
+      reasons.add('Some devices have an invalid or missing device version.');
+      return false;
+    }
+    if (!isVersionGreaterEquals(installed, version)) return true;
+
+    reasons.add(isVersionGreaterEquals(version, installed)
+      ? 'Some devices are already at the target version.'
+      : 'Downgrades are disabled for devices above the target version.');
+    return false;
+  });
+
+  const status = reasons.size > 0 ? 'partially completed' : 'completed';
+  const message = reasons.size > 0
+    ? `Upgrade jobs queued for ${eligibleDevices.length} of ${opDevices.length} devices. ` +
+      [...reasons].join(' ')
+    : '';
+  if (eligibleDevices.length === 0) return { ids: [], status, message };
+
   const userName = user.username;
   const org = data.org;
-  const jobResults = await queueUpgradeJobs(opDevices, userName, org, version);
+  const jobResults = await queueUpgradeJobs(eligibleDevices, userName, org, version);
   jobResults.forEach(job => {
     logger.info('Upgrade device job queued', {
       params: { jobId: job.id, version: version },
@@ -158,12 +193,12 @@ const apply = async (opDevices, user, data) => {
     });
   });
 
-  // Set the upgrade job pending flag for all devices.
+  // Set the upgrade job pending flag for devices with queued jobs.
   // This prevents queuing additional periodic upgrade tasks as long
   // as there's a pending upgrade task in a device's queue.
-  const deviceIDs = opDevices.map(dev => { return dev._id; });
+  const deviceIDs = eligibleDevices.map(dev => dev._id);
   await setQueuedUpgradeFlag(deviceIDs, org, true);
-  return { ids: jobResults.map(job => job.id), status: 'completed', message: '' };
+  return { ids: jobResults.map(job => job.id), status, message };
 };
 
 /**

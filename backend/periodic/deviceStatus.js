@@ -76,6 +76,7 @@ class DeviceStatus {
     this.clearDevicesStatusByOrg = this.clearDevicesStatusByOrg.bind(this);
 
     this.tunnelsStatusByOrg = {};
+    this.tunnelStatusOrgByDevice = new Map();
     this.setTunnelsStatusByOrg = this.setTunnelsStatusByOrg.bind(this);
     this.getTunnelsStatusByOrg = this.getTunnelsStatusByOrg.bind(this);
     this.clearTunnelsStatusByOrg = this.clearTunnelsStatusByOrg.bind(this);
@@ -1186,24 +1187,15 @@ class DeviceStatus {
         this.status[machineId].tunnelStatus = {};
       }
 
-      // Generate tunnel notifications
-      const tunnelStatusEntries = Object.entries(tunnelStatus);
-      await Promise.all(tunnelStatusEntries.map(async entry => {
-        const [tunnelID, tunnelState] = entry;
-        const firstTunnelUpdate = !this.status[machineId].tunnelStatus[tunnelID];
+      const currentTunnelStatus = this.status[machineId].tunnelStatus;
+      await Promise.all(Object.entries(tunnelStatus).map(async ([tunnelID, tunnelState]) => {
+        const previous = currentTunnelStatus[tunnelID];
+        const firstTunnelUpdate = !previous;
+        currentTunnelStatus[tunnelID] = tunnelState;
 
-        // Update changed tunnel status in memory by org
-        if ((firstTunnelUpdate ||
-          tunnelState.status !== this.status[machineId].tunnelStatus[tunnelID].status)) {
+        if (firstTunnelUpdate || previous.status !== tunnelState.status) {
           this.setTunnelsStatusByOrg(org, tunnelID, machineId, tunnelState.status);
-        }
 
-        // Generate a notification if tunnel status has changed since
-        // the last update
-        if (
-          (firstTunnelUpdate ||
-           tunnelState.status !== this.status[machineId].tunnelStatus[tunnelID].status)
-        ) {
           const targets = {
             deviceId,
             tunnelId: tunnelID,
@@ -1232,15 +1224,14 @@ class DeviceStatus {
             deviceInfo.version);
           if (!isCustomNotificationsSupported) {
             await this.processTunnelNotificationsForOldDevices('Link/Tunnel default drop rate',
-              this.status[machineId]?.tunnelStatus[tunnelID]?.drop_rate,
+              previous?.drop_rate,
               tunnelState.drop_rate, firstTunnelUpdate, deviceInfo, targets, '%', 5, 20);
             await this.processTunnelNotificationsForOldDevices('Link/Tunnel round trip time',
-              this.status[machineId]?.tunnelStatus[tunnelID]?.rtt, tunnelState.rtt,
+              previous?.rtt, tunnelState.rtt,
               firstTunnelUpdate, deviceInfo, targets, 'ms', 300, 600);
           }
         }
       }));
-      Object.assign(this.status[machineId].tunnelStatus, rawStats.tunnel_stats);
     }
 
     // Set interface rx/tx rates in memory
@@ -1273,9 +1264,21 @@ class DeviceStatus {
    * @return {void}
    */
   removeDeviceStatus (deviceID) {
-    if (deviceID && this.status[deviceID]) {
-      delete this.status[deviceID];
+    const status = this.status[deviceID];
+    const org = this.tunnelStatusOrgByDevice.get(deviceID);
+    for (const tunnelID of Object.keys(status?.tunnelStatus ?? {})) {
+      this.setTunnelsStatusByOrg(org, tunnelID, deviceID, 'closed');
     }
+    delete this.status[deviceID];
+    this.tunnelStatusOrgByDevice.delete(deviceID);
+  }
+
+  getTunnelStatusDevices (orgs) {
+    const deviceIDs = [];
+    for (const [deviceID, org] of this.tunnelStatusOrgByDevice) {
+      if (!orgs || orgs.has(org)) deviceIDs.push(deviceID);
+    }
+    return deviceIDs;
   }
 
   /**
@@ -1468,13 +1471,12 @@ class DeviceStatus {
    */
   setTunnelsStatusByOrg (org, tunnelNum, machineId, status) {
     if (org && tunnelNum && status !== undefined) {
+      if (status !== 'closed') this.tunnelStatusOrgByDevice.set(machineId, String(org));
       if (!this.tunnelsStatusByOrg.hasOwnProperty(org)) {
         this.tunnelsStatusByOrg[org] = {};
       }
-      if (!this.tunnelsStatusByOrg[org].hasOwnProperty(tunnelNum)) {
-        this.tunnelsStatusByOrg[org][tunnelNum] = {};
-      }
-      this.tunnelsStatusByOrg[org][tunnelNum][machineId] = status;
+      const sides = this.tunnelsStatusByOrg[org][tunnelNum];
+      this.tunnelsStatusByOrg[org][tunnelNum] = { ...sides, [machineId]: status };
     }
   }
 
@@ -1497,12 +1499,21 @@ class DeviceStatus {
   }
 
   /**
-   * Deletes tunnels status of the org in memory
+   * Clears tunnel deltas, optionally limited to entries acknowledged by a write
    * @param  {string} org the org id
+   * @param  {Object} written snapshot of tunnel deltas
    * @return {void}
    */
-  clearTunnelsStatusByOrg (org) {
-    if (org && this.tunnelsStatusByOrg.hasOwnProperty(org)) {
+  clearTunnelsStatusByOrg (org, written) {
+    const pending = this.tunnelsStatusByOrg[org];
+    if (!pending) return;
+
+    if (written) {
+      for (const [tunnelNum, sides] of Object.entries(written)) {
+        if (pending[tunnelNum] === sides) delete pending[tunnelNum];
+      }
+    }
+    if (!written || Object.keys(pending).length === 0) {
       delete this.tunnelsStatusByOrg[org];
     }
   }
@@ -1514,7 +1525,8 @@ class DeviceStatus {
    * @return {void}
    */
   statusCallback (machineId, status) {
-    if (this.status[machineId]?.state !== status.state) {
+    const previousStatus = this.status[machineId];
+    if (previousStatus?.state !== status.state) {
       const deviceInfo = connections.getDeviceInfo(machineId);
       if (!deviceInfo) {
         logger.warn('Failed to get device info', {
@@ -1532,7 +1544,10 @@ class DeviceStatus {
       const { tunnelStatus } = status;
       const { org } = connections.getDeviceInfo(machineId) ?? {};
       for (const tunnelID in tunnelStatus) {
-        this.setTunnelsStatusByOrg(org, tunnelID, machineId, tunnelStatus.status);
+        const tunnelState = tunnelStatus[tunnelID]?.status;
+        if (previousStatus?.tunnelStatus?.[tunnelID]?.status !== tunnelState) {
+          this.setTunnelsStatusByOrg(org, tunnelID, machineId, tunnelState ?? 'down');
+        }
       }
     }
   }

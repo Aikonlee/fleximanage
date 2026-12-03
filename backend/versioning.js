@@ -79,13 +79,22 @@ const isAgentVersionCompatible = (agentVersion) => {
   return 0; // version compatible
 };
 
+const COMPATIBLE_CROSS_MAJOR_ROUTERS = new Set([2, 5, 6]);
+
 const routerVersionsCompatible = (ver1, ver2) => {
-  const [majorVer1, majorVer2] = [ver1, ver2].map(ver => {
-    return parseInt((ver || '').split('.')[0], 10);
-  });
-  return (isNaN(majorVer1) || isNaN(majorVer2))
-    ? false
-    : majorVer1 === majorVer2;
+  if (typeof ver1 !== 'string' || typeof ver2 !== 'string') return false;
+  if (!isSemVer(ver1) || !isSemVer(ver2)) return false;
+  const majorVer1 = Number(ver1.split('.')[0]);
+  const majorVer2 = Number(ver2.split('.')[0]);
+  if (majorVer1 === majorVer2) return true;
+  // Mixed-version full mesh: allow cross-major tunnels between the configured
+  // router majors (2.x/5.x/6.x). Cross-major 2.x/5.x wire compatibility is NOT
+  // verified from source in this repository; retain this allowlist for deployed
+  // mixed-version compatibility unless real interop evidence shows otherwise.
+  return (
+    COMPATIBLE_CROSS_MAJOR_ROUTERS.has(majorVer1) &&
+    COMPATIBLE_CROSS_MAJOR_ROUTERS.has(majorVer2)
+  );
 };
 
 const verifyAgentVersion = (version) => {

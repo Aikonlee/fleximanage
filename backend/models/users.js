@@ -45,6 +45,18 @@ const emailTokens = new Schema({
     maxlength: 50,
     required: false,
     default: ''
+  },
+  // When the verification token was issued. Missing means the token is unusable.
+  verifyIssuedAt: {
+    type: Date,
+    required: false,
+    default: null
+  },
+  // When the password-reset token was issued. Missing means the token is unusable.
+  resetPasswordIssuedAt: {
+    type: Date,
+    required: false,
+    default: null
   }
 });
 
@@ -119,6 +131,8 @@ const User = new Schema({
     required: true,
     default: 'unverified'
   },
+  // Monotonically incremented on password, role, or MFA policy changes.
+  authVersion: { type: Number, default: 0 },
   // tokens
   emailTokens: emailTokens,
   // Default user account
@@ -130,6 +144,11 @@ const User = new Schema({
   defaultOrg: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'organizations'
+  },
+  // Transient per-request marker guarding account-switch rollbacks
+  accountSwitchMarker: {
+    type: String,
+    select: false
   },
   // MFA configuration
   mfa: {

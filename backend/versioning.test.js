@@ -24,7 +24,6 @@ const {
   routerVersionsCompatible,
   isVersionGreaterEquals
 } = require('./versioning');
-const { checkDeviceVersion } = require('./routes/connect');
 const configs = require('./configs')();
 const httpMocks = require('node-mocks-http');
 // const createError = require('http-errors');
@@ -159,13 +158,21 @@ describe('isVppVersion', () => {
 
 describe('routerVersionsCompatible', () => {
   it.each`
-        ver1        | ver2          | result
-        ${'1.0.0'}  | ${'1.0.0'}    | ${true}
-        ${'1.0.0'}  | ${'1.1.0'}    | ${true}
-        ${'1.0.0'}  | ${'1.0.1'}    | ${true}
-        ${'1.0.0'}  | ${'0.0.0'}    | ${false}
-        ${'1.0.0'}  | ${'0.1.0'}    | ${false}
-        ${'1.0.0'}  | ${'0.0.1'}    | ${false}
+        ver1         | ver2          | result
+        ${'1.0.0'}   | ${'1.0.0'}    | ${true}
+        ${'1.0.0'}   | ${'1.1.0'}    | ${true}
+        ${'1.0.0'}   | ${'1.0.1'}    | ${true}
+        ${'1.0.0'}   | ${'0.0.0'}    | ${false}
+        ${'2.0.0'}   | ${'5.0.0'}    | ${true}
+        ${'2.0.0'}   | ${'6.0.0'}    | ${true}
+        ${'6.0.0'}   | ${'5.0.0'}    | ${true}
+        ${'99.0.0'}  | ${'99.1.0'}   | ${true}
+        ${'6.0.0'}   | ${'99.0.0'}   | ${false}
+        ${'6rc.0'}   | ${'5.0.0'}    | ${false}
+        ${'6'}       | ${'5.0.0'}    | ${false}
+        ${'6.0.0'}   | ${'invalid'}  | ${false}
+        ${null}      | ${'6.0.0'}    | ${false}
+        ${undefined} | ${'6.0.0'}    | ${false}
  `('Should return $result if ver1 is $ver1 and ver2 is $ver2', ({ ver1, ver2, result }) => {
     expect(routerVersionsCompatible(ver1, ver2)).toEqual(result);
   });
@@ -219,14 +226,54 @@ it('Should return failure object if agent version is higher', () => {
 });
 
 describe('checkDeviceVersion', () => {
-  it('Should call next() if versions are compatible', () => {
+  const loadCheckDeviceVersion = () => {
+    let checkDeviceVersion;
+    jest.isolateModules(() => {
+      jest.doMock('./routes/cors', () => ({
+        cors: (req, res, next) => next(),
+        corsWithOptions: (req, res, next) => next()
+      }));
+      jest.doMock('./models/tokens', () => ({}));
+      jest.doMock('./models/devices', () => ({ devices: {} }));
+      jest.doMock('./mongoConns.js', () => () => ({}));
+      jest.doMock('./deviceLogic/DevSwVersionUpdateManager', () => ({
+        getSwVerUpdaterInstance: () => ({
+          getLatestSwVersions: jest.fn().mockResolvedValue({
+            versions: { device: configs.get('agentApiVersion') }
+          })
+        })
+      }));
+      jest.doMock('./utils/webhooks', () => () => ({}));
+      jest.doMock('./logging/logging', () => () => ({
+        warn: jest.fn(),
+        info: jest.fn(),
+        error: jest.fn(),
+        debug: jest.fn()
+      }));
+      jest.doMock('./utils/httpUtils', () => ({ getAgentBroker: jest.fn() }));
+      jest.doMock('./flexibilling', () => ({}));
+      jest.doMock('./utils/deviceUtils', () => ({
+        getCpuInfo: jest.fn(),
+        getOptimizedCpuInfo: jest.fn()
+      }));
+      jest.doMock('geoip-lite', () => ({ lookup: jest.fn() }));
+      jest.doMock('./deviceLogic/interfaceInventory', () => ({
+        normalizeRegistrationInterfaces: jest.fn()
+      }));
+      ({ checkDeviceVersion } = require('./routes/connect'));
+    });
+    return checkDeviceVersion;
+  };
+
+  it('Should call next() if versions are compatible', async () => {
+    const checkDeviceVersion = loadCheckDeviceVersion();
     const req = httpMocks.createRequest({
       body: { fwagent_version: configs.get('agentApiVersion') }
     });
     const res = httpMocks.createResponse({});
     const next = jest.fn();
 
-    checkDeviceVersion(req, res, next);
+    await checkDeviceVersion(req, res, next);
 
     expect(next).toHaveBeenCalledTimes(1);
     expect(next).toBeCalledWith();

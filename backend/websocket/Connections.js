@@ -20,6 +20,7 @@ const Joi = require('joi');
 const Devices = require('./Devices');
 const modifyDeviceDispatcher = require('../deviceLogic/modifyDevice');
 const DeviceEvents = require('../deviceLogic/events');
+const { applyInterfaceInventory } = require('../deviceLogic/interfaceInventory');
 const createError = require('http-errors');
 const orgModel = require('../models/organizations');
 const { devices } = require('../models/devices');
@@ -68,6 +69,50 @@ const sequenceExpireTime = configs.get('sequenceExpireTime') ?? 300; // seconds
 // the device will be considered as disconnected on expiration of this key
 const connectDevicePrefix = configs.get('connectDevicePrefix') ?? 'fw-conn';
 const connectExpireTime = configs.get('connectExpireTime') ?? 300; // seconds
+
+/**
+ * Parse a device response and apply the machine-id binding check.
+ * Invalid JSON is reported without throwing. A response is ignored when the
+ * queue entry is bound to a different machine. A missing sender id is not a
+ * mismatch, so cross-server forwards that only carry the original payload
+ * still resolve.
+ * @param  {string} message raw device payload
+ * @param  {string|null} machineId sender machine id when known
+ * @param  {string|null} boundMachineId machine id stored with the queue entry
+ * @return {Object}
+ */
+function classifyDeviceResponse (message, machineId, boundMachineId) {
+  let parsed;
+  try {
+    parsed = JSON.parse(message);
+  } catch (error) {
+    return { status: 'invalid-json', error };
+  }
+  if (boundMachineId != null && machineId != null && boundMachineId !== machineId) {
+    return { status: 'ignored', parsed };
+  }
+  return { status: 'accepted', parsed };
+}
+
+/**
+ * Choose the machine id for the device-token lookup.
+ * The URL id is always the lookup key. Reject only when the token payload
+ * contains a machine_id claim that names a different device. A token with no
+ * claim is left to the database, which requires both machineId and deviceToken.
+ * @param  {string} urlMachineId machine id from the connection path
+ * @param  {string|null} machineIdFromToken decoded machine_id claim, if any
+ * @return {Object}
+ */
+function resolveUpgradeMachineId (urlMachineId, machineIdFromToken) {
+  if (machineIdFromToken && urlMachineId !== machineIdFromToken) {
+    return {
+      ok: false,
+      status: 401,
+      message: 'Unauthorized: Device ID mismatch'
+    };
+  }
+  return { ok: true, machineId: urlMachineId };
+}
 
 class Connections {
   constructor () {
@@ -165,7 +210,9 @@ class Connections {
       logger.debug('Response received on the hosts channel', {
         params: { channel, hostId }
       });
-      this.processDeviceMessage(message);
+      // Forwarded payload has no socket identity. Null keeps the existing
+      // cross-server resolve path; the socket handler passes a real id.
+      this.processDeviceMessage(null, message);
     } else if (channel === devInfoChannelName) {
       // all devices will publish their state on this common channel
       const { hostId: remoteHostId, machineId, action, info } = JSON.parse(message);
@@ -262,14 +309,34 @@ class Connections {
    * Process the response message from device
    * It can be received directly from websocket
    * or from different server to which the device is connected
+   * @param  {string|null} machineId sender machine id, or null when forwarded
    * @param  {string} message the message to process
    * @return {void}
    */
-  processDeviceMessage (message) {
-    const parsed = JSON.parse(message);
+  processDeviceMessage (machineId, message) {
+    const classified = classifyDeviceResponse(message, machineId, null);
+    if (classified.status === 'invalid-json') {
+      logger.warn('Failed to parse device message', {
+        params: { machineId, error: classified.error.message }
+      });
+      return;
+    }
+    const parsed = classified.parsed;
     const { seq, msg } = parsed;
     if (!seq) return;
-    const { resolver, rejecter, validator, tohandle } = this.msgQueue[seq] ?? {};
+    const {
+      resolver,
+      rejecter,
+      validator,
+      tohandle,
+      machineId: boundMachineId
+    } = this.msgQueue[seq] ?? {};
+    if (classifyDeviceResponse(message, machineId, boundMachineId).status === 'ignored') {
+      logger.warn('Ignoring device response with mismatched machineId', {
+        params: { seq, machineId, boundMachineId }
+      });
+      return;
+    }
     if (typeof resolver === 'function') {
       const normalizedMsg = this.normalizeDeviceResponse(seq, msg);
       const response = (normalizedMsg && typeof normalizedMsg === 'object')
@@ -472,22 +539,25 @@ class Connections {
     const deviceId = connectionURL ? connectionURL.pathname.replace(/^\/+/, '') : '';
     const token = connectionURL?.searchParams?.get('token');
     const debugIps = ['::ffff:122.194.232.225'];
-    
+
     logger.info('Device connection attempt', {
       params: {
         ip,
         deviceId,
         headers: info.req.headers,
-        token: token ? {
-          length: token.length,
-          preview: `${token.substring(0, 32)}...`
-        } : null,
-        url: info.req.url,
+        token: token
+          ? {
+              length: token.length,
+              preview: `${token.substring(0, 32)}...`
+            }
+          : null,
+        // Path only. The query string carries the device JWT and must not be logged.
+        url: connectionURL.pathname,
         origin: info.req.headers.origin,
         timestamp: new Date().toISOString()
       }
     });
-    
+
     // Extra debug logging for specific IPs
     if (debugIps.includes(ip) && token) {
       logger.debug('Debug connection details', {
@@ -504,7 +574,7 @@ class Connections {
       logger.warn('Device connection rejected - missing device ID', { ip });
       return done(false, 400);
     }
-    
+
     // Handshake token debug logging is handled later in the connection flow
 
     if (
@@ -541,10 +611,10 @@ class Connections {
       return done(false, 400);
     }
 
-    // Extract machineId from URL path
+    // Extract machineId from URL path. The token payload is decoded only so a
+    // mismatched machine_id can be rejected. deviceToken stays a stored
+    // credential checked by the database lookup below; do not jwt.verify it.
     const urlMachineId = connectionURL.pathname.substring(1);
-    
-    // Try to extract machineId from JWT token payload as fallback
     let machineIdFromToken = null;
     try {
       const token = connectionURL.searchParams.get('token');
@@ -561,19 +631,18 @@ class Connections {
       });
     }
 
-    // Use token machineId if available, otherwise use URL machineId
-    const machineId = machineIdFromToken || urlMachineId;
-    
-    // Log deviceId mismatch for debugging
-    if (machineIdFromToken && urlMachineId !== machineIdFromToken) {
+    const identity = resolveUpgradeMachineId(urlMachineId, machineIdFromToken);
+    if (!identity.ok) {
       logger.warn('Device ID mismatch between URL and JWT token', {
         params: {
           urlDeviceId: urlMachineId,
-          tokenMachineId: machineIdFromToken,
-          usingMachineId: machineId
+          tokenMachineId: machineIdFromToken
         }
       });
+      return done(false, identity.status, identity.message);
     }
+
+    const machineId = identity.machineId;
 
     devices
       .find({
@@ -632,6 +701,7 @@ class Connections {
               // device is connected to websocket, now listen to messages on redis channel
               this.subscriber.subscribe(`${deviceChannelPrefix}:${machineId}`);
 
+              info.req.authenticatedMachineId = machineId;
               return done(true);
             } else {
               throw createError(403, 'Device found but not approved yet');
@@ -677,9 +747,28 @@ class Connections {
    * @return {void}
    */
   createConnection (socket, req) {
-    const connectionURL = new URL(`${req.headers.origin}${req.url}`);
-    const machineId = connectionURL.pathname.substring(1);
+    const connectionURL = new URL(req.url, 'http://device-connection');
+    const machineId = req.authenticatedMachineId;
     const deviceInfo = this.devices.getDeviceInfo(machineId);
+
+    if (!deviceInfo) {
+      logger.warn('Closing device socket - missing device info', {
+        params: { machineId }
+      });
+      try {
+        if (typeof socket.close === 'function') {
+          socket.close();
+        }
+        if (typeof socket.destroy === 'function') {
+          socket.destroy();
+        }
+      } catch (err) {
+        logger.warn('Failed to destroy socket missing device info', {
+          params: { machineId, error: err.message }
+        });
+      }
+      return;
+    }
 
     // Set the received socket and update device state
     deviceInfo.socket = socket;
@@ -725,7 +814,7 @@ class Connections {
 
     socket.on('message', (message) => {
       // response from the device received
-      this.processDeviceMessage(message);
+      this.processDeviceMessage(machineId, message);
     });
 
     socket.on('error', err => {
@@ -874,142 +963,78 @@ class Connections {
         }
 
         const incomingInterfaces = deviceInfo.message.network.interfaces;
+        const deviceId = origDevice._id.toString();
 
-        const interfaces = [];
-        for (const i of origDevice.interfaces) {
-          let updatedConfig = incomingInterfaces.find(u => u.devId === i.devId);
-          if (!updatedConfig && !i.devId && i.MAC) {
-            // devId was previously lost (e.g. an edit that dropped it before the
-            // DevicesService guard existed) and can't be reconstructed locally -
-            // it can only come from a live agent report. MAC is hardware-stable
-            // and reported on every sync, so use it to re-identify the interface
-            // and backfill the real devId below.
-            updatedConfig = incomingInterfaces.find(u =>
-              u.MAC && u.MAC.toLowerCase() === i.MAC.toLowerCase());
-            if (updatedConfig) {
-              logger.warn('Recovered devId via MAC match for interface with missing devId', {
-                params: {
-                  machineId, interface: i.name, MAC: i.MAC, devId: updatedConfig.devId
-                }
-              });
-            }
-          }
-          if (!updatedConfig) {
-            if (i.devId && i.devId.startsWith('vlan')) {
-              // the VLAN sub-interface is removed in device
-              // it should be unlocked in manage if assigned or removed if not assigned
-              if (i.isAssigned) {
-                interfaces.push({ ...i.toObject(), locked: false });
+        try {
+          // Reconcile and persist interface inventory through the tenant-scoped,
+          // optimistic-concurrency applier (skips DB write when unchanged).
+          const applyResult = await applyInterfaceInventory({
+            deviceModel: devices,
+            deviceId: origDevice._id,
+            org: origDevice.org,
+            account: origDevice.account,
+            reportedInterfaces: incomingInterfaces
+          });
+
+          const { interfaces, mergeResult } = applyResult;
+          const baseDevice = applyResult.prevDevice || applyResult.device || origDevice;
+          const { org, _id: devObjectId, name } = baseDevice;
+
+          for (const rec of mergeResult.recoveredDevIds) {
+            logger.warn('Recovered devId via MAC match for interface with missing devId', {
+              params: {
+                machineId,
+                interface: rec.existing.name,
+                MAC: rec.existing.MAC,
+                devId: rec.devId
               }
-              continue;
-            }
+            });
+          }
+
+          for (const missing of mergeResult.missingInterfaces) {
             logger.warn('Missing interface configuration in the get-device-info message', {
               params: {
                 reconfig: deviceInfo.message.reconfig,
                 machineId: machineId,
-                interface: i.toJSON()
+                interface: missing
               }
             });
-            interfaces.push(i.toObject());
-            continue;
           }
-          const { org, _id: deviceId, name } = origDevice;
-          const linkStatusChanged = (updatedConfig.link === 'up' && i.linkStatus !== 'up') ||
-            (updatedConfig.link === 'down' && i.linkStatus !== 'down');
+
+          for (const { existing: i, reported: updatedConfig } of mergeResult.matchedPairs) {
+            const linkStatusChanged = (updatedConfig.link === 'up' && i.linkStatus !== 'up') ||
+              (updatedConfig.link === 'down' && i.linkStatus !== 'down');
             // send a notification if the link's status has been changed
-          if (linkStatusChanged) {
-            const linkStatus = (updatedConfig.link).toUpperCase();
-            const resolved = updatedConfig.link === 'up' && i.linkStatus !== 'up';
-            logger.info(`Link status changed to ${updatedConfig.link} in device ${name}`,
-              { params: { interface: i } });
-            await notificationsMgr.sendNotifications([{
-              org: org,
-              title: resolved ? '[resolved] Link status change' : 'Link status change',
-              details: `Link ${i.name} ${i.IPv4} is ${linkStatus} in device ${name}`,
-              eventType: 'Link status',
-              targets: {
-                deviceId,
-                tunnelId: null,
-                interfaceId: i._id
-              },
-              resolved
-            }]);
-          }
-
-          const updInterface = {
-            ...i.toJSON(),
-            devId: updatedConfig.devId,
-            PublicIP: updatedConfig.public_ip && i.useStun
-              ? updatedConfig.public_ip : i.PublicIP,
-            PublicPort: updatedConfig.public_port && i.useStun
-              ? updatedConfig.public_port : i.PublicPort,
-            NatType: updatedConfig.nat_type || i.NatType,
-            internetAccess: updatedConfig.internetAccess === undefined ? ''
-              : updatedConfig.link !== 'down' && updatedConfig.internetAccess ? 'yes' : 'no',
-            linkStatus: updatedConfig.link,
-            hasIpOnDevice: updatedConfig.IPv4 !== ''
-          };
-
-          // allow to modify the interface type dpdk/pppoe for unassigned interfaces
-          if (!i.isAssigned && ['dpdk', 'pppoe'].includes(updatedConfig.deviceType)) {
-            // don't allow to change LTE or WiFi deviceType dynamically
-            if (i.deviceType !== 'lte' && i.deviceType !== 'wifi') {
-              updInterface.deviceType = updatedConfig.deviceType;
-            }
-            updInterface.dhcp = updatedConfig.dhcp;
-            if (updatedConfig.deviceType === 'pppoe') {
-              updInterface.type = 'WAN';
-              updInterface.routing = 'NONE';
+            if (linkStatusChanged) {
+              const linkStatus = (updatedConfig.link).toUpperCase();
+              const resolved = updatedConfig.link === 'up' && i.linkStatus !== 'up';
+              logger.info(`Link status changed to ${updatedConfig.link} in device ${name}`,
+                { params: { interface: i } });
+              await notificationsMgr.sendNotifications([{
+                org: org,
+                title: resolved ? '[resolved] Link status change' : 'Link status change',
+                details: `Link ${i.name} ${i.IPv4} is ${linkStatus} in device ${name}`,
+                eventType: 'Link status',
+                targets: {
+                  deviceId: devObjectId,
+                  tunnelId: null,
+                  interfaceId: i._id
+                },
+                resolved
+              }]);
             }
           }
-
-          if (!i.isAssigned || i.deviceType === 'pppoe') {
-            // don't update metric for LTE interface. Metric is a flexiManage static configuration
-            if (i.deviceType !== 'lte') {
-              updInterface.metric = updatedConfig.metric;
-            }
-            if (updatedConfig.mtu) {
-              updInterface.mtu = updatedConfig.mtu;
-            }
-          };
-
-          if (i.dhcp === 'yes' || !i.isAssigned || i.deviceType === 'pppoe') {
-            updInterface.IPv4 = updatedConfig.IPv4;
-            updInterface.IPv4Mask = updatedConfig.IPv4Mask;
-            updInterface.IPv6 = updatedConfig.IPv6;
-            updInterface.IPv6Mask = updatedConfig.IPv6Mask;
-            updInterface.gateway = updatedConfig.gateway;
-          };
-
-          if (!i.isAssigned && updInterface.deviceType === 'dpdk') {
-            // changing the type of an unassigned interface based on the gateway
-            // Non dpdk interfaces are pppoe (WAN) or lte (WAN) or wifi (LAN),
-            // these shouldn't be modified from the value set on registration
-            updInterface.type = updInterface.gateway ? 'WAN' : 'LAN';
-          }
-
-          updInterface.locked = i.locked;
-          interfaces.push(updInterface);
-        };
-
-        const deviceId = origDevice._id.toString();
-
-        try {
-          // Update interfaces in DB
-          await devices.findOneAndUpdate(
-            { machineId },
-            { $set: { interfaces } },
-            { runValidators: true }
-          );
 
           // We create a new instance of events class
           // to know changedDevice and changedTunnels
           let events = new DeviceEvents();
 
-          const plainJsDevice = origDevice.toObject({ minimize: false });
+          const plainJsDevice = typeof baseDevice.toObject === 'function'
+            ? baseDevice.toObject({ minimize: false })
+            : { ...baseDevice };
 
           // add current device to changed devices in order to run modify process for it
-          await events.addChangedDevice(origDevice._id, origDevice);
+          await events.addChangedDevice(baseDevice._id, baseDevice);
 
           await events.analyze(plainJsDevice, interfaces);
 
@@ -1325,8 +1350,15 @@ class Connections {
       // Check if config was modified on the device
       this.reconfigCheck(origDevice, deviceInfo);
 
+      // tunnels can carry preshared keys; omit them from the log copy
+      const loggedDeviceInfo = { ...deviceInfo };
+      if (loggedDeviceInfo.message && typeof loggedDeviceInfo.message === 'object') {
+        loggedDeviceInfo.message = { ...loggedDeviceInfo.message };
+        delete loggedDeviceInfo.message.tunnels;
+      }
+
       logger.info('Device info message response received', {
-        params: { deviceId: deviceId, message: deviceInfo }
+        params: { deviceId: deviceId, message: loggedDeviceInfo }
       });
 
       if (isNewConnection) {
@@ -1559,7 +1591,8 @@ class Connections {
           resolver: resolve,
           rejecter: reject,
           tohandle: tohandle,
-          validator: responseValidator
+          validator: responseValidator,
+          machineId: device
         };
 
         const messageToDevice = JSON.stringify({ seq: key, hostId, msg, jobid });
@@ -1597,10 +1630,13 @@ class Connections {
 }
 
 var connections = null;
-module.exports = function () {
+function getConnections () {
   if (connections) return connections;
   else {
     connections = new Connections();
     return connections;
   }
-};
+}
+getConnections.classifyDeviceResponse = classifyDeviceResponse;
+getConnections.resolveUpgradeMachineId = resolveUpgradeMachineId;
+module.exports = getConnections;

@@ -243,7 +243,7 @@ class NotificationsService {
    **/
   static async notificationsIdPUT ({ id, org, ...notificationsIDPutRequest }, { user }) {
     try {
-      const orgList = await getAccessTokenOrgList(user, org, false);
+      const orgList = await getAccessTokenOrgList(user, org, false, null, '', true);
       const query = { org: { $in: orgList }, _id: id };
       const { status, resolve } = notificationsIDPutRequest;
       const updateFields = {};
@@ -329,9 +329,7 @@ class NotificationsService {
 
         if (deviceFilters.length > 0) {
           const deviceIDs = await NotificationsService.getDevicesFromFilters(orgList, deviceFilters);
-          if (deviceIDs.length > 0) {
-            notificationFilters.push({ 'targets.deviceId': { $in: deviceIDs.map(d => d._id) } });
-          }
+          notificationFilters.push({ 'targets.deviceId': { $in: deviceIDs.map(d => d._id) } });
         }
 
         if (notificationFilters.length > 0) {

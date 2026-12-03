@@ -21,6 +21,7 @@ import Tunnels from './pages/Tunnels';
 import Tokens from './pages/Tokens';
 import Login from './pages/Login';
 import VerifyAccount from './pages/VerifyAccount';
+import ResetPassword from './pages/ResetPassword';
 import About from './pages/About';
 import PathLabels from './pages/PathLabels';
 import PathSelectionPolicy from './pages/PathSelectionPolicy';
@@ -37,6 +38,7 @@ import DeviceUpgrade from './pages/DeviceUpgrade';
 import Notifications from './pages/Notifications';
 import AppStore from './pages/AppStore';
 import LinkMonitors from './pages/LinkMonitors';
+import DeviceTemplates from './pages/DeviceTemplates';
 import ApplicationIdentification from './pages/ApplicationIdentification';
 import WorldMapDashboard from './pages/dashboards/WorldMap';
 import NetworkConnectivity from './pages/dashboards/NetworkConnectivity';
@@ -44,6 +46,7 @@ import TrafficDashboard from './pages/dashboards/TrafficDashboard';
 import ComingSoon from './pages/ComingSoon';
 import { useAuth } from './auth/AuthContext';
 import { clearSession } from './auth/session';
+import api from './services/api';
 import Forbidden from './components/Forbidden';
 import Register from './pages/Register';
 import './styles/App.css';
@@ -63,10 +66,25 @@ function App() {
   const location = useLocation();
   const navigate = useNavigate();
   const handleLogin = () => navigate('/home', { replace: true });
-  const handleLogout = () => { clearSession(); navigate('/login', { replace: true }); };
+  const handleLogout = async () => {
+    try {
+      await api.get('/users/logout');
+    } catch (_error) {
+      // Best effort: a failed revocation must not keep the local session active.
+    } finally {
+      clearSession();
+      navigate('/login', { replace: true });
+    }
+  };
 
   // Sidebar toggle removed from header; keeping state & logic placeholder if reintroduced later.
   // const toggleSidebar = () => setSidebarCollapsed(!sidebarCollapsed);
+
+  // Always handle password reset links regardless of auth state so a signed-in
+  // session does not skip the reset page or keep the secret token in the URL.
+  if (location.pathname === '/reset-password' || location.pathname.startsWith('/reset-password/')) {
+    return <ResetPassword />;
+  }
 
   if (!isAuthenticated) {
     // Unauthenticated routes (login, register, verify-account)
@@ -108,6 +126,7 @@ function App() {
             <Route path="/qos" element={<Guard permKey="qospolicies" element={<QoS />} />} />
             <Route path="/qos/:id" element={<Guard permKey="qospolicies" editor element={<QoSEditor />} />} />
             <Route path="/link-monitors" element={<Guard permKey="linkmonitors" element={<LinkMonitors />} />} />
+            <Route path="/device-templates" element={<Guard permKey="devicetemplates" element={<DeviceTemplates />} />} />
             <Route path="/application-identification" element={<Guard permKey="appidentifications" element={<ApplicationIdentification />} />} />
             <Route path="/ipsec-peering" element={<Guard permKey="peers" element={<IpsecPeering />} />} />
             <Route path="/ipsec-peering/:id" element={<Guard permKey="peers" editor element={<IpsecPeeringEditor />} />} />

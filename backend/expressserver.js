@@ -16,6 +16,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const { version } = require('./package.json');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -29,7 +30,7 @@ const cookieParser = require('cookie-parser');
 const bodyParser = require('body-parser');
 const OpenApiValidator = require('express-openapi-validator');
 const openapiRouter = require('./utils/openapiRouter');
-const { redact } = require('./utils/redact');
+const { redact, redactLoggedUrl } = require('./utils/redact');
 const WebSocket = require('ws');
 const connections = require('./websocket/Connections')();
 const broker = require('./broker/broker');
@@ -40,11 +41,27 @@ const auth = require('./authenticate');
 const { connectRouter } = require('./routes/connect');
 const { getSwVerUpdaterInstance } = require('./deviceLogic/DevSwVersionUpdateManager');
 const morgan = require('morgan');
+morgan.token('redacted-url', (req) => redactLoggedUrl(req.originalUrl || req.url));
 const logger = require('./logging/logging')({ module: module.filename, type: 'req' });
 const { reqLogger, errLogger } = require('./logging/request-logging');
 const serialize = require('serialize-javascript');
 const helmet = require('helmet');
 const mongoSanitize = require('express-mongo-sanitize');
+
+function escapeHtml (value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const CSP_NONCE_PATTERN = /^[A-Za-z0-9+/=]+$/;
+const SCRIPT_TAG_PATTERN = /<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi;
+const NONCE_ATTR_PATTERN = /\snonce=(?:"[^"]*"|'[^']*'|[^\s>]+)/i;
+const PLACEHOLDER_NONCE_PATTERN =
+  /\bnonce=(?:"__CSP_NONCE__"|'__CSP_NONCE__'|__CSP_NONCE__(?=\s|$))/i;
 
 // periodic tasks
 const deviceStatus = require('./periodic/deviceStatus')();
@@ -62,10 +79,10 @@ require('./applicationLogic/initializeApps');
 // rate limiter
 const rateLimit = require('express-rate-limit');
 const RateLimitStore = require('./rateLimitStore');
+const configureProxyTrust = require('./proxyTrust');
 
 // Internal routers definition
 const adminRouter = require('./routes/admin');
-const { organizationsRouter } = require('./routes/organizations');
 const ticketsRouter = require('./routes/tickets')(
   configs.get('ticketingSystemUsername', 'string'),
   configs.get('ticketingSystemToken', 'string'),
@@ -81,6 +98,9 @@ class ExpressServer {
     this.port = port;
     this.securePort = securePort;
     this.app = express();
+    // Routing and the JWT gate must agree. Express is case-insensitive by
+    // default, so /API/public would still hit the pre-guard public mounts.
+    this.app.set('case sensitive routing', true);
     this.openApiPath = openApiYaml;
     this.schema = YAML.parse(fs.readFileSync(openApiYaml, 'utf8'));
     const restServerUrl = configs.get('restServerUrl', 'list');
@@ -143,9 +163,15 @@ class ExpressServer {
 
     // Request logging middleware - must be defined before routers.
     this.app.use(reqLogger);
-    this.app.set('trust proxy', true); // Needed to get the public IP if behind a proxy
+    configureProxyTrust(this.app);
 
     // Security Middleware
+    // Generate a cryptographically random per-request nonce before helmet sets CSP.
+    this.app.use((req, res, next) => {
+      res.locals.cspNonce = crypto.randomBytes(16).toString('base64');
+      next();
+    });
+
     // Default helmet CSP blocks external scripts; allow Cloudflare Turnstile so the
     // frontend can dynamically load the captcha widget (https://challenges.cloudflare.com)
     this.app.use(helmet({
@@ -154,13 +180,15 @@ class ExpressServer {
           defaultSrc: ["'self'"],
           scriptSrc: [
             "'self'",
-            "'unsafe-inline'",
+            // Allow only the per-request nonced inline config script in index.html.
+            (req, res) => `'nonce-${res.locals.cspNonce}'`,
             'https://challenges.cloudflare.com',
             'https://cdn.jsdelivr.net'
           ],
           styleSrc: [
             "'self'",
             'https:',
+            // Inline styles from UI/charting dependencies still require 'unsafe-inline'.
             "'unsafe-inline'",
             'https://cdn.jsdelivr.net',
             'https://cdnjs.cloudflare.com'
@@ -191,10 +219,10 @@ class ExpressServer {
         }
       }
     }));
-    this.app.use(mongoSanitize());
-
-    // Use morgan request logger in development mode
-    if (configs.get('environment') === 'development') this.app.use(morgan('dev'));
+    // Use morgan request logger in development mode with query strings stripped.
+    if (configs.get('environment') === 'development') {
+      this.app.use(morgan(':method :redacted-url :status :response-time ms - :res[content-length]'));
+    }
 
     // Initialize websocket traffic handler role selector
     // On every new websocket connection it will try to set itself as active
@@ -248,13 +276,40 @@ class ExpressServer {
     this.app.use(express.json());
     this.app.use(express.urlencoded({ extended: false }));
     this.app.use(cookieParser());
+    // Sanitize MongoDB operator keys after body/query parsers run.
+    this.app.use(mongoSanitize());
 
     // Retired authentication helpers must not fall through to static files or the SPA.
     this.app.get(['/direct-login.html', '/fix-auth.html'], (req, res) => res.sendStatus(410));
 
-    // Routes allowed without authentication
-    this.app.get('/', (req, res) => this.sendIndexFile(req, res));
-    this.app.use(express.static(path.join(__dirname, configs.get('clientStaticDir'))));
+    // Routes allowed without authentication: intercept any request resolving to
+    // the built SPA entry file (including encoded/slash/dot-segment variants) so
+    // it always receives CSP nonce, server config, and Cache-Control: no-store.
+    const staticDir = path.resolve(__dirname, configs.get('clientStaticDir'));
+    const indexFilePath = path.join(staticDir, 'index.html');
+    const isSpaIndexRequest = (req) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+      let decodedPath;
+      try {
+        decodedPath = decodeURIComponent(req.path || '/');
+      } catch {
+        return false;
+      }
+      const normalized = path.posix.normalize(decodedPath.replace(/\\/g, '/'));
+      if (normalized === '/' || normalized === '/.') return true;
+      const candidatePath = path.resolve(staticDir, '.' + normalized);
+      return candidatePath === indexFilePath ||
+        candidatePath.toLowerCase() === indexFilePath.toLowerCase();
+    };
+    this.app.use((req, res, next) => {
+      if (isSpaIndexRequest(req)) {
+        return this.sendIndexFile(req, res);
+      }
+      return next();
+    });
+    this.app.use(express.static(staticDir, {
+      index: false
+    }));
 
     // Secure traffic only
     this.app.all('*', (req, res, next) => {
@@ -319,10 +374,8 @@ class ExpressServer {
     }
 
     // Intialize routes
-    this.app.use('/api/organizations', organizationsRouter);
     this.app.use('/api/admin', adminRouter);
     this.app.use('/api/tickets', ticketsRouter);
-    this.app.use('/api/tunnels', require('./routes/tunnels'));
 
     // reserved for future use
     // this.app.get('/login-redirect', (req, res) => {
@@ -350,52 +403,73 @@ class ExpressServer {
   sendIndexFile (req, res) {
     // get client config based on request object
     const clientConfig = configs.getClientConfig(req);
+    const cspNonce = res && res.locals ? res.locals.cspNonce : null;
+    const hasValidNonce = typeof cspNonce === 'string' && CSP_NONCE_PATTERN.test(cspNonce);
 
     const transformIndex = (origIndex) => {
       let modifiedIndex = configs.get('removeBranding', 'boolean')
         ? origIndex.replace('<title>flexiWAN Management</title>',
-          `<title>${configs.get('companyName')} Management</title>`)
+          `<title>${escapeHtml(configs.get('companyName'))} Management</title>`)
         : origIndex;
 
-      // Try to match the old format first
-      let m = modifiedIndex.match(/const __FLEXIWAN_SERVER_CONFIG__=({.*?});?/);
+      modifiedIndex = modifiedIndex.replace(
+        SCRIPT_TAG_PATTERN,
+        (fullMatch, attrs = '', body = '') => {
+          // Try to match the old format first
+          let m = body.match(/const __FLEXIWAN_SERVER_CONFIG__=({.*?});?/);
 
-      // If not found, try the new window format
-      if (!m || m.length === 0) {
-        m = modifiedIndex.match(/window\.__FLEXIWAN_SERVER_CONFIG__\s*=\s*({.*?});?/);
-      }
-
-      if (m instanceof Array && m.length > 0) { // successful match
-        try {
-          // eslint-disable-next-line no-eval
-          const newConfig = eval('(' + m[1] + ')');
-          // Update default config with backend variables
-          for (const c in clientConfig) {
-            newConfig[c] = clientConfig[c];
+          // If not found, try the new window format
+          if (!m || m.length === 0) {
+            m = body.match(/window\.__FLEXIWAN_SERVER_CONFIG__\s*=\s*({.*?});?/);
           }
-          const serialized = serialize(newConfig, { isJSON: true });
 
-          // Replace with new format (window object)
-          if (m[0].includes('window.')) {
-            modifiedIndex = modifiedIndex.replace(
-              m[0], 'window.__FLEXIWAN_SERVER_CONFIG__ = ' + serialized + ';'
-            );
-          } else {
-            // Replace old const format with new window format
-            modifiedIndex = modifiedIndex.replace(
-              m[0], 'window.__FLEXIWAN_SERVER_CONFIG__ = ' + serialized + ';'
-            );
+          const hasPlaceholder = PLACEHOLDER_NONCE_PATTERN.test(attrs);
+          if ((!m || m.length === 0) && !hasPlaceholder) {
+            return fullMatch;
           }
-        } catch (e) {
-          logger.warn('Failed to parse/replace server config:', { error: e.message });
+
+          // Fail closed: never render the inline script un-nonced.
+          if (!hasValidNonce) {
+            logger.error('Missing CSP nonce when serving index.html; omitting inline script');
+            return '';
+          }
+
+          let updatedBody = body;
+          if (m instanceof Array && m.length > 0) { // successful match
+            try {
+              const newConfig = JSON.parse(m[1]);
+              if (!newConfig || typeof newConfig !== 'object' || Array.isArray(newConfig)) {
+                throw new Error('Embedded server config is not a JSON object');
+              }
+              // Update default config with backend variables
+              for (const c in clientConfig) {
+                newConfig[c] = clientConfig[c];
+              }
+              const serialized = serialize(newConfig, { isJSON: true });
+
+              // Replace with new format (window object)
+              updatedBody = updatedBody.replace(
+                m[0], () => 'window.__FLEXIWAN_SERVER_CONFIG__ = ' + serialized + ';'
+              );
+            } catch (e) {
+              logger.warn('Failed to parse/replace server config:', { error: e.message });
+            }
+          }
+
+          const updatedAttrs = NONCE_ATTR_PATTERN.test(attrs)
+            ? attrs.replace(NONCE_ATTR_PATTERN, ` nonce="${cspNonce}"`)
+            : `${attrs} nonce="${cspNonce}"`;
+          return `<script${updatedAttrs}>${updatedBody}</script>`;
         }
-      }
+      );
+
       return modifiedIndex;
     };
 
     const indexFile =
         fs.readFileSync(path.join(__dirname, configs.get('clientStaticDir'), 'index.html'));
     const transformedIndex = transformIndex(indexFile.toString());
+    res.setHeader('Cache-Control', 'no-store');
     res.send(transformedIndex);
   }
 
@@ -426,12 +500,12 @@ class ExpressServer {
             status: err.status,
             message: err.message || err.error || '',
             method: req.method,
-            url: req.originalUrl || req.url,
+            url: redactLoggedUrl(req.originalUrl || req.url),
             user: req.userId || (req.user && req.user.email) || '',
             query: redact(req.query || {}),
             body: redact(req.body || {})
           };
-          const logPath = '/root/fleximanage/logs/client-errors.log';
+          const logPath = path.join(path.dirname(configs.get('logFilePath')), 'client-errors.log');
           require('fs').appendFileSync(logPath, JSON.stringify(clientErrLog) + '\n');
         }
       } catch (e) {
@@ -451,7 +525,10 @@ class ExpressServer {
       const errorResponse = error.error || error.message || error.errors || 'Unknown error';
       res.status(error.status || 500);
       res.type('json');
-      res.json({ error: errorResponse });
+      res.json({
+        error: errorResponse,
+        ...(error.errorCode ? { code: error.errorCode } : {})
+      });
     });
   }
 

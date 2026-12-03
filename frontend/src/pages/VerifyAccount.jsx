@@ -1,32 +1,75 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import TurnstileChallenge from '../components/auth/TurnstileChallenge';
 import api from '../services/api';
 
-// Simple account verification page. Extracts id & token (t) from query string and
-// POSTs them to /api/users/verify-account. Shows result & link back to login.
+// Simple account verification page. Extracts id from query string and token (t)
+// from the URL fragment (#t=...) so tokens are never sent in HTTP request lines
+// or logged in nginx error logs, then POSTs them to /api/users/verify-account.
+// Note: legacy emails carrying &t=<token> in the query string will no longer work.
 export default function VerifyAccount () {
   const location = useLocation();
   const navigate = useNavigate();
+  const [verifyParams] = useState(() => {
+    const searchParams = new URLSearchParams(location.search);
+    const hashParams = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+    return {
+      id: (searchParams.get('id') || '').trim(),
+      token: (hashParams.get('t') || '').trim()
+    };
+  });
+  const submittedRef = useRef(false);
   const [status, setStatus] = useState('pending'); // pending | success | already | error
   const [message, setMessage] = useState('Verifying your account...');
   const [resendEmail, setResendEmail] = useState('');
   const [resendState, setResendState] = useState('idle'); // idle | sending | sent
+  const [resendError, setResendError] = useState('');
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaPolicy, setCaptchaPolicy] = useState({ ready: false, enforced: true });
+  const [captchaReset, setCaptchaReset] = useState(0);
 
   const handleResend = async (e) => {
     e.preventDefault();
     if (!resendEmail) return;
+    if (!captchaPolicy.ready || (captchaPolicy.enforced && !captchaToken)) {
+      setResendError('Please complete the CAPTCHA');
+      return;
+    }
+    setResendError('');
     setResendState('sending');
     try {
-      await api.post('/users/reverify-account', { email: resendEmail });
-    } finally {
+      await api.post('/users/reverify-account', {
+        email: resendEmail,
+        captcha: captchaToken || undefined
+      });
       setResendState('sent');
+      setCaptchaToken('');
+      setCaptchaReset(value => value + 1);
+    } catch (err) {
+      const apiError = err.response?.data?.error;
+      setResendError(apiError || 'Failed to resend verification email. Please try again.');
+      setResendState('idle');
+      setCaptchaToken('');
+      setCaptchaReset(value => value + 1);
     }
   };
 
   useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const id = params.get('id');
-    const token = params.get('t');
+    // Clear the URL fragment (and query) before any API call so the token does
+    // not linger in browser history or leak via client-side telemetry.
+    const hasLocationParams = Boolean(location.search || location.hash);
+    if (hasLocationParams) {
+      navigate(location.pathname, { replace: true, state: location.state });
+    }
+    const hasWindowParams = typeof window !== 'undefined' &&
+      Boolean(window.location?.search || window.location?.hash);
+    if (hasWindowParams && window.history && typeof window.history.replaceState === 'function') {
+      window.history.replaceState(window.history.state, '', location.pathname);
+    }
+    if (submittedRef.current) return;
+    submittedRef.current = true;
+
+    const { id, token } = verifyParams;
     if (!id || !token) {
       setStatus('error');
       setMessage('Missing verification parameters. Please use the link from your email.');
@@ -57,7 +100,7 @@ export default function VerifyAccount () {
         }
       }
     })();
-  }, [location.search, navigate]);
+  }, [location.hash, location.pathname, location.search, location.state, navigate, verifyParams]);
 
   const color = status === 'success' || status === 'already' ? 'success' : (status === 'error' ? 'danger' : 'secondary');
 
@@ -73,15 +116,23 @@ export default function VerifyAccount () {
             {resendState === 'sent' ? (
               <div className="mt-3 small">Verification email sent (if that address is registered) - check your inbox.</div>
             ) : (
-              <form className="mt-3 d-flex gap-2" onSubmit={handleResend}>
-                <input
-                  type="email" className="form-control form-control-sm" style={{ maxWidth: 260 }}
-                  placeholder="Your email" value={resendEmail}
-                  onChange={(e) => setResendEmail(e.target.value)} required
-                />
-                <button type="submit" className="btn btn-sm btn-outline-secondary" disabled={resendState === 'sending'}>
-                  {resendState === 'sending' ? 'Sending...' : 'Resend verification email'}
-                </button>
+              <form className="mt-3" onSubmit={handleResend}>
+                <TurnstileChallenge onToken={setCaptchaToken} onPolicy={setCaptchaPolicy} resetKey={captchaReset} />
+                {resendError && <div role="alert" className="text-danger small mb-2">{resendError}</div>}
+                <div className="d-flex gap-2">
+                  <input
+                    type="email" className="form-control form-control-sm" style={{ maxWidth: 260 }}
+                    placeholder="Your email" value={resendEmail}
+                    onChange={(e) => setResendEmail(e.target.value)} required
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-outline-secondary"
+                    disabled={resendState === 'sending' || !captchaPolicy.ready || (captchaPolicy.enforced && !captchaToken)}
+                  >
+                    {resendState === 'sending' ? 'Sending...' : 'Resend verification email'}
+                  </button>
+                </div>
               </form>
             )}
           </div>

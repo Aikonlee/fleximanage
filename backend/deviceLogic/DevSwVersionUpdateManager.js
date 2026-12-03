@@ -15,24 +15,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const { isDeepStrictEqual } = require('node:util');
 const fetchUtils = require('../utils/fetchUtils');
 const logger = require('../logging/logging')({ module: module.filename, type: 'periodic' });
 const notificationsMgr = require('../notifications/notifications')();
 const deviceSwVersion = require('../models/deviceSwVersions');
 const { devices } = require('../models/devices');
-const { verifyAgentVersion } = require('../versioning');
+const { isSemVer, isVersionGreaterEquals, verifyAgentVersion } = require('../versioning');
 const configs = require('../configs')();
 
-const dummyVersionObject = {
-  versions: {
-    device: '0.0.0',
-    router: '00.00.00',
-    agent: '0.0.0',
-    frr: '0.0',
-    vpp: '00.00-rc0'
-  },
-  versionDeadline: new Date(0)
-};
+// A stable ID makes concurrent first inserts compete for the same document.
+const initialTargetId = '000000000000000000000001';
+
+const isDeviceVersion = version =>
+  typeof version === 'string' && isSemVer(version) && version.split('.').length === 3;
 
 /***
  * This class serves as the software update manager, responsible for
@@ -69,26 +65,30 @@ class SwVersionUpdateManager {
   }
 
   /**
-     * Notify users be generating user notifications and sending emails
-     * regarding the release of a new agent software version.
+     * Notify users whose devices are eligible for a new software release.
      * @async
      * @param  {Object} versions the versions of the device and its sub-component
      * @return {void}
      */
   async notifyUsers (versions) {
-    // Generate user notifications for the new sw version
+    const target = versions?.device;
+    if (!isDeviceVersion(target)) {
+      logger.error('Skipping upgrade notifications for an invalid target device version');
+      return;
+    }
+
     const notifications = [];
     try {
       // Generate notification for each organization.
-      // Group all devices not running the latest version
+      // Group candidate devices
       // by the organizations they belong to.
       const orgDevicesList = await devices.aggregate([
-        { $match: { 'versions.device': { $ne: versions.device } } },
+        { $match: { 'versions.device': { $ne: target } } },
         {
           $group: {
             _id: '$org',
             devices: {
-              $push: { _id: '$$ROOT._id', name: '$$ROOT.name' }
+              $push: { _id: '$_id', name: '$name', version: '$versions.device' }
             }
           }
         }
@@ -96,10 +96,13 @@ class SwVersionUpdateManager {
 
       for (const orgDevices of orgDevicesList) {
         for (const device of orgDevices.devices) {
+          if (!isDeviceVersion(device.version) ||
+              isVersionGreaterEquals(device.version, target)) continue;
+
           notifications.push({
             org: orgDevices._id,
             title: 'Device upgrade',
-            details: `The device ${device.name} requires an upgrade to version ${versions.device}`,
+            details: `The device ${device.name} requires an upgrade to version ${target}`,
             targets: {
               deviceId: device._id,
               tunnelId: null,
@@ -111,13 +114,9 @@ class SwVersionUpdateManager {
           });
         }
       }
-      await notificationsMgr.sendNotifications(notifications);
+      if (notifications.length > 0) await notificationsMgr.sendNotifications(notifications);
     } catch (err) {
-      logger.error('Failed to send upgrade notifications', {
-        params: { notifications: notifications },
-        periodic: { task: this.taskInfo }
-      }
-      );
+      logger.error('Failed to send upgrade notifications');
     }
   }
 
@@ -125,66 +124,50 @@ class SwVersionUpdateManager {
      * Updates with the new device version and release deadline.
      * Notifies the users if required.
      * @async
-     * @param  {Object} currentVersions the current versions of the device and its sub-component
-     * @param  {Object} newVersions     the new versions of the device and its sub-component
+     * @param  {Object} currentVersions the stored release document, if present
+     * @param  {Object} newVersions     the validated repository release
      * @return {void}
      */
   async updateSwLatestVersions (currentVersions, newVersions) {
-    // Check if the current deadline should be modified.
-    // This might happen in the following cases:
-    // 1. The last upgrade deadline has already passed.
-    // 2. The new version's deadline is earlier than the
-    //    current version's deadline.
-    let pendingDeadline = currentVersions.versionDeadline;
-    const tmpCurrentDeadline = new Date(pendingDeadline);
+    const { versions, deadline } = newVersions;
+    const currentDeadline = currentVersions?.versionDeadline;
+    const now = new Date();
+    const pendingDeadline = currentDeadline instanceof Date &&
+      currentDeadline >= now && currentDeadline <= deadline
+      ? currentDeadline
+      : deadline;
+    const target = { versions, versionDeadline: pendingDeadline };
 
-    if (pendingDeadline.getTime() < Date.now() ||
-        newVersions.deadline.getTime() < pendingDeadline.getTime()) {
-      pendingDeadline = newVersions.deadline;
-    }
-
-    if (tmpCurrentDeadline.getTime() !== pendingDeadline.getTime()) {
-      logger.info('Software version deadline updated',
-        {
-          params: {
-            versions: newVersions.versions,
-            formerDeadline: tmpCurrentDeadline,
-            newDeadline: pendingDeadline
-          }
-        });
-    }
-
-    // Update latest version and deadline in the database
-    const { versions } = newVersions;
     try {
-      const query = {};
-      const set = { $set: { versions: versions, versionDeadline: pendingDeadline } };
-      const options = {
-        upsert: true,
-        new: true,
-        setDefaultsOnInsert: true,
-        useFindAndModify: false
-      };
-      await deviceSwVersion.findOneAndUpdate(query, set, options);
-
-      logger.info('Device latest software versions updated in database', {
-        params: {
-          formerVer: currentVersions.versions,
-          latestVer: newVersions.versions,
-          deadline: pendingDeadline
-        },
-        periodic: { task: this.taskInfo }
+      if (currentVersions) {
+        const updated = await deviceSwVersion.findOneAndUpdate(
+          { _id: currentVersions._id, 'versions.device': currentVersions.versions.device },
+          { $set: target },
+          { upsert: false, new: true }
+        );
+        if (!updated) {
+          logger.info('Skipping software version update because the stored target changed');
+          return;
+        }
+      } else {
+        // Preserve a target that appeared after this poll read an empty collection.
+        const existing = await deviceSwVersion.findOneAndUpdate(
+          {},
+          { $setOnInsert: { _id: initialTargetId, ...target, createdAt: now, updatedAt: now } },
+          { upsert: true, new: false, timestamps: false }
+        );
+        if (existing) {
+          logger.info('Skipping software version initialization because a target already exists');
+          return;
+        }
       }
-      );
 
-      // Notify users about the new version release
-      this.notifyUsers(versions);
+      logger.info('Device latest software version updated', {
+        params: { version: versions.device, deadline: pendingDeadline }
+      });
+      await this.notifyUsers(versions);
     } catch (err) {
-      logger.error('Device software versions update failed',
-        {
-          params: { versions: versions, err: err.message },
-          periodic: { task: this.taskInfo }
-        });
+      logger.error('Device software versions update failed');
     }
   }
 
@@ -195,11 +178,9 @@ class SwVersionUpdateManager {
      * @return {Object}          versions in database object format
      */
   createVersionsObject (versions) {
-    const versionObject = { device: versions.device };
-    Object.entries(versions.components).forEach(comp => {
-      versionObject[comp[0]] = comp[1].version;
-    });
-    return versionObject;
+    const components = Object.entries(versions.components)
+      .map(([name, component]) => [name, component.version]);
+    return { ...Object.fromEntries(components), device: versions.device };
   }
 
   /**
@@ -211,39 +192,49 @@ class SwVersionUpdateManager {
   async pollDevSwRepo () {
     try {
       const body = await fetchUtils.fetchWithRetry(this.swRepoUri, 3);
-      const versions = this.createVersionsObject(body);
-      const deadline = new Date(body.distributionDueDate);
-
-      const { valid, err } = verifyAgentVersion(versions.device);
-      if (!valid) {
-        logger.error('Got an invalid device software version',
-          { params: { version: versions.device, err: err } });
+      const deviceVersion = body?.device;
+      if (!isDeviceVersion(deviceVersion)) {
+        logger.error('Skipping repository release with an invalid device version');
+        return;
+      }
+      if (!verifyAgentVersion(deviceVersion).valid) {
+        logger.error('Skipping repository release with an incompatible device version');
         return;
       }
 
-      // Compare new versions against the versions in the database
-      let versionsDoc = await deviceSwVersion.findOne(
-        {},
-        'versions versionDeadline'
-      );
-
-      // If the database has not been updated yet, use the
-      // dummy versions object for the comparison of the
-      // device version and deadline
-      if (!versionsDoc) {
-        versionsDoc = dummyVersionObject;
+      const dueDate = body.distributionDueDate;
+      const hasDueDate = Number.isFinite(dueDate) ||
+        (typeof dueDate === 'string' && dueDate.trim() !== '');
+      const deadline = new Date(hasDueDate ? dueDate : NaN);
+      if (!Number.isFinite(deadline.getTime())) {
+        logger.error('Skipping repository release with an invalid deadline');
+        return;
       }
 
-      const deviceVersion = versionsDoc.versions.device;
-      // Update the database only if the device version has changed
-      if (deviceVersion !== versions.device) {
-        this.updateSwLatestVersions(versionsDoc, { versions, deadline });
+      const versions = this.createVersionsObject(body);
+      const stored = await this.getLatestSwVersions();
+      if (stored) {
+        const installedTarget = stored.versions?.device;
+        if (!isDeviceVersion(installedTarget)) {
+          logger.error('Skipping repository release because of an invalid stored device version');
+          return;
+        }
+
+        if (isVersionGreaterEquals(installedTarget, deviceVersion)) {
+          if (!isVersionGreaterEquals(deviceVersion, installedTarget)) {
+            logger.info('Skipping repository device version downgrade');
+          } else if (!isDeepStrictEqual(
+            stored.versions, { ...versions, device: installedTarget }
+          )) {
+            logger.info('Repository component metadata changed without a device upgrade');
+          }
+          return;
+        }
       }
+
+      await this.updateSwLatestVersions(stored, { versions, deadline });
     } catch (err) {
-      logger.error('Failed to query device software version', {
-        params: { err: err.message },
-        periodic: { task: this.taskInfo }
-      });
+      logger.error('Failed to query device software version');
     }
   }
 

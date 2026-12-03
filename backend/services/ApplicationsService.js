@@ -29,6 +29,25 @@ const { getMatchFilters } = require('../utils/filterUtils');
 const appsLogic = require('../applicationLogic/applications')();
 const deviceStatus = require('../periodic/deviceStatus')();
 
+// Drop credential material after app-specific shaping (which may set keysExist).
+function stripExposedConfigurationSecrets (item) {
+  if (!item || !item.configuration || typeof item.configuration !== 'object') {
+    return item;
+  }
+  delete item.configuration.keys;
+  const gsuite = item.configuration.authentications &&
+    item.configuration.authentications.gsuite;
+  if (gsuite && Array.isArray(gsuite.domains)) {
+    gsuite.domains = gsuite.domains.map(domain => {
+      if (!domain || typeof domain !== 'object') return domain;
+      const cleaned = { ...domain };
+      delete cleaned.privateKey;
+      return cleaned;
+    });
+  }
+  return item;
+}
+
 class ApplicationsService {
   /**
    * Select the API fields from application Object
@@ -36,7 +55,7 @@ class ApplicationsService {
    */
   static selectApplicationStoreParams (item) {
     item._id = item._id.toString();
-    return item;
+    return stripExposedConfigurationSecrets(item);
   }
 
   /**
@@ -68,7 +87,7 @@ class ApplicationsService {
     item.configuration = await appsLogic.selectConfigurationParams(
       item.appStoreApp.identifier, item.configuration);
 
-    return item;
+    return stripExposedConfigurationSecrets(item);
   }
 
   /**
@@ -95,9 +114,17 @@ class ApplicationsService {
       }
 
       if (pipeline.length > 0) {
+        pipeline.push({
+          $unset: [
+            'configuration.keys',
+            'configuration.authentications.gsuite.domains.privateKey'
+          ]
+        });
         appsList = await appStore.aggregate(pipeline).allowDiskUse(true);
       } else {
-        appsList = await appStore.find().lean();
+        appsList = await appStore.find()
+          .select('-configuration.keys -configuration.authentications.gsuite.domains.privateKey')
+          .lean();
       }
 
       const mapped = appsList.map(app => {
@@ -133,6 +160,7 @@ class ApplicationsService {
 
       const app = await applications
         .findOne({ org: { $in: orgList }, _id: id })
+        .select('-configuration.authentications.gsuite.domains.privateKey')
         .populate('appStoreApp').lean();
 
       const parsed = await ApplicationsService.selectApplicationParams(app);
@@ -223,6 +251,10 @@ class ApplicationsService {
           });
         }
       }
+
+      pipeline.push({
+        $unset: 'configuration.authentications.gsuite.domains.privateKey'
+      });
 
       const installed = await applications.aggregate(pipeline).allowDiskUse(true);
 
@@ -536,7 +568,8 @@ class ApplicationsService {
         return Service.rejectResponse('Invalid request', 500);
       }
 
-      const app = await applications.findOne({ _id: id }).populate('appStoreApp').lean();
+      const app = await applications.findOne({ _id: id, org: { $in: orgList } })
+        .populate('appStoreApp').lean();
 
       if (!app) {
         return Service.rejectResponse('Invalid application id', 500);
@@ -588,7 +621,7 @@ class ApplicationsService {
         return Service.rejectResponse('Invalid request', 500);
       }
 
-      const app = await applications.findOne({ _id: id })
+      const app = await applications.findOne({ _id: id, org: { $in: orgList } })
         .populate(['appStoreApp', 'org']).lean();
 
       if (!app) {
@@ -598,9 +631,9 @@ class ApplicationsService {
       const identifier = app.appStoreApp.identifier;
 
       const devicesList = await devices.aggregate([
-        { $match: { org: { $in: orgList.map(o => ObjectId(o)) } } },
+        { $match: { org: { $in: orgList.map(o => new ObjectId(o)) } } },
         { $unwind: '$applications' },
-        { $match: { 'applications.app': ObjectId(id) } },
+        { $match: { 'applications.app': new ObjectId(id) } },
         {
           $project: {
             name: 1,

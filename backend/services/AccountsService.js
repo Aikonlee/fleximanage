@@ -15,16 +15,60 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const crypto = require('crypto');
 const Service = require('./Service');
+const logger = require('../logging/logging')({ module: module.filename, type: 'req' });
 
 const Accounts = require('../models/accounts');
 const Users = require('../models/users');
+const { membership } = require('../models/membership');
+const authSessions = require('../authSessions');
 const pick = require('lodash/pick');
 const { getToken } = require('../tokens');
+const issueSessionTokens = require('../sessionTokens');
+const { setAuthCookies } = require('../utils/authCookies');
 const {
   getUserAccounts,
-  orgUpdateFromNull
+  getUserOrganizations
 } = require('../utils/membershipUtils');
+
+// revokeAll owns the single authVersion increment per user.
+const revokeAccountMembers = async (accountId) => {
+  const rows = await membership.find({ account: accountId });
+  const seen = new Set();
+  for (const row of rows || []) {
+    if (row?.user == null) continue;
+    const key = String(row.user);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    await authSessions.revokeAll(row.user);
+  }
+};
+
+const runConditionalMarkerUpdate = async (operation, filter, update, context) => {
+  let lastError;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      await Users.findOneAndUpdate(
+        filter,
+        update,
+        { upsert: false, new: false }
+      );
+      return;
+    } catch (err) {
+      lastError = err;
+      if (attempt === 1) {
+        logger.warn(`Retrying accountSwitchMarker ${operation} after write failure`, {
+          params: { ...context, attempt, reason: err.message }
+        });
+      }
+    }
+  }
+  logger.error(`Failed accountSwitchMarker ${operation} after retry`, {
+    params: { ...context, reason: lastError.message }
+  });
+  throw lastError;
+};
 
 class AccountsService {
   /**
@@ -133,7 +177,8 @@ class AccountsService {
    * accountRequest AccountRequest  (optional)
    * returns Account
    **/
-  static async accountsIdPUT ({ id, ...accountRequest }, { user }, response) {
+  static async accountsIdPUT ({ id, ...accountRequest }, req, response) {
+    const user = req.user;
     try {
       if (user.defaultAccount._id.toString() !== id) {
         return Service.rejectResponse(
@@ -144,14 +189,47 @@ class AccountsService {
         name, companyType, companyDesc, country, forceMfa
       } = accountRequest;
 
+      const existing = await Accounts.findOne({ _id: id });
+      const previousForceMfa = existing ? existing.forceMfa : undefined;
+
       const account = await Accounts.findOneAndUpdate(
         { _id: id },
         { $set: { name, companyType, companyDesc, country, forceMfa } },
         { upsert: false, new: true, runValidators: true });
 
-      // Update token
-      const token = await getToken({ user }, { accountName: account.name });
-      response.setHeader('Refresh-JWT', token);
+      // A forceMfa change (especially turning it on) invalidates member sessions.
+      // Do not increment authVersion here; revokeAll does that once per user.
+      // Revocation bumps the caller's authVersion in the database, so the in-memory
+      // user is stale. Re-read it and issue a new session; otherwise the response
+      // JWT is already revoked.
+      if (account && previousForceMfa !== forceMfa) {
+        await revokeAccountMembers(id);
+        const fresh = await Users.findOne({ _id: user._id })
+          .populate('defaultAccount')
+          .populate('defaultOrg');
+        if (!fresh) {
+          return Service.rejectResponse('User not found', 401);
+        }
+        if (!fresh.defaultAccount || fresh.defaultAccount._id == null) {
+          fresh.defaultAccount = { ...user.defaultAccount };
+        }
+        if (String(fresh.defaultAccount._id) === String(id)) {
+          fresh.defaultAccount.name = account.name;
+        }
+        if (!fresh.defaultOrg || fresh.defaultOrg._id == null) {
+          fresh.defaultOrg = user.defaultOrg;
+        }
+        fresh.authTime = user.authTime !== undefined ? user.authTime : null;
+        const { token, refreshToken } = await issueSessionTokens(
+          fresh, user.isLoggedInWithMfa === true);
+        response.setHeader('Refresh-JWT', token);
+        response.setHeader('Refresh-Token', refreshToken);
+        setAuthCookies(req, response, token, refreshToken);
+      } else {
+        // Update token. Unchanged forceMfa keeps the caller's current session.
+        const token = await getToken({ user }, { accountName: account.name });
+        response.setHeader('Refresh-JWT', token);
+      }
 
       const result = AccountsService.selectAccountParams(account);
       return Service.successResponse(result);
@@ -176,6 +254,10 @@ class AccountsService {
     const { account } = accountSelectRequest;
 
     try {
+      // A scoped app access key or token cannot switch the caller's account.
+      if (user.accessToken) {
+        return Service.rejectResponse('No permission to access this account', 403);
+      }
       if (!user.defaultAccount || !user.defaultAccount._id || !user._id) {
         return Service.rejectResponse('Error in selecting account', 500);
       }
@@ -204,26 +286,144 @@ class AccountsService {
         );
       }
 
-      // Get organizations for the new account
-      const updUser = await Users.findOneAndUpdate(
-        // Query, use the email and account
-        { _id: user._id },
-        // Update account, set default org to null so the system
-        // will choose an organization on login if something failed
-        { defaultAccount: account, defaultOrg: null },
-        // Options
-        { upsert: false, new: true }
-      ).populate('defaultAccount');
+      const previousAccount = user.defaultAccount;
+      const previousAccountId = previousAccount._id;
+      const previousOrg = user.defaultOrg || null;
+      const previousOrgId = previousOrg ? (previousOrg._id || previousOrg) : null;
+      const previousSessionId = user.authSessionId;
 
-      // Set a default organization for the new account
-      user.defaultAccount = updUser.defaultAccount;
-      user.defaultOrg = null;
+      // Load destination account and resolve its default organization before mutating
+      // persisted user state so a failed session issuance never orphans the caller.
+      const targetAccount = await Accounts.findOne({ _id: account });
+      if (!targetAccount) {
+        return Service.rejectResponse('No permission to access this account', 403);
+      }
 
-      await orgUpdateFromNull(req, res);
-      // This API bypass account permissions check, return only needed info
-      // Still it's returned only if user has any permission to access this account
-      const result = AccountsService.selectAccountParams(updUser.defaultAccount, true);
-      return Service.successResponse(result, 201);
+      const candidateOrgs = await getUserOrganizations(user, 0, 0, targetAccount._id);
+      const nextOrg = candidateOrgs && typeof candidateOrgs === 'object'
+        ? (candidateOrgs[Object.keys(candidateOrgs)[0]] || null)
+        : null;
+
+      const targetUser = {
+        ...(typeof user.toObject === 'function' ? user.toObject() : user),
+        _id: user._id,
+        username: user.username,
+        admin: user.admin,
+        authVersion: user.authVersion,
+        authTime: user.authTime,
+        isLoggedInWithMfa: user.isLoggedInWithMfa,
+        defaultAccount: targetAccount,
+        defaultOrg: nextOrg
+      };
+
+      // Explicit session transition: issue the new destination-bound session BEFORE
+      // committing defaultAccount so issuance failures leave DB and source session intact.
+      const { token, refreshToken } = await issueSessionTokens(
+        targetUser, user.isLoggedInWithMfa === true
+      );
+      const newSessionId = targetUser.authSessionId;
+      const switchMarker = crypto.randomUUID();
+
+      let accountCommitted = false;
+      let markerHandled = false;
+      let populatedUser;
+      const markerContext = { userId: String(user._id), accountId: String(account) };
+      try {
+        try {
+          const updUser = await Users.findOneAndUpdate(
+            { _id: user._id },
+            {
+              $set: {
+                defaultAccount: account,
+                defaultOrg: nextOrg ? nextOrg._id : null,
+                accountSwitchMarker: switchMarker
+              }
+            },
+            { upsert: false, new: true }
+          );
+          if (!updUser) {
+            throw new Error('Error in selecting account');
+          }
+          accountCommitted = true;
+
+          populatedUser = typeof updUser.populate === 'function'
+            ? (await updUser.populate('defaultAccount')) || updUser
+            : updUser;
+          if (!populatedUser || !populatedUser.defaultAccount) {
+            throw new Error('Error in selecting account');
+          }
+
+          if (previousSessionId && previousSessionId !== newSessionId) {
+            await authSessions.revokeCurrent(user._id, previousSessionId);
+          }
+        } catch (commitError) {
+          let rollbackError = null;
+          if (accountCommitted) {
+            try {
+              await runConditionalMarkerUpdate(
+                'rollback',
+                {
+                  _id: user._id,
+                  defaultAccount: account,
+                  accountSwitchMarker: switchMarker
+                },
+                {
+                  $set: {
+                    defaultAccount: previousAccountId,
+                    defaultOrg: previousOrgId
+                  },
+                  $unset: { accountSwitchMarker: 1 }
+                },
+                markerContext
+              );
+            } catch (err) {
+              rollbackError = err;
+            }
+            markerHandled = true;
+          }
+          if (newSessionId && newSessionId !== previousSessionId) {
+            try {
+              await authSessions.revokeCurrent(user._id, newSessionId);
+            } catch (revokeError) {
+              logger.error('Failed to revoke uncommitted destination session', {
+                params: { ...markerContext, reason: revokeError.message }
+              });
+            }
+          }
+          user.defaultAccount = previousAccount;
+          user.defaultOrg = previousOrg;
+          user.authSessionId = previousSessionId;
+          if (rollbackError) {
+            throw new Error(
+              `${commitError.message}; account switch rollback failed: ${rollbackError.message}`
+            );
+          }
+          throw commitError;
+        }
+
+        user.defaultAccount = populatedUser.defaultAccount;
+        user.defaultOrg = nextOrg;
+        user.authSessionId = newSessionId;
+
+        res.setHeader('Refresh-JWT', token);
+        res.setHeader('Refresh-Token', refreshToken);
+        setAuthCookies(req, res, token, refreshToken);
+
+        // This API bypass account permissions check, return only needed info
+        // Still it's returned only if user has any permission to access this account
+        const result = AccountsService.selectAccountParams(populatedUser.defaultAccount, true);
+        return Service.successResponse(result, 201);
+      } finally {
+        if (accountCommitted && !markerHandled) {
+          await runConditionalMarkerUpdate(
+            'cleanup',
+            { _id: user._id, accountSwitchMarker: switchMarker },
+            { $unset: { accountSwitchMarker: 1 } },
+            markerContext
+          );
+          markerHandled = true;
+        }
+      }
     } catch (e) {
       return Service.rejectResponse(
         e.message || 'Internal Server Error',

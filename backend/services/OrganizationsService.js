@@ -36,9 +36,10 @@ const MultiLinkPolicies = require('../models/mlpolicies');
 const PathLabels = require('../models/pathlabels');
 const { deviceStats, deviceAggregateStats } = require('../models/analytics/deviceStats');
 const { membership } = require('../models/membership');
+const authSessions = require('../authSessions');
 const QosPolicies = require('../models/qosPolicies');
 const Connections = require('../websocket/Connections')();
-const { getAccessTokenOrgList } = require('../utils/membershipUtils');
+const { getAccessTokenOrgList, validateOrgAccess } = require('../utils/membershipUtils');
 const Flexibilling = require('../flexibilling');
 const {
   getUserOrganizations,
@@ -62,7 +63,52 @@ const { validateOverlappingSubnets } = require('../deviceLogic/validators');
 const { checkOverlapping } = require('../utils/networks');
 const ObjectId = require('mongoose').Types.ObjectId;
 
+// Metadata an organization member may edit. account, group, tunnelRange, and
+// vxlanPort stay off this list and require account or group modify rights.
+const ORG_METADATA_FIELDS = ['name', 'description', 'encryptionMethod'];
+
+const sameValue = (left, right) => {
+  if (left === right) return true;
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return false;
+  }
+  return String(left) === String(right);
+};
+
 const notificationsMgr = require('../notifications/notifications')();
+
+// revokeAll owns the single authVersion increment per user.
+const distinctIds = (ids) => {
+  const seen = new Set();
+  const unique = [];
+  for (const id of ids) {
+    if (id == null) continue;
+    const key = String(id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(id);
+  }
+  return unique;
+};
+
+const revokeDistinctUsers = async (userIds) => {
+  for (const userId of distinctIds(userIds)) {
+    await authSessions.revokeAll(userId);
+  }
+};
+
+// Group membership grants access to every organization in that group.
+const revokeGroupMembers = async (accountId, previousGroup, nextGroup) => {
+  const groups = [previousGroup, nextGroup]
+    .filter(name => name !== undefined && name !== null);
+  if (groups.length === 0) return;
+  const rows = await membership.find({
+    account: accountId,
+    to: 'group',
+    group: { $in: groups }
+  });
+  await revokeDistinctUsers((rows || []).map(row => row.user));
+};
 
 class OrganizationsService {
   /**
@@ -117,6 +163,10 @@ class OrganizationsService {
 
   static async organizationsSelectPOST (organizationSelectRequest, { user }, res) {
     try {
+      // A scoped app access key or token cannot switch the caller's organization.
+      if (user.accessToken) {
+        return Service.rejectResponse('No permission to access this organization', 403);
+      }
       if (!user._id || !user.defaultAccount) {
         return Service.rejectResponse('Error in selecting organization', 500);
       }
@@ -148,6 +198,7 @@ class OrganizationsService {
         const result = OrganizationsService.selectOrganizationParams(updUser.defaultOrg);
         return Service.successResponse(result, 201);
       }
+      return Service.rejectResponse('Organization not found', 404);
     } catch (e) {
       return Service.rejectResponse(
         e.message || 'Internal Server Error',
@@ -186,6 +237,7 @@ class OrganizationsService {
     let orgDevices;
     let deviceCount;
     let deviceOrgCount;
+    let affectedUserIds = [];
 
     try {
       await mongoConns.mainDBwithTransaction(async (session) => {
@@ -193,7 +245,7 @@ class OrganizationsService {
         // Only allow to delete current default org,
         // this is required to make sure the API permissions
         // are set properly for updating this organization
-        const orgList = await getAccessTokenOrgList(user, undefined, false);
+        const orgList = await validateOrgAccess(user, 'organization', id, true);
         if (!orgList.includes(id)) {
           throw new Error('Please select an organization to delete it');
         }
@@ -217,7 +269,14 @@ class OrganizationsService {
           { _id: id, account: user.defaultAccount },
           { session: session });
 
-        // Remove all memberships that belong to the organization, but keep group even if empty
+        // Remove all memberships that belong to the organization, but keep group even if empty.
+        // Capture members first so their sessions can be revoked after the commit.
+        const memberRows = await membership.find(
+          { organization: id },
+          { user: 1 },
+          { session }
+        );
+        affectedUserIds = distinctIds((memberRows || []).map(row => row.user));
         await membership.deleteMany({ organization: id }, { session: session });
 
         // Remove organization inventory (devices, tokens, tunnelIds, tunnels, etc.)
@@ -261,6 +320,9 @@ class OrganizationsService {
         }, session);
       });
 
+      // Transaction committed. Invalidate sessions for users whose memberships were removed.
+      await revokeDistinctUsers(affectedUserIds);
+
       // If successful, Disconnect all devices
       orgDevices.forEach((device) => Connections.deviceDisconnect(device.machineId));
 
@@ -286,35 +348,93 @@ class OrganizationsService {
     try {
       const { id } = organizationRequest;
       // Only allow to update current default org, this is required to make sure the API permissions
-      // are set properly for updating this organization
-      const orgList = await getAccessTokenOrgList(user, undefined, false);
-      if (!orgList.includes(id)) {
+      // are set properly for updating this organization.
+      // isModify with no entity is rejected by getAccessTokenOrgList ("Modification with no
+      // entity is not allowed"). Fall back to the selected-org list so a normal name or
+      // description edit still succeeds.
+      let orgList;
+      try {
+        orgList = await getAccessTokenOrgList(user, undefined, false, null, '', true);
+      } catch (err) {
+        if (!err || err.message !== 'Modification with no entity is not allowed') throw err;
+        orgList = await getAccessTokenOrgList(user, undefined, false);
+      }
+      if (!orgList || !orgList.includes(id)) {
         throw new Error('Please select an organization to update it');
       }
 
-      const { name, description, group, encryptionMethod, vxlanPort, tunnelRange } =
-        organizationRequest;
+      const body = (organizationRequest && typeof organizationRequest === 'object')
+        ? organizationRequest
+        : {};
       const org = await Organizations.findOne({ _id: id });
       if (!org) {
         throw new Error('Organization ID is incorrect');
       }
+      const origGroup = org.group;
       const origVxlanPort = org.vxlanPort;
       const origTunnelRange = org.tunnelRange;
+
+      // Name, description, and encryptionMethod stay editable without account or group rights.
+      for (const field of ORG_METADATA_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(body, field)) org[field] = body[field];
+      }
+
+      const changed = (field) => {
+        return Object.prototype.hasOwnProperty.call(body, field) &&
+          !sameValue(org[field], body[field]);
+      };
+      const wantsAccount = changed('account');
+      const wantsGroup = changed('group');
+      const wantsTunnel = changed('tunnelRange');
+      const wantsVxlan = changed('vxlanPort');
+
+      if (wantsAccount || wantsGroup || wantsTunnel || wantsVxlan) {
+        let accountModify = null;
+        const hasAccountModify = async () => {
+          if (accountModify !== null) return accountModify;
+          const accountId = user.defaultAccount && user.defaultAccount._id;
+          if (!accountId) {
+            accountModify = false;
+            return false;
+          }
+          // validateOrgAccess at account scope (modify). Empty list means denied.
+          const allowed = await getAccessTokenOrgList(
+            user, null, false, String(accountId), '', true
+          );
+          accountModify = Array.isArray(allowed) && allowed.length > 0;
+          return accountModify;
+        };
+        const hasGroupModify = async (groupName) => {
+          if (typeof groupName !== 'string' || groupName.length === 0) return false;
+          // validateOrgAccess at group scope (modify).
+          const allowed = await getAccessTokenOrgList(
+            user, null, false, null, groupName, true
+          );
+          return Array.isArray(allowed) && allowed.length > 0;
+        };
+        const accountOk = await hasAccountModify();
+        if (wantsAccount && accountOk) org.account = body.account;
+        if (wantsTunnel || wantsVxlan) {
+          const groupOk = accountOk || await hasGroupModify(origGroup);
+          if (groupOk) {
+            if (wantsTunnel) org.tunnelRange = body.tunnelRange;
+            if (wantsVxlan) org.vxlanPort = body.vxlanPort;
+          }
+        }
+        if (wantsGroup) {
+          const sourceOk = accountOk || await hasGroupModify(origGroup);
+          const targetOk = accountOk || await hasGroupModify(body.group);
+          if (sourceOk && targetOk) org.group = body.group;
+        }
+      }
+
       const orgDevices = await Devices.devices
         .find({ org: id })
         .populate('org')
         .populate('policies.firewall.policy', '_id name rules');
 
-      // update org, don't save
-      org.name = name;
-      org.description = description;
-      org.group = group;
-      org.encryptionMethod = encryptionMethod;
-      org.vxlanPort = vxlanPort ?? origVxlanPort; // if not specified by user, set the orig value
-      org.tunnelRange = tunnelRange ?? origTunnelRange;
-
-      const isVxlanPortChanged = origVxlanPort !== vxlanPort;
-      const isTunnelRangeChanged = origTunnelRange !== tunnelRange;
+      const isVxlanPortChanged = origVxlanPort !== org.vxlanPort;
+      const isTunnelRangeChanged = origTunnelRange !== org.tunnelRange;
       if (isVxlanPortChanged) {
         validateVxlanPortChange(orgDevices, org);
       }
@@ -323,7 +443,7 @@ class OrganizationsService {
         // check that no config used the old range
         const staticRoutesDevice = await Devices.devices.aggregate([
           // only device with static routes
-          { $match: { org: ObjectId(id), 'staticroutes.0': { $exists: true } } },
+          { $match: { org: new ObjectId(id), 'staticroutes.0': { $exists: true } } },
           { $project: { _id: 1, name: 1, staticroutes: 1 } },
           {
             $addFields: {
@@ -358,7 +478,7 @@ class OrganizationsService {
             'Remove it first');
         }
 
-        const tunnelRangeWithMask = `${tunnelRange}/${configs.get('tunnelRangeMask')}`;
+        const tunnelRangeWithMask = `${org.tunnelRange}/${configs.get('tunnelRangeMask')}`;
         const overlappingSubnets = await validateOverlappingSubnets(org, [tunnelRangeWithMask]);
         for (const overlappingSubnet of overlappingSubnets) {
           const { type, overlappingWith, meta } = overlappingSubnet;
@@ -386,6 +506,13 @@ class OrganizationsService {
       // now, save
       const updatedOrg = await org.save({ validateBeforeSave: true });
 
+      // Group-derived access changes without a membership write. Revoke after the save
+      // so a failed save does not drop sessions, and a later device-job error cannot
+      // roll the revocation back (this update is not in a transaction).
+      if (origGroup !== updatedOrg.group) {
+        await revokeGroupMembers(org.account, origGroup, updatedOrg.group);
+      }
+
       // after save, send jobs to devices
       if (isVxlanPortChanged) {
         // only 6.2 and later support vxlan port change.
@@ -398,7 +525,7 @@ class OrganizationsService {
         if (devices.length > 0) {
           await handleVxlanPortTunnelRangeChange(
             updatedOrg,
-            vxlanPort,
+            org.vxlanPort,
             devices,
             user,
             isVxlanPortChanged,
@@ -408,7 +535,7 @@ class OrganizationsService {
       } else if (isTunnelRangeChanged) {
         await handleVxlanPortTunnelRangeChange(
           updatedOrg,
-          vxlanPort,
+          org.vxlanPort,
           orgDevices,
           user,
           isVxlanPortChanged,
@@ -439,7 +566,25 @@ class OrganizationsService {
     try {
       const orgList = await getAccessTokenOrgList(user, org, true);
       if (!orgList || orgList.length === 0) {
-        return Service.rejectResponse('Organization not found or access denied', 404);
+        return Service.successResponse({
+          devices: { connected: 0, approved: 0, running: 0, warning: 0, total: 0 },
+          tunnels: {
+            total: 0,
+            active: 0,
+            connected: 0,
+            notConnected: 0,
+            pending: 0,
+            warning: 0,
+            unknown: 0
+          },
+          traffic: {
+            total: 0,
+            unit: 'bytes',
+            totalBytes: 0,
+            lastUpdate: null,
+            monthly: []
+          }
+        }, 200);
       }
 
       const devicesPipeline = [
@@ -613,16 +758,26 @@ class OrganizationsService {
       // Query traffic data from deviceAggregateStats (monthly aggregated data)
       // This returns an array of { month, bytes, deviceCount } objects
       const bytesRes = await deviceAggregateStats.aggregate(bytesPipeline);
+      const totalBytes = bytesRes.reduce((sum, row) => sum + (Number(row.bytes) || 0), 0);
 
       const response = {
         devices: { connected, approved, running, warning, total },
         tunnels: {
+          total: tunTotal,
+          active: tunTotal,
           connected: tunConnected,
+          notConnected: tunUnknown,
+          pending: tunWarning,
           warning: tunWarning,
-          unknown: tunUnknown,
-          total: tunTotal
+          unknown: tunUnknown
         },
-        traffic: bytesRes  // Array of monthly traffic data
+        traffic: {
+          total: totalBytes,
+          unit: 'bytes',
+          totalBytes,
+          lastUpdate: bytesRes.length > 0 ? bytesRes[0].month : null,
+          monthly: bytesRes
+        }
       };
 
       logger.debug('Final response object', { 
@@ -727,6 +882,9 @@ class OrganizationsService {
         to: 'account',
         role: 'owner'
       });
+      if (ownerMembership.length === 0) {
+        throw new Error('Account owner membership is missing');
+      }
       let accountOwners = [];
       if (ownerMembership.length > 1) {
         ownerMembership.forEach(owner => {
@@ -742,22 +900,24 @@ class OrganizationsService {
         signedToWarning: [],
         signedToDaily: accountOwners,
         webHookSettings: { webhookURL: '', sendCriticalAlerts: false, sendWarningAlerts: false }
-      });
+      }, { session });
       if (!setNotificationsConf) {
         throw new Error('Error adding default notifications settings');
       }
-      session.commitTransaction();
+      await session.commitTransaction();
 
       const token = await getToken({ user }, { org: org._id, orgName: org.name });
       response.setHeader('Refresh-JWT', token);
 
       return Service.successResponse(OrganizationsService.selectOrganizationParams(org), 201);
     } catch (e) {
-      if (session) session.abortTransaction();
+      if (session) await session.abortTransaction();
       return Service.rejectResponse(
         e.message || 'Internal Server Error',
         e.status || 500
       );
+    } finally {
+      if (session) await session.endSession();
     }
   }
 }

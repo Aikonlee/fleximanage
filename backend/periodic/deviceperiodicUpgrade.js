@@ -22,6 +22,7 @@ const upgrade = require('../deviceLogic/applyUpgrade');
 const logger = require('../logging/logging')({ module: module.filename, type: 'periodic' });
 const ha = require('../utils/highAvailability')(configs.get('redisUrl'));
 const { devices } = require('../models/devices');
+const { isSemVer, isVersionGreaterEquals } = require('../versioning');
 
 /***
  * This class periodically checks if there are device scheduled for upgrade,
@@ -51,7 +52,6 @@ class DeviceSwUpgrade {
      * @return {void}
      */
   start () {
-    this.devSwUpd = DevSwUpdater.getSwVerUpdaterInstance();
     // Runs once every 15 minutes
     const { name, func, period } = this.taskInfo;
     periodic.registerTask(name, func, period);
@@ -67,18 +67,34 @@ class DeviceSwUpgrade {
      */
   periodicDeviceUpgrade () {
     ha.runIfActive(async () => {
+      if (configs.get('automaticDeviceUpgradeEnabled') !== true) return;
+
       try {
+        if (!this.devSwUpd) this.devSwUpd = DevSwUpdater.getSwVerUpdaterInstance();
         const {
           versions,
           versionDeadline
-        } = await this.devSwUpd.getLatestSwVersions();
-        const version = versions.device;
+        } = (await this.devSwUpd.getLatestSwVersions()) ?? {};
+        const version = versions?.device;
+        if (typeof version !== 'string' || !isSemVer(version) ||
+            version.split('.').length !== 3) {
+          logger.error('Invalid target device upgrade version', {
+            periodic: { task: this.taskInfo }
+          });
+          return;
+        }
+        if (!(versionDeadline instanceof Date) || !Number.isFinite(versionDeadline.getTime())) {
+          logger.error('Invalid target device upgrade deadline', {
+            periodic: { task: this.taskInfo }
+          });
+          return;
+        }
         const now = Date.now();
         // prevent sending an update task if was sent within the last 24 hours
         const skipBefore = new Date(now);
         skipBefore.setDate(skipBefore.getDate() - 1);
-        // If the software version deadline has passed, upgrade all
-        // devices that are still not running the latest version.
+        // If the software version deadline has passed, consider devices
+        // regardless of their scheduled time.
         // Otherwise, upgrade only devices scheduled to this period.
         // This is done only if there is no pending previous upgrade
         // jobs already in the devices' queue.
@@ -112,21 +128,28 @@ class DeviceSwUpgrade {
         ]);
 
         for (const orgDevice of organizationDevicesList) {
+          const eligibleDevices = orgDevice.devices.filter(device => {
+            const installed = device.versions?.device;
+            return typeof installed === 'string' && isSemVer(installed) &&
+              isVersionGreaterEquals(installed, version) === false;
+          });
+          if (eligibleDevices.length === 0) continue;
+
           const jobResults = await upgrade.queueUpgradeJobs(
-            orgDevice.devices,
+            eligibleDevices,
             'system',
             orgDevice._id,
             version
           );
           jobResults.forEach(job => {
             logger.info('Upgrade device job queued', {
-              params: { jobId: job.id, version: version },
-              job: job,
+              params: { jobId: job.id, version },
+              job,
               periodic: { task: this.taskInfo }
             });
           });
-          // Mark the jobs has been queued to the devices
-          const deviceIDs = orgDevice.devices.map(device => { return device._id; });
+          // Mark the devices with queued upgrade jobs.
+          const deviceIDs = eligibleDevices.map(device => device._id);
           const result = await devices.updateMany(
             { _id: { $in: deviceIDs }, org: orgDevice._id },
             {

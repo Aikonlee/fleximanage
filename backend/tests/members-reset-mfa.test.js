@@ -62,7 +62,7 @@ jest.mock('../models/authSessions', () => {
       row.expiresAt > query.expiresAt.$gt
     ))
   };
-}, { virtual: true });
+});
 
 const mongoose = require('mongoose');
 const MembersService = require('../services/MembersService');

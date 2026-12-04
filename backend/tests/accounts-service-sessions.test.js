@@ -60,7 +60,6 @@ jest.mock('../tokens', () => {
     })
   };
 });
-// virtual: same mock flavour as tests/auth-sessions.test.js (see admin-authversion test).
 jest.mock('../models/authSessions', () => {
   const rows = [];
   return {
@@ -110,7 +109,7 @@ jest.mock('../models/authSessions', () => {
       row.expiresAt > query.expiresAt.$gt
     ))
   };
-}, { virtual: true });
+});
 jest.mock('../authSessions', () => {
   const actual = jest.requireActual('../authSessions');
   return { ...actual, revokeAll: jest.fn(actual.revokeAll) };

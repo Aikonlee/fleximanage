@@ -27,11 +27,14 @@ const configEnv = {
   // This is the default configuration, override by the following sections
   default: {
     // URL of the rest server (must match agentBroker format without https:// prefix)
-    restServerUrl: (process.env.REST_SERVER_URL || 'manage.miwide.com:3443').split(','),
-    // URL of the agent broker server
-    agentBroker: (process.env.AGENT_BROKER_URL || 'manage.miwide.com:3443').split(','),
+    restServerUrl: (process.env.REST_SERVER_URL || 'manage.miwide.com:443').split(','),
+    // Default agent broker the device tries to create connection for
+    // The broker is sent to the device when it registers.
+    // It's possible to use multiple brokers in case of multiple domains, in that case
+    // the system will use the last broker that matches the domain used in the token or the first broker if not found
+    agentBroker: (process.env.AGENT_BROKER_URL || 'manage.miwide.com:443').split(','),
     // URL of the UI server
-    uiServerUrl: (process.env.UI_SERVER_URL || 'https://manage.miwide.com:3443').split(','),
+    uiServerUrl: (process.env.UI_SERVER_URL || 'https://manage.miwide.com').split(','),
     // Key used for users tokens, override default with environment variable USER_SECRET_KEY
     userTokenSecretKey: process.env.USER_SECRET_KEY || 'CHANGE_ME_IN_PRODUCTION',
     // Whether to validate open API response. True for testing and dev, False for production,
@@ -132,13 +135,8 @@ const configEnv = {
     // On production if the key located in the Let's encrypt directory, it's possible to link to it using:
     // sudo ln -s /etc/letsencrypt/live/app.flexiwan.com/fullchain.pem ~/FlexiWanSite/bin/cert.app.flexiwan.com/certificate.pem
     httpsCert: process.env.HTTPS_CERT || '/cert.manage.miwide.com/certificate.pem',
-    // Default agent broker the device tries to create connection for
-    // The broker is sent to the device when it registers.
-    // It's possible to use multiple brokers in case of multiple domains, in that case
-    // the system will use the last broker that matches the domain used in the token or the first broker if not found
-    agentBroker: ['manage.miwide.com:3443'],
     // Whitelist of allowed domains for CORS checks
-    corsWhiteList: (process.env.CORS_WHITELIST || 'http://manage.miwide.com:3000,https://manage.miwide.com:3443,http://localhost:3000,https://localhost:3443,http://0.0.0.0:3000,https://0.0.0.0:3443').split(',').map(url => url.trim()),
+    corsWhiteList: (process.env.CORS_WHITELIST || 'http://manage.miwide.com:3000,https://manage.miwide.com,http://localhost:3000,https://localhost:3443,http://0.0.0.0:3000,https://0.0.0.0:3443').split(',').map(url => url.trim()),
     // Client static root directory
     clientStaticDir: '../frontend/build',
     // Mgmt-Agent protocol version
@@ -310,7 +308,7 @@ const configEnv = {
     uiServerUrl: ['https://app.flexiwan.com:443'],
     shouldRedirectHttps: false,
     redirectHttpsPort: 443,
-    agentBroker: ['manage.miwide.com:3443'],
+    agentBroker: ['manage.miwide.com:443'],
     validateOpenAPIResponse: false,
     clientStaticDir: '../frontend/build',
     // 'billingConfigSite': 'flexiwan-test',
@@ -328,7 +326,7 @@ const configEnv = {
     // modify next params for hosted server
     restServerUrl: ['https://hosted.server.com:443'],
     uiServerUrl: ['https://hosted.server.com:443'],
-    agentBroker: ['manage.miwide.com:3443'],
+    agentBroker: ['manage.miwide.com:443'],
     corsWhiteList: 'https://hosted.server.com:443, http://hosted.server.com:80',
     billingRedirectOkUrl: 'https://hosted.server.com/ok.html',
     shouldRedirectHttps: false,
@@ -351,7 +349,7 @@ const configEnv = {
     shouldRedirectHttps: false,
     redirectHttpsPort: 443,
     kuePrefix: 'mngdeviceq',
-    agentBroker: ['manage.miwide.com:3443'],
+    agentBroker: ['manage.miwide.com:443'],
     validateOpenAPIResponse: false,
     clientStaticDir: '../frontend/build',
     logFilePath: '/var/log/flexiwan/flexiwan.log',
@@ -376,7 +374,7 @@ const configEnv = {
     userIpReqRateLimit: 3000,
     unreadNotificationPeriod: 300000,
     userRefreshTokenExpiration: 86400,
-    agentBroker: ['manage.miwide.com:3443'],
+    agentBroker: ['manage.miwide.com:443'],
     clientStaticDir: '../frontend/build',
     logFilePath: '/var/log/flexiwan/flexiwan.log',
     reqLogFilePath: '/var/log/flexiwan/flexiwanReq.log',
@@ -401,7 +399,7 @@ const configEnv = {
     userIpReqRateLimit: 3000,
     unreadNotificationPeriod: 300000,
     userRefreshTokenExpiration: 86400,
-    agentBroker: ['manage.miwide.com:3443'],
+    agentBroker: ['manage.miwide.com:443'],
     clientStaticDir: '../frontend/build',
     logFilePath: '/var/log/flexiwan/flexiwan.log',
     reqLogFilePath: '/var/log/flexiwan/flexiwanReq.log',

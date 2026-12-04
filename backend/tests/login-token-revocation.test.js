@@ -40,7 +40,7 @@ jest.mock('../models/users', () => ({
   findOne: jest.fn(),
   findOneAndUpdate: jest.fn()
 }));
-jest.mock('../models/authSessions', () => ({ updateMany: jest.fn() }), { virtual: true });
+jest.mock('../models/authSessions', () => ({ updateMany: jest.fn() }));
 const jwt = require('jsonwebtoken');
 const User = require('../models/users');
 const Sessions = require('../models/authSessions');

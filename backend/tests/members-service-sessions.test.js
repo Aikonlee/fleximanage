@@ -54,10 +54,9 @@ jest.mock('../models/users', () => {
   });
   return Users;
 });
-// virtual: keep the same mock flavour as tests/auth-sessions.test.js (see admin-authversion test).
 jest.mock('../models/authSessions', () => ({
   updateMany: jest.fn(async () => ({})), exists: jest.fn(async () => true)
-}), { virtual: true });
+}));
 jest.mock('../authSessions', () => {
   const actual = jest.requireActual('../authSessions');
   return { ...actual, revokeAll: jest.fn(actual.revokeAll) };

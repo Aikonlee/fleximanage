@@ -5,7 +5,7 @@ jest.mock('../models/authSessions', () => ({
   findOneAndUpdate: jest.fn(),
   updateOne: jest.fn(),
   updateMany: jest.fn()
-}), { virtual: true });
+}));
 jest.mock('../configs', () => () => ({ get: () => 86400 }));
 jest.mock('../models/users', () => ({ findOneAndUpdate: jest.fn() }));
 const Users = require('../models/users');

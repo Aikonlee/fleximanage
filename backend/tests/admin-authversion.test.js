@@ -29,10 +29,7 @@ jest.mock('../tokens', () => ({
   verifyToken: jest.fn()
 }));
 jest.mock('../sessionTokens', () => jest.fn());
-// Same mock flavour (virtual) as tests/auth-sessions.test.js: mixing virtual and non-virtual
-// mocks of one path across suites in a single --runInBand process confuses Jest's resolver.
-jest.mock('../models/authSessions', () => ({ updateMany: jest.fn(async () => ({})) }),
-  { virtual: true });
+jest.mock('../models/authSessions', () => ({ updateMany: jest.fn(async () => ({})) }));
 jest.mock('../models/users', () => {
   const store = new Map();
   const matches = (doc, filter) => Object.entries(filter).every(([key, cond]) => {

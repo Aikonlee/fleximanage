@@ -1,0 +1,177 @@
+'use strict';
+
+const createError = require('http-errors');
+const { randomUUID } = require('crypto');
+const { types: { isDate } } = require('util');
+const { verifyCandidate } = require('./ComponentReleaseVerifier');
+
+const SLOT = 'component-candidate';
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const PIN = Object.freeze({
+  packageName: 'flexiwan-agent',
+  version: '6.6.7-1',
+  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e'
+});
+
+function requirePinned (candidate) {
+  if (!candidate || Object.keys(PIN).some(key => candidate[key] !== PIN[key])) {
+    throw new Error('Candidate does not match the pinned component');
+  }
+}
+
+function requireUuid (uuid) {
+  if (typeof uuid !== 'string' || !UUID.test(uuid)) {
+    throw new Error('Device UUID must be canonical lowercase');
+  }
+}
+
+function requireDate (value) {
+  if (!isDate(value) || !Number.isFinite(value.getTime())) {
+    throw new Error('A valid Date is required');
+  }
+  return new Date(value.getTime());
+}
+
+function audit (action, actor, at, details) {
+  if (typeof actor !== 'string' || !actor.trim()) {
+    throw new Error('An audit actor is required');
+  }
+  return { action, actor, at, ...details };
+}
+
+class ComponentCandidateService {
+  constructor ({
+    model = require('../models/ComponentCandidate'),
+    verifier = verifyCandidate,
+    verifierOptions,
+    clock = () => new Date()
+  } = {}) {
+    this.model = model;
+    this.verifier = verifier;
+    this.verifierOptions = verifierOptions;
+    this.clock = clock;
+  }
+
+  async register ({ allowedDeviceUuids, actor }) {
+    if (!Array.isArray(allowedDeviceUuids) || !allowedDeviceUuids.length) {
+      throw new Error('An explicit device UUID allowlist is required');
+    }
+    const allowlist = [...allowedDeviceUuids];
+    for (const uuid of allowlist) requireUuid(uuid);
+    if (new Set(allowlist).size !== allowlist.length) {
+      throw new Error('Duplicate allowlist UUID');
+    }
+    const verified = await this.verifier(this.verifierOptions);
+    requirePinned(verified && {
+      packageName: verified.package,
+      version: verified.component_version,
+      sha256: verified.sha256
+    });
+    return this.model.create({
+      _id: SLOT,
+      ...PIN,
+      allowedDeviceUuids: allowlist,
+      status: 'paused',
+      audit: [audit('registered', actor, requireDate(this.clock()))]
+    });
+  }
+
+  async schedule ({ deviceUuid, scheduledAt, actor }) {
+    const date = requireDate(scheduledAt);
+    const state = await this._read();
+    this._requireAllowed(state, deviceUuid);
+    const now = requireDate(this.clock());
+    if (state.lease?.deviceUuid === deviceUuid && state.lease.expiresAt > now) {
+      throw new Error('Cannot reschedule a device with a live lease');
+    }
+    const targets = state.targets.filter(target => target.deviceUuid !== deviceUuid);
+    targets.push({ deviceUuid, scheduledAt: date });
+    return this._update(state, { targets }, audit('scheduled', actor, now, {
+      deviceUuid, scheduledAt: date
+    }));
+  }
+
+  async pause ({ actor }) {
+    return this._setStatus('paused', 'paused', actor);
+  }
+
+  async resume ({ actor }) {
+    return this._setStatus('active', 'resumed', actor);
+  }
+
+  // This reserves control-plane eligibility only. Gate 5 has no entry point here.
+  async acquireLease ({ deviceUuid, actor, ttlMs }) {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 300_000) {
+      throw new Error('Lease duration must be between 1 and 300000 milliseconds');
+    }
+    const state = await this._read();
+    this._requireAllowed(state, deviceUuid);
+    const now = requireDate(this.clock());
+    const target = state.targets.find(entry => entry.deviceUuid === deviceUuid);
+    if (state.status !== 'active' || !target ||
+            !(isDate(target.scheduledAt) && target.scheduledAt <= now)) {
+      throw new Error('Device is not eligible');
+    }
+    if (state.lease && !(isDate(state.lease.expiresAt) && state.lease.expiresAt <= now)) {
+      throw new Error('A lease is already active or has invalid expiry');
+    }
+    const lease = {
+      id: randomUUID(),
+      deviceUuid,
+      acquiredAt: now,
+      expiresAt: requireDate(new Date(now.getTime() + ttlMs))
+    };
+    const updated = await this._update(state, { lease }, audit('leased', actor, now, {
+      deviceUuid, leaseId: lease.id
+    }));
+    return { lease: updated.lease, dispatchAllowed: false };
+  }
+
+  async releaseLease ({ deviceUuid, leaseId, actor }) {
+    const state = await this._read();
+    this._requireAllowed(state, deviceUuid);
+    const now = requireDate(this.clock());
+    const lease = state.lease;
+    if (!lease || lease.id !== leaseId || lease.deviceUuid !== deviceUuid ||
+            !(isDate(lease.expiresAt) && lease.expiresAt > now) ||
+            !(isDate(lease.acquiredAt) && lease.acquiredAt <= now)) {
+      throw new Error('Lease is stale or does not belong to the device');
+    }
+    return this._update(state, { lease: null }, audit('released', actor, now, {
+      deviceUuid, leaseId
+    }));
+  }
+
+  async _setStatus (status, action, actor) {
+    const state = await this._read();
+    return this._update(state, { status }, audit(action, actor, requireDate(this.clock())));
+  }
+
+  async _read () {
+    const state = await this.model.findById(SLOT).lean();
+    requirePinned(state);
+    if (!Number.isSafeInteger(state.revision) || state.revision < 0) {
+      throw new Error('Invalid candidate revision');
+    }
+    return state;
+  }
+
+  _requireAllowed (state, deviceUuid) {
+    requireUuid(deviceUuid);
+    if (!state.allowedDeviceUuids.includes(deviceUuid)) {
+      throw createError(403, 'Device UUID is not allowlisted');
+    }
+  }
+
+  async _update (state, fields, entry) {
+    const updated = await this.model.findOneAndUpdate(
+      { _id: SLOT, ...PIN, revision: state.revision },
+      { $set: fields, $inc: { revision: 1 }, $push: { audit: entry } },
+      { new: true, runValidators: true }
+    ).lean();
+    if (!updated) throw new Error('Candidate changed concurrently');
+    return updated;
+  }
+}
+
+module.exports = ComponentCandidateService;

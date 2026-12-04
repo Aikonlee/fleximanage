@@ -1,0 +1,108 @@
+'use strict';
+
+const express = require('express');
+const createError = require('http-errors');
+const Joi = require('joi');
+const { isAbsolute } = require('path');
+const { verifyAdmin } = require('../authenticate');
+
+const uuid = Joi.string()
+  .pattern(/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+const empty = Joi.object().keys({});
+const register = Joi.object({
+  allowedDeviceUuids: Joi.array().items(uuid).min(1).unique().required()
+});
+const schedule = Joi.object({
+  deviceUuid: uuid.required(),
+  scheduledAt: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/)
+    .custom((value, helpers) => {
+      const date = new Date(value);
+      const canonical = value.includes('.') ? value : value.replace(/Z$/, '.000Z');
+      return Number.isFinite(date.getTime()) && date.toISOString() === canonical
+        ? date
+        : helpers.error('date.format', { format: 'ISO 8601 UTC' });
+    }).required()
+});
+
+function createService (verifierOptions) {
+  const ComponentCandidateService = require('../deviceLogic/ComponentCandidateService');
+  const model = require('../models/ComponentCandidate');
+  const service = new ComponentCandidateService({ model, verifierOptions });
+
+  return {
+    async read () {
+      const state = await model.findById('component-candidate').lean();
+      if (!state) throw createError(404, 'Component candidate is not registered');
+      return state;
+    },
+    async register (input) {
+      try {
+        return await service.register(input);
+      } catch (err) {
+        if (err.code === 11000) throw createError(409, 'Component candidate is already registered');
+        throw err;
+      }
+    },
+    schedule: input => service.schedule(input),
+    pause: input => service.pause(input),
+    resume: input => service.resume(input)
+  };
+}
+
+module.exports = function componentCandidatesRouter ({ service } = {}) {
+  const router = express.Router({ caseSensitive: true });
+  const verifierOptions = {
+    verifierPath: process.env.COMPONENT_CANDIDATE_VERIFIER_PATH,
+    keyringPath: process.env.COMPONENT_CANDIDATE_KEYRING_PATH,
+    pythonPath: process.env.COMPONENT_CANDIDATE_PYTHON_PATH
+  };
+  let candidateService = service;
+  router.use(verifyAdmin);
+
+  function handle (schema, operation, status = 200) {
+    return async (req, res, next) => {
+      try {
+        if (operation !== 'read' && !req.is('application/json')) {
+          throw createError(415, 'Component candidate requests require JSON');
+        }
+        const { error, value } = schema.validate(req.body === undefined ? {} : req.body, {
+          convert: false
+        });
+        if (error || Object.keys(req.query).length || req.componentCandidateInputSanitized) {
+          throw createError(400, 'Invalid component candidate request');
+        }
+
+        if (operation === 'read') {
+          candidateService ??= createService(verifierOptions);
+          return res.status(status).json(await candidateService.read());
+        }
+
+        const actor = String(req.user.id ?? req.user._id ?? '');
+        if (!actor.trim()) throw createError(403, 'An authenticated user ID is required');
+        if (operation === 'register' && !service) {
+          requireVerifierPaths(verifierOptions);
+        }
+        candidateService ??= createService(verifierOptions);
+        return res.status(status).json(await candidateService[operation]({ ...value, actor }));
+      } catch (err) {
+        return next(err);
+      }
+    };
+  }
+
+  router.get('/', handle(empty, 'read'));
+  router.post('/register', handle(register, 'register', 201));
+  router.post('/schedule', handle(schedule, 'schedule'));
+  router.post('/pause', handle(empty, 'pause'));
+  router.post('/resume', handle(empty, 'resume'));
+  router.use((req, res, next) => next(createError(404)));
+  return router;
+};
+
+function requireVerifierPaths (verifierOptions) {
+  for (const path of Object.values(verifierOptions)) {
+    if (!path || !isAbsolute(path) || path.includes('\0')) {
+      throw createError(503, 'Component candidate verifier is not configured');
+    }
+  }
+}

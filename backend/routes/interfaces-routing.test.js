@@ -1,8 +1,7 @@
 /** @jest-environment node */
-jest.mock('express', () => {
-  const router = { get: jest.fn(), put: jest.fn() };
-  return { Router: () => router, __router: router };
-}, { virtual: true });
+jest.mock('express', () => ({
+  Router: () => ({ get: jest.fn(), put: jest.fn() })
+}));
 jest.mock('../logging/logging', () => () => ({ error: jest.fn(), info: jest.fn() }));
 jest.mock('../models/devices', () => ({ devices: { findOne: jest.fn() } }));
 jest.mock('../authenticate', () => ({ verifyPermission: () => (req, res, next) => next() }));
@@ -13,16 +12,22 @@ jest.mock('../deviceLogic/dispatcher', () => ({
   error: jest.fn()
 }));
 
-const express = require('express');
-require('./interfaces-routing');
+jest.resetModules();
+const router = require('../routes/interfaces-routing');
 const { devices } = require('../models/devices');
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
 const dispatcher = require('../deviceLogic/dispatcher');
 
-const handlers = {
-  get: express.__router.get.mock.calls[0][2],
-  put: express.__router.put.mock.calls[0][2]
-};
+const handlers = {};
+
+beforeAll(() => {
+  for (const method of ['get', 'put']) {
+    expect(router[method]).toHaveBeenCalledTimes(1);
+    const [, , handler] = router[method].mock.calls[0];
+    expect(handler).toEqual(expect.any(Function));
+    handlers[method] = handler;
+  }
+});
 
 const org = '507f1f77bcf86cd799439011';
 const otherOrg = '507f1f77bcf86cd799439012';

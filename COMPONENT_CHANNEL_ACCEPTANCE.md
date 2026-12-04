@@ -1,32 +1,38 @@
 # Component channel acceptance (development only)
 
-## Gate 1 — read-only signed APT verifier: prototype pass
+## Gate 1 — read-only signed APT verifier: live verification passes
 
-`backend/deviceLogic/component-release/verify_component.py` pins the repository, package, architecture, component revision, SHA-256 and signing fingerprint. The independently supplied public keyring is at `backend/deviceLogic/component-release/pinned-release-key.gpg`. Offline Python verifier tests: 12 passed. The Node adapter validates exact output and bounds the subprocess. No production polling has been deployed.
+The self-owned component contract is committed on flexiEdge `main` at `2a3411846ef85eed792c9875b81dc119b32b8a25`. The signed APT verifier passes against the live repository from this tree after the User-Agent patch `658ccf7dfcbcd74706fe1b0bf45e3e35884276cb`. All 13 offline Python verifier tests passed.
 
-## Gate 2 — isolated control plane: development tests pass, production acceptance pending
+`backend/deviceLogic/component-release/verify_component.py` pins the repository, package, architecture, component revision, SHA-256 and signing fingerprint. The independently supplied public keyring is at `backend/deviceLogic/component-release/pinned-release-key.gpg`. The Node adapter validates exact output and bounds the subprocess.
+
+## Gate 2 — admin control plane: source deployed, production acceptance pending
 
 The candidate has its own Mongoose collection on the application's main DB connection. Registration requires the pinned signed candidate and an explicit UUID allowlist; it starts paused. Scheduling, status changes and a single compare-and-set lease append audit entries. A lease returns `dispatchAllowed: false`. The new admin-only API is mounted after JWT authentication; there is no dispatch or lease endpoint. The existing whole-device target, upgrade scheduler and execution path remain unchanged.
 
-Isolated checks performed against disposable Mongo at **127.0.0.1:27981** (never the deployed Mongo listener): one real Mongo lease-race test passed; eight HTTP dispatch-level tests passed, including one admin HTTP→service→real Mongo persistence test. The JWT identity in HTTP tests is mocked; the existing `verifyAdmin` middleware is real. The HTTP persistence test uses a fixed verifier stub, **not** a real GPG/APT invocation. Separately, 53 route/service/adapter Jest unit tests and 12 Python verifier offline tests passed. New JavaScript files passed ESLint; `git diff --check` passed. The temporary Mongo container was stopped after tests.
+Isolated checks against disposable Mongo at **127.0.0.1:27981** passed one real Mongo lease-race test and eight HTTP dispatch-level tests, including one admin HTTP→service→real Mongo persistence test. The HTTP tests mock the JWT identity and use the existing `verifyAdmin` middleware. The persistence test uses a fixed verifier stub. Separately, 53 route/service/adapter Jest unit tests passed. New JavaScript files passed ESLint, and `git diff --check` passed. The temporary Mongo container was stopped after tests.
 
-The trusted `dev` checkout started from `88e924ce`; before this change, all 344 tracked backend files existed in the deployed tree, and 343 were byte-identical. `backend/expressserver.js` differs solely due to this uncommitted development patch; the new candidate files have not been copied to the deployed tree. No production service, Mongo/Redis data, device jobs, or version target was changed. No branch, commit, push or deployment has been made.
+The admin control-plane source is deployed at `365627e5`. Component polling, component scheduler execution and component job dispatch are inactive. No production data changes were made.
 
-**Unclosed gates:** review the final complete diff and run baseline-aware full regression; exercise real authentication and signed release verification together in an isolated integration environment; define release rotation/re-pinning, durable audit retention, and API error/rate-limit policy. Gate 2 is not permission to dispatch.
+At `365627e5`, the local regression run passed all 98 suites and all 1,482 tests. GitHub Validation succeeded for that commit.
 
-## Gate 3 — device-side executor: offline prototype only
+**Unclosed gates.** Exercise real authentication and GPG-backed signed release verification together through the admin HTTP API in an isolated environment. Define release rotation and re-pinning, durable audit retention, and API error and rate-limit policy. Gate 2 is not permission to dispatch.
 
-An offline activation/rollback prototype is committed on flexiEdge `main` as `debian13/scripts/component-activation.py` with `test-component-activation.py`; `debian13/scripts/build-agent-deb.py` is the path authority. A working copy is kept at `/home/ubuntu/flexiedge-component-activation/`. It is not wired to any device.
+## Gate 3 — device-side executor: simulated process-exit recovery tested offline
+
+An offline activation/rollback prototype is committed on flexiEdge `main` as `debian13/scripts/component-activation.py` with `test-component-activation.py`; `debian13/scripts/build-agent-deb.py` is the path authority. It is not wired to any device.
 
 Implemented and tested against synthetic packages in disposable `/tmp` roots: hard refusal of any root other than a private `/tmp/<work>/<root>`; exact pinned package SHA-256 and control/component identity; a required external signature attestation (the prototype does **not** implement device-side GPG verification); strict `.deb`/tar parsing with duplicate, traversal, symlink and unexpected-entry rejection; staging of only the builder's allowlist; per-file atomic replacement with hash verification; snapshot of bytes, mode, ownership and timestamps; automatic restore on injected failure; executable rollback with backup-hash checks and baseline verification; idempotent re-activation/rollback; refusal of incomplete or tampered transaction state.
 
-Tests: 11 passed, 1 skipped (default-ACL regression needs `setfacl`, absent on this host). Two review findings were fixed with regressions: rollback preflight no longer applies an aggregate size cap, and inherited default-ACL xattrs are stripped from replacement inodes.
+Recovery from the `applying` and `restoring` states is committed on flexiEdge `main` at `0ceb5cdcf1ddcda4cbc4f600d89b91a2c1a499a9`. Recovery tests simulated interruption by process exit in disposable `/tmp` roots. Durability across reboot or power loss remains untested. Of 21 tests, 20 passed and 1 skipped (the default-ACL regression requires `setfacl`). Rollback preflight no longer applies an aggregate size cap, and inherited default-ACL xattrs are stripped from replacement inodes.
 
-Not implemented, and required before any appliance use: device-side signature verification and keyring handling; crash/reboot recovery from `applying`/`restoring` states; a real service stop/start and health-gate protocol (the prototype deliberately never restarts services); real-package activation on a device; and rollback rehearsal on the actual package. Do not treat this as install permission.
+Device-side GPG verification and keyring handling, real-package installation on a device, service stop/start and health verification, and actual rollback on a device remain outstanding. Gate 3 provides no install permission.
 
 ## Gate 4 — rollback and failure-case acceptance: pending
 
-Run a separately authorized canary rollback→baseline hash/state→reapply sequence, then mixed-version, offline, expired signature and duplicate-job tests. Prior short smoke tests do not prove rollback or long-term soak.
+Canaries X-1, X-2 and X-3 passed the short smoke tests. Later, all three tunnels went down transiently and recovered without intervention. A long soak and an exercised rollback are still pending.
+
+Run a separately authorized canary rollback→baseline hash/state→reapply sequence, then mixed-version, offline, expired signature and duplicate-job tests.
 
 ## Gate 5 — automatic dispatch: disabled
 

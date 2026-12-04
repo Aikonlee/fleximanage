@@ -277,7 +277,11 @@ class ExpressServer {
     this.app.use(express.urlencoded({ extended: false }));
     this.app.use(cookieParser());
     // Sanitize MongoDB operator keys after body/query parsers run.
-    this.app.use(mongoSanitize());
+    this.app.use(mongoSanitize({
+      onSanitize: ({ req, key }) => {
+        if (key === 'body' || key === 'query') req.componentCandidateInputSanitized = true;
+      }
+    }));
 
     // Retired authentication helpers must not fall through to static files or the SPA.
     this.app.get(['/direct-login.html', '/fix-auth.html'], (req, res) => res.sendStatus(410));
@@ -361,6 +365,7 @@ class ExpressServer {
     this.app.get('/api/restServers', (req, res) => res.json({ version }));
 
     this.app.use(auth.verifyUserJWT);
+    this.app.use('/api/componentCandidates', require('./routes/componentCandidates')());
     // this.app.use(auth.verifyPermission);
 
     try {

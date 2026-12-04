@@ -70,7 +70,8 @@ jest.mock('../broker/broker', () => ({
   deviceConnectionClosed: jest.fn()
 }));
 jest.mock('../authenticate', () => ({
-  verifyUserJWT: (req, res, next) => next()
+  verifyUserJWT: (req, res, next) => next(),
+  verifyAdmin: (req, res, next) => next()
 }));
 jest.mock('../routes/connect', () => {
   const express = require('express');
@@ -331,9 +332,10 @@ describe('CSP script nonce enforcement', () => {
     expect(mockLogger.error).toHaveBeenCalledTimes(3);
   });
 
-  test('routes /index.html and equivalent/encoded/slash paths through sendIndexFile with nonce and Cache-Control: no-store', async () => {
+  test('serves equivalent index paths with a nonce and Cache-Control: no-store', async () => {
     fs.mkdirSync(path.join(staticDir, 'static'), { recursive: true });
-    fs.writeFileSync(path.join(staticDir, 'static', 'index-abc123.js'), 'console.log("ok");', 'utf8');
+    const assetPath = path.join(staticDir, 'static', 'index-abc123.js');
+    fs.writeFileSync(assetPath, 'console.log("ok");', 'utf8');
 
     const equivalentPaths = [
       '/',
@@ -375,7 +377,7 @@ describe('CSP script nonce enforcement', () => {
     const source = fs.readFileSync(path.join(__dirname, '..', 'expressserver.js'), 'utf8');
     const jsonPos = source.indexOf('this.app.use(express.json())');
     const urlEncodedPos = source.indexOf('this.app.use(express.urlencoded(');
-    const sanitizePos = source.indexOf('this.app.use(mongoSanitize())');
+    const sanitizePos = source.indexOf('this.app.use(mongoSanitize(');
     expect(jsonPos).toBeGreaterThan(-1);
     expect(urlEncodedPos).toBeGreaterThan(-1);
     expect(sanitizePos).toBeGreaterThan(jsonPos);
@@ -389,5 +391,14 @@ describe('CSP script nonce enforcement', () => {
     });
     expect(formatted).toBe('/reset-password');
     expect(formatted).not.toContain('super-secret-reset-token');
+  });
+
+  test('mounts the component candidate router after JWT middleware', () => {
+    const source = fs.readFileSync(path.join(__dirname, '..', 'expressserver.js'), 'utf8');
+    const jwtPos = source.indexOf('this.app.use(auth.verifyUserJWT)');
+    const componentCandidatesPos = source.indexOf("this.app.use('/api/componentCandidates',");
+
+    expect(jwtPos).toBeGreaterThan(-1);
+    expect(componentCandidatesPos).toBeGreaterThan(jwtPos);
   });
 });

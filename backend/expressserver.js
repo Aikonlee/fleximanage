@@ -73,6 +73,7 @@ const releasePendingTunnels = require('./periodic/releasePendingTunnels')();
 const appRules = require('./periodic/appRules')();
 const applications = require('./periodic/applications')();
 const statusesInDb = require('./periodic/statusesInDb')();
+const componentReleasePoller = require('./periodic/componentReleasePoller')();
 
 require('./applicationLogic/initializeApps');
 
@@ -238,6 +239,7 @@ class ExpressServer {
     applications.start();
     statusesInDb.start();
     releasePendingTunnels.start();
+    componentReleasePoller.start();
 
     // Secure traffic only
     this.app.all('*', (req, res, next) => {

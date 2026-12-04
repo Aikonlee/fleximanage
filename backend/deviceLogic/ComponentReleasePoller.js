@@ -39,9 +39,16 @@ function validatedCandidate (candidate) {
 }
 
 // Invoke manually with trusted verifier configuration from development code.
+// Production uses the periodic scheduler, which requires the explicit
+// COMPONENT_RELEASE_POLL_ENABLED=true opt-in.
 async function pollOnce (verifierOptions) {
-  if (process.env.NODE_ENV !== 'development') {
-    throw new Error('Component release polling requires NODE_ENV=development');
+  if (process.env.NODE_ENV === 'production' &&
+      process.env.COMPONENT_RELEASE_POLL_ENABLED !== 'true') {
+    throw new Error('Component release polling requires COMPONENT_RELEASE_POLL_ENABLED=true');
+  }
+  if (process.env.NODE_ENV !== 'development' &&
+      process.env.NODE_ENV !== 'production') {
+    throw new Error('Component release polling requires NODE_ENV=development or production');
   }
 
   const verified = await ComponentReleaseVerifier.verifyCandidate(verifierOptions);

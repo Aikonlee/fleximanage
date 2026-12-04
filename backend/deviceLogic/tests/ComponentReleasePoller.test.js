@@ -27,13 +27,13 @@ const options = {
   pythonPath: '/usr/bin/python3'
 };
 const firstVerifiedAt = new Date('2026-12-04T09:00:00Z');
-const originalEnvironment = process.env.NODE_ENV;
 
 let records;
 let updateOne;
 let findOne;
 
 beforeEach(() => {
+  jest.replaceProperty(process, 'env', { ...process.env });
   process.env.NODE_ENV = 'development';
   jest.useFakeTimers().setSystemTime(firstVerifiedAt);
   verifyCandidate.mockReset().mockResolvedValue(candidate);
@@ -51,8 +51,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (originalEnvironment === undefined) delete process.env.NODE_ENV;
-  else process.env.NODE_ENV = originalEnvironment;
   jest.useRealTimers();
   jest.restoreAllMocks();
 });
@@ -191,10 +189,28 @@ test.each([
   expect(updateOne).not.toHaveBeenCalled();
 });
 
-test('refuses invocation outside development before running the verifier', async () => {
-  process.env.NODE_ENV = 'production';
+test('refuses invocation outside development and production before verifying', async () => {
+  process.env.NODE_ENV = 'test';
 
-  await expect(pollOnce(options)).rejects.toThrow('requires NODE_ENV=development');
+  await expect(pollOnce(options)).rejects.toThrow('NODE_ENV=development or production');
   expect(verifyCandidate).not.toHaveBeenCalled();
   expect(updateOne).not.toHaveBeenCalled();
+});
+
+test('refuses production polling without explicit opt-in before verifying', async () => {
+  process.env.NODE_ENV = 'production';
+  delete process.env.COMPONENT_RELEASE_POLL_ENABLED;
+
+  await expect(pollOnce(options)).rejects.toThrow('COMPONENT_RELEASE_POLL_ENABLED=true');
+  expect(verifyCandidate).not.toHaveBeenCalled();
+  expect(updateOne).not.toHaveBeenCalled();
+});
+
+test('allows production only with explicit opt-in', async () => {
+  process.env.NODE_ENV = 'production';
+  process.env.COMPONENT_RELEASE_POLL_ENABLED = 'true';
+  updateOne.mockResolvedValue({ acknowledged: true, upsertedCount: 1 });
+
+  await expect(pollOnce(options)).resolves.toEqual({ key, discovered: true });
+  expect(verifyCandidate).toHaveBeenCalledWith(options);
 });

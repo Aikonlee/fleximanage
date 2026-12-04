@@ -46,7 +46,7 @@ suite('isolated MongoDB session lifecycle', () => {
     if (connection.readyState === 1) await connection.dropDatabase();
     await connection.close();
   });
-  test('rotation rejects replay and revocation invalidates every access JWT immediately',
+  test('rotation permits one grace replay and revocation invalidates access immediately',
     async () => {
       const created = await sessions.createSession(user);
       const access = {
@@ -59,6 +59,10 @@ suite('isolated MongoDB session lifecycle', () => {
       expect(await sessions.validateAccess(access, user)).toBe(true);
       const rotated = await sessions.rotateRefresh(refresh, user);
       expect(rotated.jti).not.toBe(created.jti);
+      const grace = await sessions.rotateRefresh(refresh, user);
+      expect(grace.sid).toBe(created.sid);
+      expect(grace.jti).not.toBe(rotated.jti);
+      expect(await sessions.validateAccess(access, user)).toBe(true);
       await expect(sessions.rotateRefresh(refresh, user))
         .rejects.toThrow('Invalid refresh session');
       expect(await sessions.validateAccess(access, user)).toBe(false);

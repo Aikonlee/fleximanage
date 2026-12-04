@@ -1,24 +1,31 @@
 /** @jest-environment node */
 
-jest.mock('express', () => {
-  const router = { get: jest.fn(), put: jest.fn() };
-  return { Router: () => router, __router: router };
-});
+jest.mock('express', () => ({
+  Router: () => ({ get: jest.fn(), put: jest.fn() })
+}));
 jest.mock('../logging/logging', () => () => ({ info: jest.fn(), error: jest.fn() }));
 jest.mock('../models/devices', () => ({ devices: { findOne: jest.fn() } }));
 jest.mock('../authenticate', () => ({ verifyPermission: () => (req, res, next) => next() }));
 jest.mock('../utils/membershipUtils', () => ({ getAccessTokenOrgList: jest.fn() }));
 jest.mock('../deviceLogic/dispatcher', () => ({ apply: jest.fn() }));
 
-const express = require('express');
+jest.resetModules();
+const router = require('../routes/interfaces-routing');
 const { devices } = require('../models/devices');
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
 const dispatcher = require('../deviceLogic/dispatcher');
 
-require('../routes/interfaces-routing');
+let getHandler;
+let putHandler;
 
-const getHandler = express.__router.get.mock.calls[0][2];
-const putHandler = express.__router.put.mock.calls[0][2];
+beforeAll(() => {
+  expect(router.get).toHaveBeenCalledTimes(1);
+  expect(router.put).toHaveBeenCalledTimes(1);
+  [, , getHandler] = router.get.mock.calls[0];
+  [, , putHandler] = router.put.mock.calls[0];
+  expect(getHandler).toEqual(expect.any(Function));
+  expect(putHandler).toEqual(expect.any(Function));
+});
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -121,7 +128,7 @@ test('GET interface routing omits ospf.key and returns keyConfigured boolean', a
   expect('key' in body2.ospf).toBe(false);
 });
 
-test('PUT interface routing preserves stored ospf.key when omitted and matches GET projection', async () => {
+test('PUT preserves stored ospf.key when omitted and matches GET projection', async () => {
   const device = makeDevice();
   device.interfaces[0].routing = 'OSPF';
   device.interfaces[0].ospf = { area: '0.0.0.1', keyId: '7', key: 'persisted-secret', cost: 20 };
@@ -134,7 +141,9 @@ test('PUT interface routing preserves stored ospf.key when omitted and matches G
     params: { deviceId: 'dev-1', interfaceId: 'if1' },
     body: {
       protocol: 'OSPF',
-      ospf: { area: '0.0.0.2', keyId: '7', cost: 15, key: undefined, keyConfigured: false }
+      ospf: {
+        area: '0.0.0.2', keyId: '7', cost: 15, key: undefined, keyConfigured: false
+      }
     }
   }, putRes);
 

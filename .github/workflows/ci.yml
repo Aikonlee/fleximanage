@@ -85,7 +85,7 @@ jobs:
         env:
           MONGO_SESSION_TEST_URL: mongodb://127.0.0.1:27099/flexi_session_test
         run: |
-          npx jest tests/auth-sessions.mongo.test.js --runInBand --json --outputFile=/tmp/auth-sessions-mongo-report.json
+          npx jest tests/auth-sessions.mongo.test.js --runInBand --setupFiles ./tools/test-models-setup.cjs --json --outputFile=/tmp/auth-sessions-mongo-report.json
           node -e '
             const r = require("/tmp/auth-sessions-mongo-report.json");
             if (!r.success || r.numPassedTests < 1 || r.numPendingTests > 0) {

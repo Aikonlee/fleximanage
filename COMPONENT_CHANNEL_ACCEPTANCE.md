@@ -16,7 +16,7 @@ The trusted `dev` checkout started from `88e924ce`; before this change, all 344 
 
 ## Gate 3 — device-side executor: offline prototype only
 
-An offline activation/rollback prototype exists in `/home/ubuntu/flexiedge-component-activation/` (`component-activation.py`, `test-component-activation.py`; the builder `build-agent-deb.py` is the path authority). It is not in the flexiEdge repository and is not wired to any device.
+An offline activation/rollback prototype is committed on flexiEdge `main` as `debian13/scripts/component-activation.py` with `test-component-activation.py`; `debian13/scripts/build-agent-deb.py` is the path authority. A working copy is kept at `/home/ubuntu/flexiedge-component-activation/`. It is not wired to any device.
 
 Implemented and tested against synthetic packages in disposable `/tmp` roots: hard refusal of any root other than a private `/tmp/<work>/<root>`; exact pinned package SHA-256 and control/component identity; a required external signature attestation (the prototype does **not** implement device-side GPG verification); strict `.deb`/tar parsing with duplicate, traversal, symlink and unexpected-entry rejection; staging of only the builder's allowlist; per-file atomic replacement with hash verification; snapshot of bytes, mode, ownership and timestamps; automatic restore on injected failure; executable rollback with backup-hash checks and baseline verification; idempotent re-activation/rollback; refusal of incomplete or tampered transaction state.
 

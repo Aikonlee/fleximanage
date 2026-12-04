@@ -5,6 +5,7 @@ import base64
 import datetime as dt
 import email.utils
 import hashlib
+import io
 import lzma
 from pathlib import Path
 import subprocess
@@ -32,6 +33,30 @@ def mpi(value):
 
 def packet(tag, data):
     return bytes([0xc0 | tag, 255]) + len(data).to_bytes(4, "big") + data
+
+
+class FetchTests(unittest.TestCase):
+    def test_fetch_sets_user_agent(self):
+        path = DIST + "InRelease"
+        payload = b"offline response"
+        response = io.BytesIO(payload)
+        response.status = 200
+        response.headers = {}
+
+        with patch.object(verifier.urllib.request, "build_opener") as build_opener:
+            opener = build_opener.return_value
+
+            def open_response(url, *, timeout):
+                self.assertEqual(opener.addheaders, [("User-Agent", "curl/8.5.0")])
+                return response
+
+            opener.open.side_effect = open_response
+            result = verifier.read_artifact(verifier.fetch, path, len(payload))
+
+        opener.open.assert_called_once_with(
+            verifier.REPOSITORY + "/" + path, timeout=verifier.SOCKET_TIMEOUT
+        )
+        self.assertEqual(result, payload)
 
 
 class VerifierTests(unittest.TestCase):

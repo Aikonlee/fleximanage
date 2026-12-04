@@ -79,6 +79,7 @@ def fetch(path, limit, sink):
         NoRedirect(),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
     )
+    opener.addheaders = [("User-Agent", "curl/8.5.0")]
     with download_deadline(), opener.open(url, timeout=SOCKET_TIMEOUT) as response:
         if response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
             raise VerificationError("unexpected HTTP response")

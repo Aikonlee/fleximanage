@@ -101,6 +101,18 @@ jest.mock('../periodic/releasePendingTunnels', () => mockNoopPeriodic());
 jest.mock('../periodic/appRules', () => mockNoopPeriodic());
 jest.mock('../periodic/applications', () => mockNoopPeriodic());
 jest.mock('../periodic/statusesInDb', () => mockNoopPeriodic());
+jest.mock('../deviceLogic/ComponentReleasePoller', () => {
+  throw new Error('Disabled scheduler loaded the release poller');
+});
+jest.mock('../deviceLogic/ComponentReleaseVerifier', () => {
+  throw new Error('Disabled scheduler loaded the release verifier');
+});
+jest.mock('../models/ComponentReleaseObservation', () => {
+  throw new Error('Disabled scheduler loaded the observation model');
+});
+jest.mock('../mongoConns', () => {
+  throw new Error('Disabled scheduler loaded MongoDB connections');
+});
 jest.mock('../applicationLogic/initializeApps', () => ({}));
 
 const mockNoopRouter = () => {
@@ -218,7 +230,14 @@ describe('CSP script nonce enforcement', () => {
       return Promise.resolve();
     });
 
-    server = new ExpressServer(0, 0, openApiPath);
+    const environment = jest.replaceProperty(process, 'env', {
+      ...process.env, COMPONENT_RELEASE_POLL_ENABLED: 'false'
+    });
+    try {
+      server = new ExpressServer(0, 0, openApiPath);
+    } finally {
+      environment.restore();
+    }
   });
 
   afterAll(() => {
@@ -230,6 +249,37 @@ describe('CSP script nonce enforcement', () => {
     mockLogger.error.mockClear();
     mockLogger.warn.mockClear();
   });
+
+  test('bootstraps Express with the scheduler off and no interval or polling dependencies',
+    async () => {
+      const environment = jest.replaceProperty(process, 'env', {
+        ...process.env, NODE_ENV: 'production', COMPONENT_RELEASE_POLL_ENABLED: 'false'
+      });
+      jest.useFakeTimers();
+      const interval = jest.spyOn(global, 'setInterval');
+      try {
+        await jest.isolateModulesAsync(async () => {
+          const IsolatedExpressServer = require('../expressserver');
+          const launch = jest.spyOn(IsolatedExpressServer.prototype, 'launch')
+            .mockResolvedValue();
+          const setup = jest.spyOn(IsolatedExpressServer.prototype, 'setupMiddleware');
+          try {
+            const server = new IsolatedExpressServer(0, 0, openApiPath);
+            await setup.mock.results[0].value;
+            expect(launch).toHaveBeenCalledTimes(1);
+            expect(server.app).toBeDefined();
+            expect(interval).not.toHaveBeenCalled();
+          } finally {
+            setup.mockRestore();
+            launch.mockRestore();
+          }
+        });
+      } finally {
+        interval.mockRestore();
+        jest.useRealTimers();
+        environment.restore();
+      }
+    });
 
   test('sets a per-request script-src nonce without unsafe-inline and preserves allowlist',
     async () => {

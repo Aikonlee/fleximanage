@@ -23,6 +23,9 @@ const schedule = Joi.object({
         : helpers.error('date.format', { format: 'ISO 8601 UTC' });
     }).required()
 });
+const dispatch = Joi.object({
+  deviceUuid: uuid.required()
+});
 
 function createService (verifierOptions) {
   const ComponentCandidateService = require('../deviceLogic/ComponentCandidateService');
@@ -45,7 +48,23 @@ function createService (verifierOptions) {
     },
     schedule: input => service.schedule(input),
     pause: input => service.pause(input),
-    resume: input => service.resume(input)
+    resume: input => service.resume(input),
+    async dispatch (input) {
+      const ComponentDispatchService = require('../deviceLogic/ComponentDispatchService');
+      const configs = require('../configs')();
+      const deviceQueues = require('../utils/deviceQueue')(
+        configs.get('kuePrefix'), configs.get('redisUrl')
+      );
+      const { devices } = require('../models/devices');
+      const dispatchService = new ComponentDispatchService({
+        candidateService: service,
+        deviceQueues,
+        devices,
+        agentSupportsComponentInstall:
+          process.env.COMPONENT_INSTALL_SUPPORTED === 'true'
+      });
+      return dispatchService.dispatch(input);
+    }
   };
 }
 
@@ -93,6 +112,7 @@ module.exports = function componentCandidatesRouter ({ service } = {}) {
   router.get('/', handle(empty, 'read'));
   router.post('/register', handle(register, 'register', 201));
   router.post('/schedule', handle(schedule, 'schedule'));
+  router.post('/dispatch', handle(dispatch, 'dispatch'));
   router.post('/pause', handle(empty, 'pause'));
   router.post('/resume', handle(empty, 'resume'));
   router.use((req, res, next) => next(createError(404)));

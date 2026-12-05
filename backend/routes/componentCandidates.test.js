@@ -56,6 +56,7 @@ const routes = [
   ['GET', '', undefined],
   ['POST', '/register', { allowedDeviceUuids: [deviceUuid] }],
   ['POST', '/schedule', { deviceUuid, scheduledAt }],
+  ['POST', '/dispatch', { deviceUuid }],
   ['POST', '/pause', {}],
   ['POST', '/resume', {}]
 ];
@@ -182,8 +183,8 @@ test('accepts an admin browser GET without a Content-Type header or a body', asy
   expect(service.read).toHaveBeenCalledTimes(1);
 });
 
-test('admin can read, register, schedule, pause and resume without dispatching a job', async () => {
-  const methods = ['read', 'register', 'schedule', 'pause', 'resume'];
+test('admin can read, register, schedule, dispatch, pause and resume', async () => {
+  const methods = ['read', 'register', 'schedule', 'dispatch', 'pause', 'resume'];
   for (const [index, [method, suffix, body]] of routes.entries()) {
     const result = await request(method, suffix, body);
     expect(result.status).toBe(suffix === '/register' ? 201 : 200);
@@ -198,7 +199,8 @@ test('admin can read, register, schedule, pause and resume without dispatching a
   });
   expect(service.pause).toHaveBeenCalledWith({ actor });
   expect(service.resume).toHaveBeenCalledWith({ actor });
-  for (const action of ['acquireLease', 'releaseLease', 'dispatch']) {
+  expect(service.dispatch).toHaveBeenCalledWith({ deviceUuid, actor });
+  for (const action of ['acquireLease', 'releaseLease']) {
     expect((await request('POST', `/${action}`, {})).status).toBe(404);
     expect(service[action]).not.toHaveBeenCalled();
   }
@@ -219,6 +221,9 @@ test.each([
   ['POST', '/schedule', { deviceUuid, scheduledAt: '2030-02-30T18:30:00Z' }],
   ['POST', '/schedule', { deviceUuid, scheduledAt: 'tomorrow' }],
   ['POST', '/schedule', { deviceUuid, scheduledAt, targetVersion: '6.6.7-1' }],
+  ['POST', '/dispatch', {}],
+  ['POST', '/dispatch', { deviceUuid: 'invalid' }],
+  ['POST', '/dispatch', { deviceUuid, extra: true }],
   ['POST', '/pause', { actor: 'other-user' }],
   ['POST', '/resume?$actor=other-user', {}],
   ['POST', '/resume', []]

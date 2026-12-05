@@ -136,6 +136,23 @@ test('requires authorization, a due schedule, active state and the persisted pin
   await expect(acquire(service, first)).rejects.toThrow('pinned');
 });
 
+test('allows an explicit dispatcher to reserve a dispatch lease', async () => {
+  const { service, advance } = setup();
+  await register(service);
+  await schedule(service, first, new Date(start));
+  await service.resume({ actor });
+  advance(500);
+
+  const result = await service.acquireLease({
+    deviceUuid: first,
+    actor,
+    ttlMs: 1000,
+    allowDispatch: true
+  });
+  expect(result.dispatchAllowed).toBe(true);
+  await service.releaseLease({ deviceUuid: first, leaseId: result.lease.id, actor });
+});
+
 test('allows only one concurrent lease and never authorizes dispatch', async () => {
   const { service, read } = setup();
   await activate(service);

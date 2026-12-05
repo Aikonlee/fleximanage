@@ -30,7 +30,9 @@ const verified = {
   component_version: '6.6.7-1',
   sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
   debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
-      'f/flexiwan-agent/flexiwan-agent_6.6.7-1_amd64.deb'
+      'f/flexiwan-agent/' +
+      '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e/' +
+      'flexiwan-agent_amd64.deb'
 };
 
 function setup () {
@@ -156,6 +158,21 @@ test('allows an explicit dispatcher to reserve a dispatch lease', async () => {
   });
   expect(result.dispatchAllowed).toBe(true);
   await service.releaseLease({ deviceUuid: first, leaseId: result.lease.id, actor });
+});
+
+test('accepts a 24-character device ObjectId', async () => {
+  const { service } = setup();
+  const objectId = '6b0e512008fefa2565923d72';
+  await service.register({ allowedDeviceUuids: [objectId], actor });
+  await service.schedule({ deviceUuid: objectId, scheduledAt: new Date(start), actor });
+  await service.resume({ actor });
+  const result = await service.acquireLease({
+    deviceUuid: objectId,
+    actor,
+    ttlMs: 1000,
+    allowDispatch: true
+  });
+  expect(result.dispatchAllowed).toBe(true);
 });
 
 test('allows only one concurrent lease and never authorizes dispatch', async () => {

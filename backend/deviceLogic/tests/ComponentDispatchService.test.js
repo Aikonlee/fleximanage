@@ -76,7 +76,8 @@ test('dispatches an explicit component job and returns the lease/job ids', async
   expect(data.tasks[0].params).toMatchObject({
     package: 'flexiwan-agent',
     version: '6.6.7-1',
-    sha256: ComponentCandidateService.PIN.sha256
+    sha256: ComponentCandidateService.PIN.sha256,
+    debUrl: ComponentCandidateService.PIN.debUrl
   });
   expect(response).toBe(true);
   expect(options.priority).toBe('high');
@@ -87,7 +88,7 @@ test('dispatches an explicit component job and returns the lease/job ids', async
 });
 
 test('rejects when the candidate lease is not dispatch-eligible', async () => {
-  const { service, candidateService, deviceQueues } = setup({
+  const { service, deviceQueues } = setup({
     candidateService: {
       acquireLease: jest.fn().mockResolvedValue({ lease, dispatchAllowed: false })
     }

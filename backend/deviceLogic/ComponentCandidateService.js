@@ -10,7 +10,9 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-
 const PIN = Object.freeze({
   packageName: 'flexiwan-agent',
   version: '6.6.7-1',
-  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e'
+  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
+  debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
+      'f/flexiwan-agent/flexiwan-agent_6.6.7-1_amd64.deb'
 });
 
 function requirePinned (candidate) {
@@ -65,7 +67,8 @@ class ComponentCandidateService {
     requirePinned(verified && {
       packageName: verified.package,
       version: verified.component_version,
-      sha256: verified.sha256
+      sha256: verified.sha256,
+      debUrl: verified.debUrl
     });
     return this.model.create({
       _id: SLOT,

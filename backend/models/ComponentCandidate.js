@@ -35,6 +35,12 @@ const componentCandidateSchema = new Schema({
   packageName: { type: String, required: true, immutable: true },
   version: { type: String, required: true, immutable: true },
   sha256: { type: String, required: true, immutable: true, match: /^[a-f0-9]{64}$/ },
+  debUrl: {
+    type: String,
+    required: true,
+    immutable: true,
+    match: /^https:\/\/deb\.opensource-opennetworking\.org\/current\/.+\.deb$/
+  },
   allowedDeviceUuids: { type: [String], required: true, immutable: true },
   targets: { type: [targetSchema], default: [] },
   status: { type: String, enum: ['paused', 'active'], required: true, default: 'paused' },

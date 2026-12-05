@@ -4,6 +4,8 @@ const { spawn } = require('child_process');
 const { isAbsolute } = require('path');
 const { TextDecoder } = require('util');
 
+const REPOSITORY = 'https://deb.opensource-opennetworking.org/current';
+
 const expected = Object.freeze({
   package: 'flexiwan-agent',
   device_release: '6.6.7',
@@ -15,8 +17,12 @@ const expected = Object.freeze({
 
 function parseCandidate (stdout) {
   const candidate = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(stdout));
-  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) ||
-      Object.keys(candidate).length !== Object.keys(expected).length + 1) {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    throw new Error('Invalid candidate structure');
+  }
+
+  const allowed = new Set([...Object.keys(expected), 'filename', 'debUrl']);
+  if (!Object.keys(candidate).every(key => allowed.has(key))) {
     throw new Error('Invalid candidate structure');
   }
 
@@ -26,14 +32,23 @@ function parseCandidate (stdout) {
     }
   }
 
-  const { filename } = candidate;
+  const { filename, debUrl } = candidate;
   if (typeof filename !== 'string' || !filename.endsWith('.deb') ||
       filename.split('/').some(part => !part || /[^A-Za-z0-9_+~.-]/.test(part) ||
         part === '.' || part === '..')) {
     throw new Error('Invalid candidate filename');
   }
 
-  return { ...expected, filename };
+  const expectedDebUrl = `${REPOSITORY}/${filename}`;
+  if (debUrl !== undefined && debUrl !== expectedDebUrl) {
+    throw new Error('Invalid candidate debUrl');
+  }
+
+  return {
+    ...expected,
+    filename,
+    debUrl: expectedDebUrl
+  };
 }
 
 // Paths must come from trusted caller configuration, including the independent keyring.

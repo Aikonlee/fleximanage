@@ -62,6 +62,7 @@ class ComponentDispatchService {
       package: pin.packageName,
       version: pin.version,
       sha256: pin.sha256,
+      debUrl: pin.debUrl,
       deviceRelease: '6.6.7',
       expectedVersion: pin.version
     };

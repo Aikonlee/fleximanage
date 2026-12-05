@@ -28,7 +28,9 @@ const start = Date.parse('2026-01-01T00:00:00Z');
 const verified = {
   package: 'flexiwan-agent',
   component_version: '6.6.7-1',
-  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e'
+  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
+  debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
+      'f/flexiwan-agent/flexiwan-agent_6.6.7-1_amd64.deb'
 };
 
 function setup () {
@@ -97,17 +99,20 @@ test('persists a verified candidate in its own collection, initially paused', as
     packageName: verified.package,
     version: verified.component_version,
     sha256: verified.sha256,
+    debUrl: verified.debUrl,
     audit: [{ action: 'registered', actor, at: new Date(start) }]
   });
   await expect(register(service)).rejects.toThrow('Duplicate candidate');
 });
 
-test.each(['package', 'component_version', 'sha256'])('rejects a mismatched %s', async field => {
-  const { service, model, verifier } = setup();
-  verifier.mockResolvedValue({ ...verified, [field]: 'wrong' });
-  await expect(register(service)).rejects.toThrow('pinned');
-  expect(model.create).not.toHaveBeenCalled();
-});
+test.each(['package', 'component_version', 'sha256', 'debUrl'])(
+  'rejects a mismatched %s', async field => {
+    const { service, model, verifier } = setup();
+    verifier.mockResolvedValue({ ...verified, [field]: 'wrong' });
+    await expect(register(service)).rejects.toThrow('pinned');
+    expect(model.create).not.toHaveBeenCalled();
+  }
+);
 
 test('rejects verification failure and invalid allowlists without persisting', async () => {
   const { service, model, verifier } = setup();

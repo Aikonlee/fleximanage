@@ -8,7 +8,8 @@ const candidateFields = {
   component_version: /^[0-9][A-Za-z0-9.+:~-]*$/,
   architecture: /^[a-z0-9][a-z0-9-]*$/,
   sha256: /^[a-f0-9]{64}$/,
-  signing_fingerprint: /^[A-F0-9]{40}$/
+  signing_fingerprint: /^[A-F0-9]{40}$/,
+  debUrl: /^https:\/\/deb\.opensource-opennetworking\.org\/current\/.+\.deb$/
 };
 
 // The pinned adapter is the authority for release identity. Check the shape

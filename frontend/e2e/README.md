@@ -45,7 +45,9 @@ Configuration delivery, job acknowledgement and packet forwarding require an
 online flexiEdge test router and are not covered by the offline fixture.
 
 Set `E2E_FRONTEND_URL=https://localhost:3443` to replay the browser checks against
-the deployed frontend instead of the temporary preview.
+the compiled frontend served by the local development backend. For read-only
+checks of the public endpoint, see the
+[deployment notes](../../README.md#public-endpoint-and-read-only-checks).
 
 ## Authentication/security suite
 

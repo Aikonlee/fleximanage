@@ -99,8 +99,9 @@ class ComponentCandidateService {
     return this._setStatus('active', 'resumed', actor);
   }
 
-  // This reserves control-plane eligibility only. Gate 5 has no entry point here.
-  async acquireLease ({ deviceUuid, actor, ttlMs }) {
+  // This reserves control-plane eligibility by default. The explicit
+  // allowDispatch flag is only set by the dispatcher after its own gates.
+  async acquireLease ({ deviceUuid, actor, ttlMs, allowDispatch = false }) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 300_000) {
       throw new Error('Lease duration must be between 1 and 300000 milliseconds');
     }
@@ -124,7 +125,7 @@ class ComponentCandidateService {
     const updated = await this._update(state, { lease }, audit('leased', actor, now, {
       deviceUuid, leaseId: lease.id
     }));
-    return { lease: updated.lease, dispatchAllowed: false };
+    return { lease: updated.lease, dispatchAllowed: allowDispatch };
   }
 
   async releaseLease ({ deviceUuid, leaseId, actor }) {
@@ -174,4 +175,5 @@ class ComponentCandidateService {
   }
 }
 
+ComponentCandidateService.PIN = PIN;
 module.exports = ComponentCandidateService;

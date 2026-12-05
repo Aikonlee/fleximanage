@@ -232,6 +232,21 @@ test.each([
   for (const fn of Object.values(service)) expect(fn).not.toHaveBeenCalled();
 });
 
+test('accepts a 24-character device ObjectId', async () => {
+  const objectId = '6b0e512008fefa2565923d72';
+  const result = await request('POST', '/dispatch', { deviceUuid: objectId });
+  expect(result.status).toBe(200);
+  expect(service.dispatch).toHaveBeenCalledWith({ deviceUuid: objectId, actor: 'admin-user' });
+});
+
+test.each([
+  ['POST', '/register', { allowedDeviceUuids: ['6b0e512008fefa2565923d720'] }],
+  ['POST', '/dispatch', { deviceUuid: '6B0E512008FEFA2565923D72' }]
+])('rejects malformed device identifiers on %s %s', async (method, suffix, body) => {
+  expect((await request(method, suffix, body)).status).toBe(400);
+  for (const fn of Object.values(service)) expect(fn).not.toHaveBeenCalled();
+});
+
 test('default registration fails closed without explicitly configured verifier paths', async () => {
   const result = await request('POST', '/register', { allowedDeviceUuids: [deviceUuid] },
     'admin', '/unconfigured' + base);

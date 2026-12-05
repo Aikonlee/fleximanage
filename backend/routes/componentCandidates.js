@@ -6,8 +6,10 @@ const Joi = require('joi');
 const { isAbsolute } = require('path');
 const { verifyAdmin } = require('../authenticate');
 
-const uuid = Joi.string()
-  .pattern(/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const OBJECT_ID = /^[a-f0-9]{24}$/;
+const DEVICE_ID = new RegExp(`^(?:${UUID.source}|${OBJECT_ID.source})$`);
+const uuid = Joi.string().pattern(DEVICE_ID);
 const empty = Joi.object().keys({});
 const register = Joi.object({
   allowedDeviceUuids: Joi.array().items(uuid).min(1).unique().required()

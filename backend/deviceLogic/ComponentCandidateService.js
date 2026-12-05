@@ -7,12 +7,16 @@ const { verifyCandidate } = require('./ComponentReleaseVerifier');
 
 const SLOT = 'component-candidate';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const OBJECT_ID = /^[a-f0-9]{24}$/;
+const DEVICE_ID = new RegExp(`^(?:${UUID.source}|${OBJECT_ID.source})$`);
 const PIN = Object.freeze({
   packageName: 'flexiwan-agent',
   version: '6.6.7-1',
   sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
   debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
-      'f/flexiwan-agent/flexiwan-agent_6.6.7-1_amd64.deb'
+      'f/flexiwan-agent/' +
+      '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e/' +
+      'flexiwan-agent_amd64.deb'
 });
 
 function requirePinned (candidate) {
@@ -22,8 +26,8 @@ function requirePinned (candidate) {
 }
 
 function requireUuid (uuid) {
-  if (typeof uuid !== 'string' || !UUID.test(uuid)) {
-    throw new Error('Device UUID must be canonical lowercase');
+  if (typeof uuid !== 'string' || !DEVICE_ID.test(uuid)) {
+    throw new Error('Device UUID/ID must be canonical lowercase');
   }
 }
 
@@ -52,6 +56,7 @@ class ComponentCandidateService {
     this.verifier = verifier;
     this.verifierOptions = verifierOptions;
     this.clock = clock;
+    this.PIN = PIN;
   }
 
   async register ({ allowedDeviceUuids, actor }) {

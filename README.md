@@ -38,12 +38,36 @@ Upstream/general deployments and the staging deployment differ in several operat
 | Area | Upstream / General Setup | Staging Deployment |
 | --- | --- | --- |
 | **Process supervision** | Run `node ./bin/www` under `systemd` or your supervisor of choice (`backend/ecosystem.config.js` is legacy/unused) | Managed directly by `systemd` (no PM2 in the active service path) |
-| **TLS & reverse proxy** | Reverse proxy (recommended) or direct Node TLS via `backend/configs.js` environment overrides | TLS terminated at **nginx** ([deploy/fleximanage-nginx.conf](deploy/fleximanage-nginx.conf)) with auth/signup rate limiting, query-free access logs, and HTTP/WebSocket proxying to the loopback backend |
+| **TLS & reverse proxy** | Reverse proxy (recommended) or direct Node TLS via `backend/configs.js` environment overrides | Cloudflare proxies public HTTPS on port 443 to **nginx** on origin port 443 ([deploy/fleximanage-nginx.conf](deploy/fleximanage-nginx.conf)). nginx applies auth/signup rate limiting, uses query-free access logs, and proxies HTTP and WebSocket traffic to the loopback backend. |
 | **Node.js runtime** | Node 22 LTS; `package.json` `engines` require `>=22.22.2 <23` (see `.nvmrc`) | Frontend tooling/builds use isolated Node `22.23.5`; the running backend service uses `/usr/bin/node` `22.22.1` (runtime alignment still open) |
 | **MongoDB** | Replica set required when using multi-document transactions (`backend/configs.js` falls back to a 3-node URI template if `MONGO_*_URL` env vars are unset); always enable auth and loopback/private binding | Configured via service environment (`MONGO_*_URL`), authenticated and not exposed publicly (do not assume a 3-node cluster layout) |
 | **Redis** | Redis 7.x configured via `REDIS_URL` (device job queue prefix `deviceq`) | Local authenticated/loopback Redis 7.x |
 | **Frontend assets** | Built with Vite 8 into `frontend/build/` and served statically by the backend | Vite build embeds the commit short SHA (`Rev <short-sha>`, resolved by [frontend/vite.config.mjs](frontend/vite.config.mjs)); verify the live served bundle and deployed tree against the target release ref after each cutover |
-| **Edge baseline** | Target baseline is flexiWAN `6.5.x` (`flexiagent` `v6.5.19`; upstream public docs still lag on `6.4.x` — see [DEVELOPMENT_BASELINE.md](DEVELOPMENT_BASELINE.md)) | Automated device installs are **fail-closed** (no signed APT repo verified); flexiEdge ISO `6.6.6` is **not** production-ready |
+| **Edge baseline** | Target baseline is flexiWAN `6.5.x` (`flexiagent` `v6.5.19`; upstream public docs still lag on `6.4.x` — see [DEVELOPMENT_BASELINE.md](DEVELOPMENT_BASELINE.md)) | The signed component APT repository has been published. Component-release observation and dispatch, and automatic component installation, remain **OFF**. The existing whole-device `deviceSwVersions` / `upgrade-device-sw` flow remains independent. |
+
+### Public endpoint and read-only checks
+
+The UI and REST API use Cloudflare-proxied `https://manage.miwide.com` on
+TCP 443. The configured public agent WebSocket endpoint uses WSS on
+`manage.miwide.com:443`. nginx listens on public origin port 443 and separately
+on `127.0.0.1:14443` for loopback HTTPS. Public port 3443 is closed.
+Port 3443 remains the default HTTPS port for the local/internal Node.js
+development backend.
+
+Run these read-only checks from an external network with public DNS:
+
+```bash
+curl --fail --silent --show-error https://manage.miwide.com/api/version
+dig +short manage.miwide.com A
+dig +short manage.miwide.com AAAA
+```
+
+The first command validates TLS and checks the API version response over
+HTTPS. The public DNS answers should resolve to Cloudflare addresses. Verify
+existing agent WebSocket connections separately using live agent connection
+status and remote peer information. DNS and API results cover fresh public
+requests only. Assess long-term tunnel self-healing separately through
+observed tunnel recovery over time.
 
 ### Quick local setup (general)
 
@@ -88,7 +112,7 @@ The checks below record the historical staging baseline verified at commit `ecd8
 
 - **Historical source & asset alignment (`ecd86174`)**: at baseline commit `ecd86174`, `Aikonlee/fleximanage` `main` and `release/staging-unified` matched `ecd86174`, staging tracked source matched the 511 tracked files in `ecd86174`, and the deployed frontend asset reported `Rev ecd86174`.
 - **Frontend dependency lock alignment**: `cross-spawn` `7.1.2` matched `frontend/package-lock.json`.
-- **Automated upgrade & downgrade safeguards**: automated device install/upgrade paths fail closed (no signed APT repository verified); manual and periodic upgrade paths enforce downgrade safeguards.
+- **Automated upgrade & downgrade safeguards**: at `ecd86174`, automated device install/upgrade paths failed closed and no signed APT repository had been verified. Manual and periodic upgrade paths enforced downgrade safeguards.
 - **Targeted automated test verification (at `ecd86174`)**:
   - HA tunnel status unit tests: **34** passing.
   - Integrated backend targeted tests: **193/193** passing.
@@ -98,8 +122,8 @@ The checks below record the historical staging baseline verified at commit `ecd8
 
 - **Full backend Jest suite**: **not** green/verified end-to-end; do not treat targeted runs as full-suite sign-off.
 - **Multi-node HA**: **not** yet verified in a real multi-node environment.
-- **flexiEdge ISO `6.6.6`**: **not** production-ready.
-- **Signed APT repository**: no signed APT repository has been verified for automated edge installs (automated installs remain fail-closed).
+- **ISO production readiness not verified**.
+- **Component-release observation and dispatch, and automatic component installation**, remain **OFF** pending separate release review of APT signature and target-version verification. The existing whole-device `deviceSwVersions` / `upgrade-device-sw` flow remains independent.
 - **Staging Node.js service version**: `/usr/bin/node` on staging is `22.22.1`, whereas frontend tooling uses isolated Node `22.23.5` and `package.json` `engines` specify `>=22.22.2 <23`.
 
 ## Documented Test & Verification Commands

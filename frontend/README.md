@@ -12,9 +12,15 @@ npm run build    # production files in build/, served by the backend
 ```
 
 The API defaults to same-origin `/api`. For development, Vite proxies `/api` and
-`/ws` to `https://localhost:3443`; set `REACT_APP_API_TARGET` to change that proxy.
+`/ws` to the local development backend at `https://localhost:3443`. Set
+`REACT_APP_API_TARGET` to change that proxy.
 `REACT_APP_API_URL` or `VITE_API_URL` overrides the browser API base URL at build
 time. No server secrets belong in frontend environment variables.
+
+The public UI and API use Cloudflare-proxied `https://manage.miwide.com` on
+port 443. The configured public agent WebSocket endpoint uses WSS on the same
+host and port. See the [deployment notes](../README.md#public-endpoint-and-read-only-checks)
+for the origin and loopback listeners and read-only checks.
 
 Authentication state is maintained by `src/auth/AuthContext.jsx` and
 `src/auth/session.js`. Use `setSessionToken` / `clearSession` for all session

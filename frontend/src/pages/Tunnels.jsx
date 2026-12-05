@@ -6,7 +6,7 @@ import { FaRoute, FaTrash, FaSync, FaNetworkWired, FaExclamationTriangle } from 
 import { useNavigate } from 'react-router-dom';
 import api from '../services/api';
 import PageHeader from '../components/common/PageHeader';
-import { getTunnelStats } from './tunnelStats';
+import { getTunnelLiveStats, getTunnelStats } from './tunnelStats';
 import './Tunnels.css';
 import '../styles/unified-table.css';
 
@@ -464,6 +464,7 @@ const Tunnels = () => {
                 ) : (
                   tunnels.map((tunnel) => {
                     const tunnelId = tunnel._id || tunnel.id;
+                    const { latency, dropRate } = getTunnelLiveStats(tunnel);
                     return (
                       <tr key={tunnelId}>
                         <td className="text-center">
@@ -504,16 +505,16 @@ const Tunnels = () => {
                         )}
                       </td>
                       <td>
-                        {tunnel.stats?.latency ? (
-                          <span className="text-success fw-bold">{tunnel.stats.latency.toFixed(2)} ms</span>
+                        {latency !== undefined ? (
+                          <span className="text-success fw-bold">{latency.toFixed(2)} ms</span>
                         ) : (
                           <span className="text-muted">-</span>
                         )}
                       </td>
                       <td>
-                        {tunnel.stats?.dropRate !== undefined ? (
-                          <span className={tunnel.stats.dropRate > 0 ? 'text-warning fw-bold' : 'text-success'}>
-                            {tunnel.stats.dropRate.toFixed(2)}%
+                        {dropRate !== undefined ? (
+                          <span className={dropRate > 0 ? 'text-warning fw-bold' : 'text-success'}>
+                            {dropRate.toFixed(2)}%
                           </span>
                         ) : (
                           <span className="text-muted">-</span>

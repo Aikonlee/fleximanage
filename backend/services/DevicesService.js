@@ -24,6 +24,7 @@ const pathLabelsModel = require('../models/pathlabels');
 const Tokens = require('../models/tokens');
 const notificationsModel = require('../models/notifications');
 const connections = require('../websocket/Connections')();
+const { aggregateDeviceStats } = require('../deviceLogic/deviceStats');
 const deviceStatus = require('../periodic/deviceStatus')();
 const statusesInDb = require('../periodic/statusesInDb')();
 const { deviceStats } = require('../models/analytics/deviceStats');
@@ -649,10 +650,12 @@ class DevicesService {
       retDevice.firewall = {
         rules: retFirewallRules
       };
-      // Add interface stats to mongoose response
-      retDevice.deviceStatus = retDevice.isConnected
+      // Add interface stats and the aggregate pps/bps shape used by the device list
+      const deviceStatusInfo = retDevice.isConnected
         ? deviceStatus.getDeviceStatus(retDevice.machineId) || {}
         : {};
+      retDevice.deviceStatus = deviceStatusInfo;
+      retDevice.stats = aggregateDeviceStats(deviceStatusInfo.ifStats);
 
       logger.info('selectDeviceParams end', { params: { deviceId } });
       return retDevice;

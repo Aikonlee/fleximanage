@@ -54,7 +54,12 @@ function setup () {
         if (!Object.entries(filter).every(([key, value]) => record[key] === value)) {
           return null;
         }
-        Object.assign(record, structuredClone(update.$set));
+        if (update.$addToSet) {
+          for (const [key, value] of Object.entries(update.$addToSet)) {
+            if (!record[key].includes(value)) record[key].push(value);
+          }
+        }
+        Object.assign(record, structuredClone(update.$set || {}));
         record.revision += update.$inc.revision;
         record.audit.push(structuredClone(update.$push.audit));
         return structuredClone(record);
@@ -217,4 +222,25 @@ test('rejects expired leases and prevents an old token from releasing a replacem
   const replacement = await acquire(service, first);
   await expect(release()).rejects.toThrow('stale');
   expect(read().lease.id).toBe(replacement.lease.id);
+});
+
+test('read returns null before a candidate is registered', async () => {
+  const { service } = setup();
+  await expect(service.read()).resolves.toBeNull();
+});
+
+test('can explicitly allow a new device with an audit entry', async () => {
+  const { service, read } = setup();
+  await service.register({ allowedDeviceUuids: [first], actor });
+
+  const updated = await service.allowDevice({ deviceUuid: second, actor });
+  expect(updated.allowedDeviceUuids).toEqual([first, second]);
+  expect(read().allowedDeviceUuids).toEqual([first, second]);
+  expect(read().audit.at(-1)).toMatchObject({
+    action: 'allowed', deviceUuid: second, actor
+  });
+
+  const again = await service.allowDevice({ deviceUuid: second, actor });
+  expect(again).toEqual(read());
+  expect(read().audit.filter(entry => entry.action === 'allowed')).toHaveLength(1);
 });

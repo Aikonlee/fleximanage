@@ -247,6 +247,10 @@
   .grid-content { grid-column: span 10; }
 }
 
+.component-upgrade-panel {
+  width: 100%;
+}
+
 .input-template {
   width: 100%;
   border: 1px solid #d1d5db;

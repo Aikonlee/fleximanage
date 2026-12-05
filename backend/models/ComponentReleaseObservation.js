@@ -17,6 +17,7 @@ const observationSchema = new Schema({
   architecture: { type: String, required: true },
   sha256: { type: String, required: true },
   filename: { type: String, required: true },
+  debUrl: { type: String, required: true },
   signing_fingerprint: { type: String, required: true },
   verifiedAt: { type: Date, required: true },
   status: { type: String, enum: ['paused'], required: true },

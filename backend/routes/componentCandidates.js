@@ -28,15 +28,40 @@ const schedule = Joi.object({
 const dispatch = Joi.object({
   deviceUuid: uuid.required()
 });
+const check = Joi.object({
+  deviceUuid: uuid.required()
+});
+const upgrade = Joi.object({
+  deviceUuid: uuid.required(),
+  expectedVersion: Joi.string().max(128).required(),
+  allowDevice: Joi.boolean().default(false)
+});
 
 function createService (verifierOptions) {
   const ComponentCandidateService = require('../deviceLogic/ComponentCandidateService');
+  const ComponentUpgradeService = require('../deviceLogic/ComponentUpgradeService');
   const model = require('../models/ComponentCandidate');
   const service = new ComponentCandidateService({ model, verifierOptions });
 
+  const createUpgradeService = () => {
+    const configs = require('../configs')();
+    const devices = require('../models/devices').devices;
+    const deviceQueues = require('../utils/deviceQueue')(
+      configs.get('kuePrefix'), configs.get('redisUrl')
+    );
+    return new ComponentUpgradeService({
+      candidateService: service,
+      devices,
+      deviceQueues,
+      verifierOptions,
+      agentSupportsComponentInstall:
+        process.env.COMPONENT_INSTALL_SUPPORTED === 'true'
+    });
+  };
+
   return {
     async read () {
-      const state = await model.findById('component-candidate').lean();
+      const state = await service.read();
       if (!state) throw createError(404, 'Component candidate is not registered');
       return state;
     },
@@ -51,6 +76,12 @@ function createService (verifierOptions) {
     schedule: input => service.schedule(input),
     pause: input => service.pause(input),
     resume: input => service.resume(input),
+    async check (input) {
+      return createUpgradeService().check(input);
+    },
+    async upgradeDevice (input) {
+      return createUpgradeService().upgradeDevice(input);
+    },
     async dispatch (input) {
       const ComponentDispatchService = require('../deviceLogic/ComponentDispatchService');
       const configs = require('../configs')();
@@ -113,6 +144,8 @@ module.exports = function componentCandidatesRouter ({ service } = {}) {
 
   router.get('/', handle(empty, 'read'));
   router.post('/register', handle(register, 'register', 201));
+  router.post('/check', handle(check, 'check'));
+  router.post('/upgrade', handle(upgrade, 'upgradeDevice'));
   router.post('/schedule', handle(schedule, 'schedule'));
   router.post('/dispatch', handle(dispatch, 'dispatch'));
   router.post('/pause', handle(empty, 'pause'));

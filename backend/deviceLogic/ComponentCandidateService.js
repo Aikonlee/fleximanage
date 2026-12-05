@@ -156,13 +156,38 @@ class ComponentCandidateService {
     return this._update(state, { status }, audit(action, actor, requireDate(this.clock())));
   }
 
-  async _read () {
+  async read () {
     const state = await this.model.findById(SLOT).lean();
+    if (!state) return null;
     requirePinned(state);
     if (!Number.isSafeInteger(state.revision) || state.revision < 0) {
       throw new Error('Invalid candidate revision');
     }
     return state;
+  }
+
+  async _read () {
+    const state = await this.read();
+    if (!state) throw new Error('Component candidate is not registered');
+    return state;
+  }
+
+  async allowDevice ({ deviceUuid, actor }) {
+    requireUuid(deviceUuid);
+    const state = await this._read();
+    if (state.allowedDeviceUuids.includes(deviceUuid)) return state;
+    const now = requireDate(this.clock());
+    const updated = await this.model.findOneAndUpdate(
+      { _id: SLOT, ...PIN, revision: state.revision },
+      {
+        $addToSet: { allowedDeviceUuids: deviceUuid },
+        $inc: { revision: 1 },
+        $push: { audit: audit('allowed', actor, now, { deviceUuid }) }
+      },
+      { new: true, runValidators: true }
+    ).lean();
+    if (!updated) throw new Error('Candidate changed concurrently');
+    return updated;
   }
 
   _requireAllowed (state, deviceUuid) {

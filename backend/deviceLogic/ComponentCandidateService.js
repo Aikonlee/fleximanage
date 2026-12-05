@@ -7,10 +7,16 @@ const { verifyCandidate } = require('./ComponentReleaseVerifier');
 
 const SLOT = 'component-candidate';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const OBJECT_ID = /^[a-f0-9]{24}$/;
+const DEVICE_ID = new RegExp(`^(?:${UUID.source}|${OBJECT_ID.source})$`);
 const PIN = Object.freeze({
   packageName: 'flexiwan-agent',
   version: '6.6.7-1',
-  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e'
+  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
+  debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
+      'f/flexiwan-agent/' +
+      '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e/' +
+      'flexiwan-agent_amd64.deb'
 });
 
 function requirePinned (candidate) {
@@ -20,8 +26,8 @@ function requirePinned (candidate) {
 }
 
 function requireUuid (uuid) {
-  if (typeof uuid !== 'string' || !UUID.test(uuid)) {
-    throw new Error('Device UUID must be canonical lowercase');
+  if (typeof uuid !== 'string' || !DEVICE_ID.test(uuid)) {
+    throw new Error('Device UUID/ID must be canonical lowercase');
   }
 }
 
@@ -50,6 +56,7 @@ class ComponentCandidateService {
     this.verifier = verifier;
     this.verifierOptions = verifierOptions;
     this.clock = clock;
+    this.PIN = PIN;
   }
 
   async register ({ allowedDeviceUuids, actor }) {
@@ -65,7 +72,8 @@ class ComponentCandidateService {
     requirePinned(verified && {
       packageName: verified.package,
       version: verified.component_version,
-      sha256: verified.sha256
+      sha256: verified.sha256,
+      debUrl: verified.debUrl
     });
     return this.model.create({
       _id: SLOT,
@@ -99,8 +107,9 @@ class ComponentCandidateService {
     return this._setStatus('active', 'resumed', actor);
   }
 
-  // This reserves control-plane eligibility only. Gate 5 has no entry point here.
-  async acquireLease ({ deviceUuid, actor, ttlMs }) {
+  // This reserves control-plane eligibility by default. The explicit
+  // allowDispatch flag is only set by the dispatcher after its own gates.
+  async acquireLease ({ deviceUuid, actor, ttlMs, allowDispatch = false }) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 300_000) {
       throw new Error('Lease duration must be between 1 and 300000 milliseconds');
     }
@@ -124,7 +133,7 @@ class ComponentCandidateService {
     const updated = await this._update(state, { lease }, audit('leased', actor, now, {
       deviceUuid, leaseId: lease.id
     }));
-    return { lease: updated.lease, dispatchAllowed: false };
+    return { lease: updated.lease, dispatchAllowed: allowDispatch };
   }
 
   async releaseLease ({ deviceUuid, leaseId, actor }) {
@@ -147,13 +156,38 @@ class ComponentCandidateService {
     return this._update(state, { status }, audit(action, actor, requireDate(this.clock())));
   }
 
-  async _read () {
+  async read () {
     const state = await this.model.findById(SLOT).lean();
+    if (!state) return null;
     requirePinned(state);
     if (!Number.isSafeInteger(state.revision) || state.revision < 0) {
       throw new Error('Invalid candidate revision');
     }
     return state;
+  }
+
+  async _read () {
+    const state = await this.read();
+    if (!state) throw new Error('Component candidate is not registered');
+    return state;
+  }
+
+  async allowDevice ({ deviceUuid, actor }) {
+    requireUuid(deviceUuid);
+    const state = await this._read();
+    if (state.allowedDeviceUuids.includes(deviceUuid)) return state;
+    const now = requireDate(this.clock());
+    const updated = await this.model.findOneAndUpdate(
+      { _id: SLOT, ...PIN, revision: state.revision },
+      {
+        $addToSet: { allowedDeviceUuids: deviceUuid },
+        $inc: { revision: 1 },
+        $push: { audit: audit('allowed', actor, now, { deviceUuid }) }
+      },
+      { new: true, runValidators: true }
+    ).lean();
+    if (!updated) throw new Error('Candidate changed concurrently');
+    return updated;
   }
 
   _requireAllowed (state, deviceUuid) {
@@ -174,4 +208,5 @@ class ComponentCandidateService {
   }
 }
 
+ComponentCandidateService.PIN = PIN;
 module.exports = ComponentCandidateService;

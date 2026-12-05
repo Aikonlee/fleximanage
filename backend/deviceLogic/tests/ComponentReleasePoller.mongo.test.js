@@ -25,7 +25,8 @@ const candidate = {
   architecture: 'amd64',
   sha256: 'a'.repeat(64),
   signing_fingerprint: 'B'.repeat(40),
-  filename: 'pool/flexiwan-agent_6.6.7-1_amd64.deb'
+  filename: 'pool/flexiwan-agent_6.6.7-1_amd64.deb',
+  debUrl: 'https://deb.opensource-opennetworking.org/current/pool/flexiwan-agent_6.6.7-1_amd64.deb'
 };
 const key = JSON.stringify([candidate.package, candidate.component_version, candidate.sha256]);
 

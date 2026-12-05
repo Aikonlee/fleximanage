@@ -28,7 +28,11 @@ const start = Date.parse('2026-01-01T00:00:00Z');
 const verified = {
   package: 'flexiwan-agent',
   component_version: '6.6.7-1',
-  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e'
+  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
+  debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
+      'f/flexiwan-agent/' +
+      '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e/' +
+      'flexiwan-agent_amd64.deb'
 };
 
 function setup () {
@@ -50,7 +54,12 @@ function setup () {
         if (!Object.entries(filter).every(([key, value]) => record[key] === value)) {
           return null;
         }
-        Object.assign(record, structuredClone(update.$set));
+        if (update.$addToSet) {
+          for (const [key, value] of Object.entries(update.$addToSet)) {
+            if (!record[key].includes(value)) record[key].push(value);
+          }
+        }
+        Object.assign(record, structuredClone(update.$set || {}));
         record.revision += update.$inc.revision;
         record.audit.push(structuredClone(update.$push.audit));
         return structuredClone(record);
@@ -97,17 +106,20 @@ test('persists a verified candidate in its own collection, initially paused', as
     packageName: verified.package,
     version: verified.component_version,
     sha256: verified.sha256,
+    debUrl: verified.debUrl,
     audit: [{ action: 'registered', actor, at: new Date(start) }]
   });
   await expect(register(service)).rejects.toThrow('Duplicate candidate');
 });
 
-test.each(['package', 'component_version', 'sha256'])('rejects a mismatched %s', async field => {
-  const { service, model, verifier } = setup();
-  verifier.mockResolvedValue({ ...verified, [field]: 'wrong' });
-  await expect(register(service)).rejects.toThrow('pinned');
-  expect(model.create).not.toHaveBeenCalled();
-});
+test.each(['package', 'component_version', 'sha256', 'debUrl'])(
+  'rejects a mismatched %s', async field => {
+    const { service, model, verifier } = setup();
+    verifier.mockResolvedValue({ ...verified, [field]: 'wrong' });
+    await expect(register(service)).rejects.toThrow('pinned');
+    expect(model.create).not.toHaveBeenCalled();
+  }
+);
 
 test('rejects verification failure and invalid allowlists without persisting', async () => {
   const { service, model, verifier } = setup();
@@ -134,6 +146,38 @@ test('requires authorization, a due schedule, active state and the persisted pin
   advance(500);
   corruptPin();
   await expect(acquire(service, first)).rejects.toThrow('pinned');
+});
+
+test('allows an explicit dispatcher to reserve a dispatch lease', async () => {
+  const { service, advance } = setup();
+  await register(service);
+  await schedule(service, first, new Date(start));
+  await service.resume({ actor });
+  advance(500);
+
+  const result = await service.acquireLease({
+    deviceUuid: first,
+    actor,
+    ttlMs: 1000,
+    allowDispatch: true
+  });
+  expect(result.dispatchAllowed).toBe(true);
+  await service.releaseLease({ deviceUuid: first, leaseId: result.lease.id, actor });
+});
+
+test('accepts a 24-character device ObjectId', async () => {
+  const { service } = setup();
+  const objectId = '6b0e512008fefa2565923d72';
+  await service.register({ allowedDeviceUuids: [objectId], actor });
+  await service.schedule({ deviceUuid: objectId, scheduledAt: new Date(start), actor });
+  await service.resume({ actor });
+  const result = await service.acquireLease({
+    deviceUuid: objectId,
+    actor,
+    ttlMs: 1000,
+    allowDispatch: true
+  });
+  expect(result.dispatchAllowed).toBe(true);
 });
 
 test('allows only one concurrent lease and never authorizes dispatch', async () => {
@@ -178,4 +222,25 @@ test('rejects expired leases and prevents an old token from releasing a replacem
   const replacement = await acquire(service, first);
   await expect(release()).rejects.toThrow('stale');
   expect(read().lease.id).toBe(replacement.lease.id);
+});
+
+test('read returns null before a candidate is registered', async () => {
+  const { service } = setup();
+  await expect(service.read()).resolves.toBeNull();
+});
+
+test('can explicitly allow a new device with an audit entry', async () => {
+  const { service, read } = setup();
+  await service.register({ allowedDeviceUuids: [first], actor });
+
+  const updated = await service.allowDevice({ deviceUuid: second, actor });
+  expect(updated.allowedDeviceUuids).toEqual([first, second]);
+  expect(read().allowedDeviceUuids).toEqual([first, second]);
+  expect(read().audit.at(-1)).toMatchObject({
+    action: 'allowed', deviceUuid: second, actor
+  });
+
+  const again = await service.allowDevice({ deviceUuid: second, actor });
+  expect(again).toEqual(read());
+  expect(read().audit.filter(entry => entry.action === 'allowed')).toHaveLength(1);
 });

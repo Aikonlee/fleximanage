@@ -19,7 +19,7 @@ const leaseSchema = new Schema({
 const auditSchema = new Schema({
   action: {
     type: String,
-    enum: ['registered', 'scheduled', 'paused', 'resumed', 'leased', 'released'],
+    enum: ['registered', 'scheduled', 'paused', 'resumed', 'leased', 'released', 'allowed'],
     required: true
   },
   actor: { type: String, required: true },
@@ -35,7 +35,13 @@ const componentCandidateSchema = new Schema({
   packageName: { type: String, required: true, immutable: true },
   version: { type: String, required: true, immutable: true },
   sha256: { type: String, required: true, immutable: true, match: /^[a-f0-9]{64}$/ },
-  allowedDeviceUuids: { type: [String], required: true, immutable: true },
+  debUrl: {
+    type: String,
+    required: true,
+    immutable: true,
+    match: /^https:\/\/deb\.opensource-opennetworking\.org\/current\/.+\.deb$/
+  },
+  allowedDeviceUuids: { type: [String], required: true },
   targets: { type: [targetSchema], default: [] },
   status: { type: String, enum: ['paused', 'active'], required: true, default: 'paused' },
   lease: { type: leaseSchema, default: null },

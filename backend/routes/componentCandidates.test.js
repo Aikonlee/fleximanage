@@ -55,13 +55,19 @@ const scheduledAt = '2030-01-20T18:30:00Z';
 const routes = [
   ['GET', '', undefined],
   ['POST', '/register', { allowedDeviceUuids: [deviceUuid] }],
+  ['POST', '/check', { deviceUuid }],
+  ['POST', '/upgrade', { deviceUuid, expectedVersion: '6.6.7-1', allowDevice: true }],
   ['POST', '/schedule', { deviceUuid, scheduledAt }],
+  ['POST', '/dispatch', { deviceUuid }],
   ['POST', '/pause', {}],
   ['POST', '/resume', {}]
 ];
 
 const service = Object.fromEntries(
-  ['read', 'register', 'schedule', 'pause', 'resume', 'acquireLease', 'releaseLease', 'dispatch']
+  [
+    'read', 'register', 'check', 'upgradeDevice', 'schedule',
+    'pause', 'resume', 'acquireLease', 'releaseLease', 'dispatch'
+  ]
     .map(method => [method, jest.fn().mockResolvedValue({ operation: method })])
 );
 const validator = jest.fn((req, res) => res.sendStatus(501));
@@ -182,8 +188,11 @@ test('accepts an admin browser GET without a Content-Type header or a body', asy
   expect(service.read).toHaveBeenCalledTimes(1);
 });
 
-test('admin can read, register, schedule, pause and resume without dispatching a job', async () => {
-  const methods = ['read', 'register', 'schedule', 'pause', 'resume'];
+test('admin can read, register, check, upgrade, schedule, dispatch, pause and resume', async () => {
+  const methods = [
+    'read', 'register', 'check', 'upgradeDevice', 'schedule',
+    'dispatch', 'pause', 'resume'
+  ];
   for (const [index, [method, suffix, body]] of routes.entries()) {
     const result = await request(method, suffix, body);
     expect(result.status).toBe(suffix === '/register' ? 201 : 200);
@@ -193,12 +202,20 @@ test('admin can read, register, schedule, pause and resume without dispatching a
   const actor = 'admin-user';
   expect(service.read).toHaveBeenCalledWith();
   expect(service.register).toHaveBeenCalledWith({ allowedDeviceUuids: [deviceUuid], actor });
+  expect(service.check).toHaveBeenCalledWith({ deviceUuid, actor });
+  expect(service.upgradeDevice).toHaveBeenCalledWith({
+    deviceUuid,
+    allowDevice: true,
+    expectedVersion: '6.6.7-1',
+    actor
+  });
   expect(service.schedule).toHaveBeenCalledWith({
     deviceUuid, scheduledAt: new Date(scheduledAt), actor
   });
   expect(service.pause).toHaveBeenCalledWith({ actor });
   expect(service.resume).toHaveBeenCalledWith({ actor });
-  for (const action of ['acquireLease', 'releaseLease', 'dispatch']) {
+  expect(service.dispatch).toHaveBeenCalledWith({ deviceUuid, actor });
+  for (const action of ['acquireLease', 'releaseLease']) {
     expect((await request('POST', `/${action}`, {})).status).toBe(404);
     expect(service[action]).not.toHaveBeenCalled();
   }
@@ -215,14 +232,37 @@ test.each([
   ['POST', '/register', { allowedDeviceUuids: [deviceUuid, deviceUuid] }],
   ['POST', '/register', { allowedDeviceUuids: [deviceUuid], version: '6.6.7-1' }],
   ['POST', '/register', { allowedDeviceUuids: [deviceUuid], $version: '6.6.7-1' }],
+  ['POST', '/check', {}],
+  ['POST', '/check', { deviceUuid: 'invalid' }],
+  ['POST', '/upgrade', {}],
+  ['POST', '/upgrade', { deviceUuid, allowDevice: 'yes' }],
+  ['POST', '/upgrade', { deviceUuid, allowDevice: true, extra: true }],
   ['POST', '/schedule', { deviceUuid }],
   ['POST', '/schedule', { deviceUuid, scheduledAt: '2030-02-30T18:30:00Z' }],
   ['POST', '/schedule', { deviceUuid, scheduledAt: 'tomorrow' }],
   ['POST', '/schedule', { deviceUuid, scheduledAt, targetVersion: '6.6.7-1' }],
+  ['POST', '/dispatch', {}],
+  ['POST', '/dispatch', { deviceUuid: 'invalid' }],
+  ['POST', '/dispatch', { deviceUuid, extra: true }],
   ['POST', '/pause', { actor: 'other-user' }],
   ['POST', '/resume?$actor=other-user', {}],
   ['POST', '/resume', []]
 ])('rejects invalid input on %s %s before calling the service', async (method, suffix, body) => {
+  expect((await request(method, suffix, body)).status).toBe(400);
+  for (const fn of Object.values(service)) expect(fn).not.toHaveBeenCalled();
+});
+
+test('accepts a 24-character device ObjectId', async () => {
+  const objectId = '6b0e512008fefa2565923d72';
+  const result = await request('POST', '/dispatch', { deviceUuid: objectId });
+  expect(result.status).toBe(200);
+  expect(service.dispatch).toHaveBeenCalledWith({ deviceUuid: objectId, actor: 'admin-user' });
+});
+
+test.each([
+  ['POST', '/register', { allowedDeviceUuids: ['6b0e512008fefa2565923d720'] }],
+  ['POST', '/dispatch', { deviceUuid: '6B0E512008FEFA2565923D72' }]
+])('rejects malformed device identifiers on %s %s', async (method, suffix, body) => {
   expect((await request(method, suffix, body)).status).toBe(400);
   for (const fn of Object.values(service)) expect(fn).not.toHaveBeenCalled();
 });

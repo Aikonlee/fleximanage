@@ -42,14 +42,14 @@ const makeTunnel = agent => ({
 });
 
 describe('PSK tunnel keys', () => {
-  it('generates 16-byte crypto and 32-byte integrity keys as lowercase hex', () => {
+  it('generates 16-byte crypto and live-parity 16-byte integrity keys as lowercase hex', () => {
     const keys = generateRandomKeys();
     expect(Object.keys(keys).sort()).toEqual(['key1', 'key2', 'key3', 'key4']);
     // Assert booleans so a failing check never prints generated key material.
     expect(/^[0-9a-f]{32}$/.test(keys.key1)).toBe(true);
-    expect(/^[0-9a-f]{64}$/.test(keys.key2)).toBe(true);
+    expect(/^[0-9a-f]{32}$/.test(keys.key2)).toBe(true);
     expect(/^[0-9a-f]{32}$/.test(keys.key3)).toBe(true);
-    expect(/^[0-9a-f]{64}$/.test(keys.key4)).toBe(true);
+    expect(/^[0-9a-f]{32}$/.test(keys.key4)).toBe(true);
   });
 
   it.each([

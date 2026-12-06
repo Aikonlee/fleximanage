@@ -23,7 +23,7 @@ require.cache[configsPath] = {
 const { generateRandomKeys } = require('../utils/tunnelUtils');
 
 const CRYPTO_HEX = 32; // 16 bytes, aes-cbc-128
-const INTEG_HEX = 64; // 32 bytes, hmac-sha2-256-128
+const INTEG_HEX = 32; // 16 bytes, live parity until 32-byte VPP/agent interop is verified
 const SAMPLES = 100;
 let failures = 0;
 

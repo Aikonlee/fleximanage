@@ -7,7 +7,7 @@ jest.mock('../configs', () => () => ({ get: () => undefined }));
 const { generateRandomKeys } = require('../utils/tunnelUtils');
 
 const CRYPTO_HEX = 32; // 16 bytes, aes-cbc-128
-const INTEG_HEX = 64; // 32 bytes, hmac-sha2-256-128
+const INTEG_HEX = 32; // 16 bytes, live parity until 32-byte VPP/agent interop is verified
 
 describe('generateRandomKeys', () => {
   test('returns exactly key1..key4 as strings', () => {
@@ -25,11 +25,11 @@ describe('generateRandomKeys', () => {
     }
   });
 
-  test('integrity keys (key2/key4) are 32 bytes = 64 lowercase hex chars', () => {
+  test('integrity keys (key2/key4) are 16 bytes = 32 lowercase hex chars (live parity)', () => {
     for (let i = 0; i < 50; i++) {
       const { key2, key4 } = generateRandomKeys();
-      expect(key2).toMatch(/^[0-9a-f]{64}$/);
-      expect(key4).toMatch(/^[0-9a-f]{64}$/);
+      expect(key2).toMatch(/^[0-9a-f]{32}$/);
+      expect(key4).toMatch(/^[0-9a-f]{32}$/);
       expect(key2).toHaveLength(INTEG_HEX);
     }
   });

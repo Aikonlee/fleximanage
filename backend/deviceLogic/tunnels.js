@@ -145,7 +145,7 @@ const handleTunnels = async (
       const deviceA = opDevices[idxA];
       const deviceB = opDevices[idxB];
 
-      // Check router versions before applying encryption-specific requirements.
+      // Tunnels are supported only between devices of the same router version
       const [verA, verB] = [deviceA.versions.router, deviceB.versions.router];
       if (!routerVersionsCompatible(verA, verB)) {
         logger.warn('Tunnel creation failed', {

@@ -21,6 +21,8 @@ node_modules
 .eslintcache
 .vite/
 .vitest/
+__pycache__/
+*.py[cod]
 /backend/public_backup/
 
 # Archives, builds, coverage, and generated outputs

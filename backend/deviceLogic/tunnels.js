@@ -48,7 +48,10 @@ const { transformBGP } = require('./jobParameters');
 const organizations = require('../models/organizations');
 const notificationsMgr = require('../notifications/notifications')();
 const { validateOSPFArea } = require('../models/validators');
-const { shouldUsePrivateTunnelIps } = require('./tunnelEndpointSelection');
+const {
+  getSameReachableLanSubnet,
+  shouldUsePrivateTunnelIps
+} = require('./tunnelEndpointSelection');
 
 const intersectIfcLabels = (ifcLabelsA, ifcLabelsB) => {
   const intersection = [];
@@ -78,6 +81,7 @@ const handleTunnels = async (
   advancedOptions, topology, hubIdx, reasons, notificationsSettings = null
 ) => {
   const devicesLen = opDevices.length;
+  const candidateTunnels = [];
   const tasks = [];
 
   const { encryptionMethod } = await orgModel.findOne({ _id: org });
@@ -248,10 +252,13 @@ const handleTunnels = async (
                 } else {
                   tunnelsPerDevice[deviceA._id] = (tunnelsPerDevice[deviceA._id] ?? 0) + 1;
                   tunnelsPerDevice[deviceB._id] = (tunnelsPerDevice[deviceB._id] ?? 0) + 1;
-                  tasks.push(generateTunnelPromise(userName, org, null,
-                    { ...deviceA.toObject() }, { ...deviceB.toObject() },
-                    { ...wanIfcA }, { ...wanIfcB }, encryptionMethod, advancedOptions,
-                    null, notificationsSettings));
+                  candidateTunnels.push({
+                    label: null,
+                    deviceA: { ...deviceA.toObject() },
+                    deviceB: { ...deviceB.toObject() },
+                    wanIfcA: { ...wanIfcA },
+                    wanIfcB: { ...wanIfcB }
+                  });
                 }
               } else {
                 reasons.add(
@@ -289,10 +296,13 @@ const handleTunnels = async (
                 tunnelsPerDevice[deviceA._id] = (tunnelsPerDevice[deviceA._id] ?? 0) + 1;
                 tunnelsPerDevice[deviceB._id] = (tunnelsPerDevice[deviceB._id] ?? 0) + 1;
                 // Use a copy of devices objects as promise runs later
-                tasks.push(generateTunnelPromise(userName, org, label,
-                  { ...deviceA.toObject() }, { ...deviceB.toObject() },
-                  { ...wanIfcA }, { ...wanIfcB }, encryptionMethod, advancedOptions,
-                  null, notificationsSettings));
+                candidateTunnels.push({
+                  label,
+                  deviceA: { ...deviceA.toObject() },
+                  deviceB: { ...deviceB.toObject() },
+                  wanIfcA: { ...wanIfcA },
+                  wanIfcB: { ...wanIfcB }
+                });
               }
             }
           };
@@ -312,6 +322,41 @@ const handleTunnels = async (
         reasons.add('Some devices have no valid WAN interfaces.');
       }
     }
+  }
+
+  if (advancedOptions?.usePrivateEndpoints === true) {
+    for (const candidate of candidateTunnels) {
+      if (!getSameReachableLanSubnet(candidate.wanIfcA, candidate.wanIfcB)) {
+        logger.error('Private endpoint invariants failed when creating tunnels', {
+          params: {
+            deviceA: candidate.deviceA.hostname,
+            deviceB: candidate.deviceB.hostname
+          }
+        });
+        const err = new Error(
+          'Private endpoints require both WAN interfaces to have distinct usable host IPs ' +
+          'in the exact same private IPv4 subnet with the exact same valid gateway'
+        );
+        err.status = 400;
+        throw err;
+      }
+    }
+  }
+
+  for (const candidate of candidateTunnels) {
+    tasks.push(generateTunnelPromise(
+      userName,
+      org,
+      candidate.label,
+      candidate.deviceA,
+      candidate.deviceB,
+      candidate.wanIfcA,
+      candidate.wanIfcB,
+      encryptionMethod,
+      advancedOptions,
+      null,
+      notificationsSettings
+    ));
   }
 
   return tasks;
@@ -586,9 +631,19 @@ const applyTunnelAdd = async (devices, user, data) => {
   }
 
   const {
-    pathLabels, advancedOptions,
+    pathLabels, advancedOptions: rawAdvancedOptions,
     peers, topology, hub, notificationsSettings = null
   } = data.meta;
+  if (rawAdvancedOptions !== undefined &&
+      (rawAdvancedOptions === null || typeof rawAdvancedOptions !== 'object' ||
+       Array.isArray(rawAdvancedOptions))) {
+    logger.error('Wrong advancedOptions value when creating tunnels',
+      { params: { advancedOptions: rawAdvancedOptions } });
+    const err = new Error('advancedOptions must be an object');
+    err.status = 400;
+    throw err;
+  }
+  const advancedOptions = rawAdvancedOptions ? { ...rawAdvancedOptions } : {};
   if (notificationsSettings) {
     for (const eventType in Object.keys(notificationsSettings)) {
       const { warningThreshold, criticalThreshold } = notificationsSettings[eventType];
@@ -652,13 +707,17 @@ const applyTunnelAdd = async (devices, user, data) => {
   if (usePrivateEndpoints !== undefined && typeof usePrivateEndpoints !== 'boolean') {
     logger.error('Wrong usePrivateEndpoints value when creating tunnels',
       { params: { usePrivateEndpoints } });
-    throw new Error('usePrivateEndpoints must be a boolean');
+    const err = new Error('usePrivateEndpoints must be a boolean');
+    err.status = 400;
+    throw err;
   }
 
   if (isPeer && usePrivateEndpoints === true) {
     logger.error('usePrivateEndpoints is not supported for peer tunnels',
       { params: { usePrivateEndpoints } });
-    throw new Error('usePrivateEndpoints is not supported for peer tunnels');
+    const err = new Error('usePrivateEndpoints is not supported for peer tunnels');
+    err.status = 400;
+    throw err;
   }
 
   if (topology !== 'hubAndSpoke' && topology !== 'fullMesh') {

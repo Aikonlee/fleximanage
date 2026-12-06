@@ -16,10 +16,6 @@ class TunnelsController {
   async tunnelsDELETE (request, response) {
     await Controller.handleRequest(request, response, this.service.tunnelsDELETE);
   }
-
-  async tunnelsIdPUT (request, response) {
-    await Controller.handleRequest(request, response, this.service.tunnelsIdPUT);
-  }
 }
 
 module.exports = TunnelsController;

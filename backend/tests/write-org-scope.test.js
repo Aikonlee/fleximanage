@@ -153,12 +153,18 @@ test('tunnelsNotificationsPUT requests modify scope and rejects with no orgs', a
   }));
 });
 
-test('tunnelsIdPUT requests modify scope and rejects with no orgs', async () => {
-  const result = await TunnelsService.tunnelsIdPUT(
+test('devicesApplyPOST requests modify scope and rejects with no orgs', async () => {
+  const result = await DevicesService.devicesApplyPOST(
     {
-      tunnelId: deviceId,
       org,
-      advancedOptions: { usePrivateEndpoints: true }
+      method: 'tunnels',
+      devices: { [deviceId]: true },
+      meta: {
+        tunnelType: 'site-to-site',
+        pathLabels: [],
+        topology: 'fullMesh',
+        advancedOptions: { usePrivateEndpoints: true }
+      }
     },
     { user, server: 'https://manage.miwide.com' },
     {}

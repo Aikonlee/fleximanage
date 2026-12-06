@@ -354,8 +354,18 @@ class DevicesService {
    **/
   static async devicesApplyPOST ({ org, ...deviceCommand }, { user, server }, response) {
     try {
-      // Find all devices of the organization
-      const orgList = await getAccessTokenOrgList(user, org, true);
+      // Find all devices of the organization with modify permission
+      let orgList = await getAccessTokenOrgList(user, org, true, null, '', true);
+      if (!Array.isArray(orgList)) orgList = [];
+      orgList = orgList
+        .filter(Boolean)
+        .map(o => (typeof o === 'object' && o.id ? o.id : o).toString());
+      if (orgList.length === 0) {
+        return Service.rejectResponse(
+          'You do not have permission to access this organization',
+          403
+        );
+      }
       const devicesIds = deviceCommand.devices && Object.keys(deviceCommand.devices);
       const filter = { org: { $in: orgList } };
       if (devicesIds && devicesIds.length > 0) {

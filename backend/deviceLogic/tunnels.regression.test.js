@@ -421,5 +421,39 @@ describe('tunnel destination selection (per-tunnel explicit opt-in only)', () =>
     );
 
     expect(capturedUpdate.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    // Rejects usePrivateEndpoints=true with 400 before any DB write or job enqueue when
+    // strict same-LAN subnet/gateway invariants fail
+    tunnelsModel.findOneAndUpdate.mockClear();
+    mockAddJob.mockClear();
+    const remoteDev = makeOpDevice(
+      new mongoose.Types.ObjectId(),
+      'remote-m',
+      'remote',
+      new mongoose.Types.ObjectId(),
+      '192.168.100.199',
+      '203.0.113.99'
+    );
+    remoteDev.interfaces[0].gateway = '192.168.100.254';
+
+    await expect(apply.applyTunnelAdd(
+      [devA, remoteDev],
+      { username: 'tester' },
+      {
+        org: orgObjId.toString(),
+        devices: { [devAId.toString()]: true, [remoteDev._id.toString()]: true },
+        meta: {
+          tunnelType: 'siteToSite',
+          pathLabels: [],
+          topology: 'fullMesh',
+          advancedOptions: { routing: 'ospf', usePrivateEndpoints: true }
+        }
+      }
+    )).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining('exact same private IPv4 subnet')
+    });
+    expect(tunnelsModel.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(mockAddJob).not.toHaveBeenCalled();
   });
 });

@@ -19,8 +19,10 @@ const mockAddJob = jest.fn(async (machineId, username, orgId, data, response) =>
   machineId,
   username,
   orgId,
-  data,
-  response
+  data: {
+    message: data,
+    response
+  }
 }));
 
 const mockProxy = (overrides = {}) => {
@@ -40,7 +42,8 @@ jest.mock('../utils/deviceQueue', () => () => mockProxy({ addJob: mockAddJob }))
 
 jest.mock('../periodic/deviceStatus', () => () => mockProxy({
   getTunnelStatus: jest.fn(() => ({})),
-  getDeviceStatus: jest.fn(() => ({}))
+  getDeviceStatus: jest.fn(() => ({})),
+  clearTunnelStatus: jest.fn()
 }));
 
 jest.mock('../periodic/statusesInDb', () => () => ({}));
@@ -50,7 +53,10 @@ jest.mock('../websocket/Connections', () => () => ({
   devices: { updateDeviceInfo: jest.fn() }
 }));
 jest.mock('../notifications/notifications', () => () => ({
-  resolveNotificationsOfDeletedTunnels: jest.fn()
+  resolveNotificationsOfDeletedTunnels: jest.fn(async () => {})
+}));
+jest.mock('../deviceLogic/publicAddressLimiter', () => ({
+  release: jest.fn(async () => {})
 }));
 jest.mock('../logging/logging', () => () => ({
   error: jest.fn(),
@@ -71,6 +77,7 @@ jest.mock('redis', () => ({
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
 const { preDefinedPermissions } = require('../models/membership');
 const Tunnels = require('../models/tunnels');
+const TunnelIDs = require('../models/tunnelids');
 const Organizations = require('../models/organizations');
 const { devices: DevicesModel } = require('../models/devices');
 const TunnelsService = require('../services/TunnelsService');
@@ -80,94 +87,68 @@ const openapiPath = path.join(__dirname, '..', 'api', 'openapi.yaml');
 const openapiSpec = YAML.parse(fs.readFileSync(openapiPath, 'utf8'));
 
 const orgId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439001');
-const x4DevId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439010');
-const x4IfcId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439020');
-
-const meshKeys = {
-  key1: '1'.repeat(32),
-  key2: '2'.repeat(32),
-  key3: '3'.repeat(32),
-  key4: '4'.repeat(32)
-};
 
 const makeOrgDoc = () => ({
   _id: orgId,
   name: 'LabOrg',
+  encryptionMethod: 'psk',
   tunnelRange: '10.100.0.0',
   vxlanPort: '4789'
 });
 
-const makeWanIfc = (id, ipv4, publicIp, publicPort, overrides = {}) => ({
-  _id: id,
-  devId: 'pci:00:03.0',
-  name: 'wan0',
-  type: 'WAN',
-  isAssigned: true,
-  dhcp: 'no',
-  IPv4: ipv4,
-  IPv4Mask: '24',
-  gateway: '192.168.100.1',
-  PublicIP: publicIp,
-  PublicPort: publicPort,
-  useFixedPublicPort: false,
-  bandwidthMbps: { tx: 100, rx: 100 },
-  ...overrides
-});
-
-const makeDeviceDoc = (id, machineId, hostname, ifc) => ({
-  _id: id,
-  machineId,
-  name: hostname,
-  hostname,
-  deviceToken: 'secret-device-token',
-  versions: { agent: '6.6.0', router: '6.6.0' },
-  interfaces: [ifc],
-  IKEv2: {},
-  bgp: { enable: false, localASN: '', neighbors: [] }
-});
-
-const makeTunnelDoc = ({
-  tunnelId,
-  num,
-  devA,
-  ifcA,
-  devB,
-  ifcB,
-  usePrivateEndpoints = false,
-  peer = null,
-  isPending = false,
-  pendingTunnelModification = false
-}) => ({
-  _id: tunnelId,
-  org: makeOrgDoc(),
-  num,
-  isActive: true,
-  isPending,
-  pendingTunnelModification,
-  encryptionMethod: 'psk',
-  tunnelKeys: { ...meshKeys },
-  deviceA: devA,
-  interfaceA: ifcA._id,
-  deviceB: devB,
-  interfaceB: ifcB ? ifcB._id : null,
-  peer,
-  pathlabel: null,
-  advancedOptions: {
-    mtu: '',
-    mssClamp: '',
-    ospfCost: '100',
-    ospfArea: '',
-    routing: 'ospf',
-    usePrivateEndpoints
-  }
-});
-
-const mockChainablePopulate = (resolvedValue) => {
-  const query = {
-    populate: jest.fn(() => query),
-    then: (resolve, reject) => Promise.resolve(resolvedValue).then(resolve, reject)
+const makeWanIfc = (id, ipv4, publicIp, publicPort, overrides = {}) => {
+  const ifc = {
+    _id: id,
+    devId: 'pci:00:03.0',
+    name: 'wan0',
+    type: 'WAN',
+    isAssigned: true,
+    dhcp: 'no',
+    IPv4: ipv4,
+    IPv4Mask: '24',
+    gateway: '192.168.100.1',
+    PublicIP: publicIp,
+    PublicPort: publicPort,
+    useFixedPublicPort: false,
+    pathlabels: [],
+    bandwidthMbps: { tx: 100, rx: 100 },
+    ...overrides
   };
-  return query;
+  ifc.toObject = () => ({ ...ifc });
+  return ifc;
+};
+
+const makeDeviceDoc = (id, machineId, hostname, ifc) => {
+  const dev = {
+    _id: id,
+    org: orgId,
+    machineId,
+    name: hostname,
+    hostname,
+    versions: { agent: '6.6.0', router: '6.6.0' },
+    interfaces: [ifc],
+    staticroutes: [],
+    IKEv2: {},
+    bgp: { enable: false, localASN: '', neighbors: [] },
+    async populate () { return this; },
+    toObject () {
+      return {
+        ...this,
+        interfaces: this.interfaces.map(i => (i.toObject ? i.toObject() : { ...i }))
+      };
+    }
+  };
+  return dev;
+};
+
+const chainableResult = (value) => {
+  const q = {
+    populate: jest.fn(() => q),
+    select: jest.fn(() => q),
+    lean: jest.fn(() => Promise.resolve(value)),
+    then: (resolve, reject) => Promise.resolve(value).then(resolve, reject)
+  };
+  return q;
 };
 
 let server;
@@ -208,7 +189,7 @@ function httpRequest ({ method, urlPath, body }) {
   });
 }
 
-describe('Authorized per-tunnel PUT /api/tunnels/{tunnelId} endpoint', () => {
+describe('Authorized POST /api/devices/apply targeted tunnel private-endpoint workflow', () => {
   beforeAll(async () => {
     const app = express();
     app.use(express.json());
@@ -254,45 +235,77 @@ describe('Authorized per-tunnel PUT /api/tunnels/{tunnelId} endpoint', () => {
       perms: { ...preDefinedPermissions.organization_manager }
     };
     getAccessTokenOrgList.mockResolvedValue([orgId.toString()]);
-    jest.spyOn(Organizations, 'findOne').mockReturnValue({
-      lean: jest.fn().mockResolvedValue(makeOrgDoc())
-    });
+    jest.spyOn(Organizations, 'findOne').mockResolvedValue(makeOrgDoc());
+    jest.spyOn(Organizations, 'findById').mockImplementation(() => chainableResult(makeOrgDoc()));
     jest.spyOn(DevicesModel, 'aggregate').mockReturnValue({
       allowDiskUse: jest.fn().mockResolvedValue([])
     });
-    jest.spyOn(Tunnels, 'updateOne').mockResolvedValue({ acknowledged: true, modifiedCount: 1 });
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  it('rejects organization_viewer with 403 via RBAC verifyPermissionEx', async () => {
+  it('removes PUT /api/tunnels/{tunnelId} from OpenAPI and TunnelsService', async () => {
+    expect(TunnelsService.tunnelsIdPUT).toBeUndefined();
+    expect(openapiSpec.paths['/tunnels/{tunnelId}'].put).toBeUndefined();
+
+    const tunnelId = new mongoose.Types.ObjectId().toString();
+    const res = await httpRequest({
+      method: 'PUT',
+      urlPath: `/api/tunnels/${tunnelId}?org=${orgId.toString()}`,
+      body: { advancedOptions: { usePrivateEndpoints: true } }
+    });
+    expect([404, 405]).toContain(res.status);
+    expect(mockAddJob).not.toHaveBeenCalled();
+  });
+
+  it('rejects organization_viewer (403) and unauthorized org scope (403) on ' +
+     'POST /api/devices/apply',
+  async () => {
+    const devSpy = jest.spyOn(DevicesModel, 'find');
+
+    // Viewer role blocked by verifyPermissionEx
     currentUser = {
       _id: 'user-viewer',
       username: 'viewer',
       defaultOrg: { _id: orgId.toString() },
       perms: { ...preDefinedPermissions.organization_viewer }
     };
-    const tunnelId = new mongoose.Types.ObjectId().toString();
-    const res = await httpRequest({
-      method: 'PUT',
-      urlPath: `/api/tunnels/${tunnelId}?org=${orgId.toString()}`,
-      body: { advancedOptions: { usePrivateEndpoints: true } }
+    const viewerRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'deltunnels',
+        tunnels: { [new mongoose.Types.ObjectId().toString()]: true }
+      }
     });
-    expect(res.status).toBe(403);
-    expect(mockAddJob).not.toHaveBeenCalled();
-  });
+    expect(viewerRes.status).toBe(403);
+    expect(devSpy).not.toHaveBeenCalled();
 
-  it('rejects unauthorized org scope (empty modify scope) with 403', async () => {
+    // Manager with empty modify org scope blocked by DevicesService.devicesApplyPOST
+    currentUser = {
+      _id: 'user-manager',
+      username: 'ops-admin',
+      defaultOrg: { _id: orgId.toString() },
+      perms: { ...preDefinedPermissions.organization_manager }
+    };
     getAccessTokenOrgList.mockResolvedValue([]);
-    const tunnelId = new mongoose.Types.ObjectId().toString();
-    const res = await httpRequest({
-      method: 'PUT',
-      urlPath: `/api/tunnels/${tunnelId}?org=${orgId.toString()}`,
-      body: { advancedOptions: { usePrivateEndpoints: true } }
+    const scopeRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'tunnels',
+        devices: { [new mongoose.Types.ObjectId().toString()]: true },
+        meta: {
+          tunnelType: 'site-to-site',
+          pathLabels: [],
+          topology: 'fullMesh',
+          advancedOptions: { routing: 'ospf', usePrivateEndpoints: true }
+        }
+      }
     });
-    expect(res.status).toBe(403);
+    expect(scopeRes.status).toBe(403);
     expect(getAccessTokenOrgList).toHaveBeenCalledWith(
       expect.objectContaining({ _id: 'user-manager' }),
       orgId.toString(),
@@ -301,357 +314,403 @@ describe('Authorized per-tunnel PUT /api/tunnels/{tunnelId} endpoint', () => {
       '',
       true
     );
+    expect(devSpy).not.toHaveBeenCalled();
     expect(mockAddJob).not.toHaveBeenCalled();
   });
 
-  it('rejects mass-assignment or non-boolean fields via OpenAPI validation (400)', async () => {
-    const tunnelId = new mongoose.Types.ObjectId().toString();
-
-    const extraTopLevel = await httpRequest({
-      method: 'PUT',
-      urlPath: `/api/tunnels/${tunnelId}?org=${orgId.toString()}`,
-      body: { num: 99, advancedOptions: { usePrivateEndpoints: true } }
-    });
-    expect(extraTopLevel.status).toBe(400);
-
-    const extraNested = await httpRequest({
-      method: 'PUT',
-      urlPath: `/api/tunnels/${tunnelId}?org=${orgId.toString()}`,
-      body: { advancedOptions: { usePrivateEndpoints: true, routing: 'bgp' } }
-    });
-    expect(extraNested.status).toBe(400);
-
-    const wrongType = await httpRequest({
-      method: 'PUT',
-      urlPath: `/api/tunnels/${tunnelId}?org=${orgId.toString()}`,
-      body: { advancedOptions: { usePrivateEndpoints: 'yes' } }
-    });
-    expect(wrongType.status).toBe(400);
-    expect(mockAddJob).not.toHaveBeenCalled();
-  });
-
-  it('rejects enabling usePrivateEndpoints=true when strict private invariants fail (400)',
+  it('rejects invalid usePrivateEndpoints type, peer opt-in, and failed same-LAN invariants (400)',
     async () => {
-      const tunnelId = new mongoose.Types.ObjectId();
-      const x4Ifc = makeWanIfc(x4IfcId, '192.168.100.171', '129.203.198.205', '51004');
+      const x1Id = new mongoose.Types.ObjectId();
+      const remoteId = new mongoose.Types.ObjectId();
+      const x1Ifc = makeWanIfc(
+        new mongoose.Types.ObjectId(), '192.168.100.155', '116.147.67.118', '51001'
+      );
       const remoteIfc = makeWanIfc(
         new mongoose.Types.ObjectId(),
-        '192.168.100.155',
-        '116.147.67.118',
-        '51001',
+        '192.168.100.199',
+        '203.0.113.99',
+        '51099',
         { gateway: '192.168.100.254' }
       );
-      const devA = makeDeviceDoc(x4DevId, 'x4-machine', 'x4', x4Ifc);
-      const devB = makeDeviceDoc(
-        new mongoose.Types.ObjectId(), 'remote-machine', 'remote', remoteIfc
-      );
-      const tunnelDoc = makeTunnelDoc({
-        tunnelId,
-        num: 14,
-        devA,
-        ifcA: x4Ifc,
-        devB,
-        ifcB: remoteIfc,
-        usePrivateEndpoints: false
-      });
+      const x1Dev = makeDeviceDoc(x1Id, 'x1-machine', 'x1', x1Ifc);
+      const remoteDev = makeDeviceDoc(remoteId, 'remote-machine', 'remote', remoteIfc);
 
-      jest.spyOn(Tunnels, 'findOne').mockReturnValue(mockChainablePopulate(tunnelDoc));
+      jest.spyOn(DevicesModel, 'find').mockResolvedValue([x1Dev, remoteDev]);
+      jest.spyOn(Tunnels, 'find').mockImplementation(() => chainableResult([]));
       const updateSpy = jest.spyOn(Tunnels, 'findOneAndUpdate');
 
-      const res = await httpRequest({
-        method: 'PUT',
-        urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-        body: { advancedOptions: { usePrivateEndpoints: true } }
+      // Non-boolean usePrivateEndpoints
+      const badType = await httpRequest({
+        method: 'POST',
+        urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+        body: {
+          method: 'tunnels',
+          devices: { [x1Id.toString()]: true, [remoteId.toString()]: true },
+          meta: {
+            tunnelType: 'site-to-site',
+            pathLabels: [],
+            topology: 'fullMesh',
+            advancedOptions: { routing: 'ospf', usePrivateEndpoints: 'yes' }
+          }
+        }
       });
+      expect(badType.status).toBe(400);
 
-      expect(res.status).toBe(400);
+      // Peer tunnel opt-in rejected
+      const peerOptIn = await httpRequest({
+        method: 'POST',
+        urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+        body: {
+          method: 'tunnels',
+          devices: { [x1Id.toString()]: true },
+          meta: {
+            tunnelType: 'peer',
+            peers: [new mongoose.Types.ObjectId().toString()],
+            pathLabels: [],
+            topology: 'fullMesh',
+            advancedOptions: { routing: 'ospf', usePrivateEndpoints: true }
+          }
+        }
+      });
+      expect(peerOptIn.status).toBe(400);
+
+      // Different gateways fail strict same-LAN check before any DB write or job queue
+      const badLan = await httpRequest({
+        method: 'POST',
+        urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+        body: {
+          method: 'tunnels',
+          devices: { [x1Id.toString()]: true, [remoteId.toString()]: true },
+          meta: {
+            tunnelType: 'site-to-site',
+            pathLabels: [],
+            topology: 'fullMesh',
+            advancedOptions: { routing: 'ospf', usePrivateEndpoints: true }
+          }
+        }
+      });
+      expect(badLan.status).toBe(400);
       expect(updateSpy).not.toHaveBeenCalled();
       expect(mockAddJob).not.toHaveBeenCalled();
     });
 
-  it('enables usePrivateEndpoints=true on the three X4 pairs and re-provisions private endpoints',
-    async () => {
-      const x4Ifc = makeWanIfc(x4IfcId, '192.168.100.171', '129.203.198.205', '51004');
-      const x4Dev = makeDeviceDoc(x4DevId, 'x4-machine', 'x4', x4Ifc);
+  it('proves real POST /api/devices/apply targeted delete+recreate sets flag, queues both ' +
+     'endpoint configs for one X4 canary pair, supports rollback, and preserves X1-X3',
+  async () => {
+    const x1Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439101');
+    const x2Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439102');
+    const x3Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439103');
+    const x4Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439104');
 
-      const peers = [
-        { name: 'x1', machineId: 'x1-machine', ipv4: '192.168.100.155', pubPort: '51001', num: 11 },
-        { name: 'x2', machineId: 'x2-machine', ipv4: '192.168.100.113', pubPort: '51002', num: 12 },
-        { name: 'x3', machineId: 'x3-machine', ipv4: '192.168.100.175', pubPort: '51003', num: 13 }
-      ];
+    const x1Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439201'),
+      '192.168.100.155', '116.147.67.118', '51001'
+    );
+    const x2Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439202'),
+      '192.168.100.113', '116.147.67.118', '51002'
+    );
+    const x3Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439203'),
+      '192.168.100.175', '116.147.67.118', '51003'
+    );
+    const x4Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439204'),
+      '192.168.100.171', '129.203.198.205', '51004'
+    );
 
-      for (const peer of peers) {
-        mockAddJob.mockClear();
-        const tunnelId = new mongoose.Types.ObjectId();
-        const peerDevId = new mongoose.Types.ObjectId();
-        const peerIfcId = new mongoose.Types.ObjectId();
-        const peerIfc = makeWanIfc(peerIfcId, peer.ipv4, '116.147.67.118', peer.pubPort);
-        const peerDev = makeDeviceDoc(peerDevId, peer.machineId, peer.name, peerIfc);
+    const devicesById = new Map([
+      [x1Id.toString(), makeDeviceDoc(x1Id, 'x1-machine', 'x1', x1Ifc)],
+      [x2Id.toString(), makeDeviceDoc(x2Id, 'x2-machine', 'x2', x2Ifc)],
+      [x3Id.toString(), makeDeviceDoc(x3Id, 'x3-machine', 'x3', x3Ifc)],
+      [x4Id.toString(), makeDeviceDoc(x4Id, 'x4-machine', 'x4', x4Ifc)]
+    ]);
 
-        const beforeDoc = makeTunnelDoc({
-          tunnelId,
-          num: peer.num,
-          devA: peerDev,
-          ifcA: peerIfc,
-          devB: x4Dev,
-          ifcB: x4Ifc,
-          usePrivateEndpoints: false
-        });
-        const afterDoc = makeTunnelDoc({
-          tunnelId,
-          num: peer.num,
-          devA: peerDev,
-          ifcA: peerIfc,
-          devB: x4Dev,
-          ifcB: x4Ifc,
-          usePrivateEndpoints: true,
-          pendingTunnelModification: true
-        });
-
-        jest.spyOn(Tunnels, 'findOne').mockReturnValue(mockChainablePopulate(beforeDoc));
-        jest.spyOn(Tunnels, 'findOneAndUpdate').mockReturnValue(mockChainablePopulate(afterDoc));
-
-        const res = await httpRequest({
-          method: 'PUT',
-          urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-          body: { advancedOptions: { usePrivateEndpoints: true } }
-        });
-
-        expect(res.status).toBe(202);
-        expect(res.body.reprovisioned).toBe(true);
-        expect(res.body.ids).toHaveLength(2);
-        expect(res.body.tunnel.advancedOptions.usePrivateEndpoints).toBe(true);
-        expect(JSON.stringify(res.body)).not.toMatch(/tunnelKeys|deviceToken/);
-
-        expect(mockAddJob).toHaveBeenCalledTimes(2);
-        const peerJob = mockAddJob.mock.calls.find(c => c[0] === peer.machineId);
-        const x4Job = mockAddJob.mock.calls.find(c => c[0] === 'x4-machine');
-        expect(peerJob).toBeDefined();
-        expect(x4Job).toBeDefined();
-
-        const peerRequests = peerJob[3].tasks[0].params.requests;
-        const x4Requests = x4Job[3].tasks[0].params.requests;
-        expect(peerRequests.map(r => r.message)).toEqual(['remove-tunnel', 'add-tunnel']);
-        expect(x4Requests.map(r => r.message)).toEqual(['remove-tunnel', 'add-tunnel']);
-
-        const peerAdd = peerRequests[1].params;
-        const x4Add = x4Requests[1].params;
-        expect(peerAdd.dst).toBe('192.168.100.171');
-        expect(peerAdd.dstPort).toBe('4789');
-        expect(x4Add.dst).toBe(peer.ipv4);
-        expect(x4Add.dstPort).toBe('4789');
-        expect(x4Add.ipsec['local-sa']['integr-key']).toBe(meshKeys.key4);
-
-        expect(Tunnels.updateOne).toHaveBeenCalledWith(
-          { _id: tunnelId, org: orgId },
-          { $set: { pendingTunnelModification: false } }
-        );
+    const makeStoredTunnel = (num, devA, ifcA, devB, ifcB, usePrivateEndpoints = false) => ({
+      _id: new mongoose.Types.ObjectId(),
+      org: orgId,
+      num,
+      isActive: true,
+      isPending: false,
+      deviceAconf: true,
+      deviceBconf: true,
+      pendingTunnelModification: false,
+      encryptionMethod: 'psk',
+      tunnelKeys: {
+        key1: '1'.repeat(32),
+        key2: '2'.repeat(32),
+        key3: '3'.repeat(32),
+        key4: '4'.repeat(32)
+      },
+      deviceA: devA._id,
+      interfaceA: ifcA._id,
+      deviceB: devB._id,
+      interfaceB: ifcB._id,
+      peer: null,
+      pathlabel: null,
+      advancedOptions: {
+        mtu: '',
+        mssClamp: '',
+        ospfCost: '100',
+        ospfArea: '',
+        routing: 'ospf',
+        usePrivateEndpoints
       }
     });
 
-  it('disabling usePrivateEndpoints=false re-provisions both sides back to PublicIP/PublicPort',
-    async () => {
-      const tunnelId = new mongoose.Types.ObjectId();
-      const x4Ifc = makeWanIfc(x4IfcId, '192.168.100.171', '129.203.198.205', '51004');
-      const x1Ifc = makeWanIfc(
-        new mongoose.Types.ObjectId(), '192.168.100.155', '116.147.67.118', '51001'
+    const tX1X2 = makeStoredTunnel(1, devicesById.get(x1Id.toString()), x1Ifc,
+      devicesById.get(x2Id.toString()), x2Ifc, false);
+    const tX1X3 = makeStoredTunnel(2, devicesById.get(x1Id.toString()), x1Ifc,
+      devicesById.get(x3Id.toString()), x3Ifc, false);
+    const tX2X3 = makeStoredTunnel(3, devicesById.get(x2Id.toString()), x2Ifc,
+      devicesById.get(x3Id.toString()), x3Ifc, false);
+    const tX1X4 = makeStoredTunnel(4, devicesById.get(x1Id.toString()), x1Ifc,
+      devicesById.get(x4Id.toString()), x4Ifc, false);
+    const tX2X4 = makeStoredTunnel(5, devicesById.get(x2Id.toString()), x2Ifc,
+      devicesById.get(x4Id.toString()), x4Ifc, false);
+    const tX3X4 = makeStoredTunnel(6, devicesById.get(x3Id.toString()), x3Ifc,
+      devicesById.get(x4Id.toString()), x4Ifc, false);
+
+    const tunnelStore = [tX1X2, tX1X3, tX2X3, tX1X4, tX2X4, tX3X4];
+    let nextTunnelNum = 6;
+
+    const populateTunnel = (doc) => ({
+      ...doc,
+      org: makeOrgDoc(),
+      deviceA: devicesById.get(doc.deviceA.toString()).toObject(),
+      deviceB: doc.deviceB ? devicesById.get(doc.deviceB.toString()).toObject() : null
+    });
+
+    jest.spyOn(DevicesModel, 'find').mockImplementation(async (filter = {}) => {
+      const requested = filter._id?.$in ? new Set(filter._id.$in.map(String)) : null;
+      return Array.from(devicesById.values()).filter(
+        d => !requested || requested.has(d._id.toString())
       );
-      const x4Dev = makeDeviceDoc(x4DevId, 'x4-machine', 'x4', x4Ifc);
-      const x1Dev = makeDeviceDoc(new mongoose.Types.ObjectId(), 'x1-machine', 'x1', x1Ifc);
-
-      const beforeDoc = makeTunnelDoc({
-        tunnelId,
-        num: 11,
-        devA: x1Dev,
-        ifcA: x1Ifc,
-        devB: x4Dev,
-        ifcB: x4Ifc,
-        usePrivateEndpoints: true
-      });
-      const afterDoc = makeTunnelDoc({
-        tunnelId,
-        num: 11,
-        devA: x1Dev,
-        ifcA: x1Ifc,
-        devB: x4Dev,
-        ifcB: x4Ifc,
-        usePrivateEndpoints: false,
-        pendingTunnelModification: true
-      });
-
-      jest.spyOn(Tunnels, 'findOne').mockReturnValue(mockChainablePopulate(beforeDoc));
-      jest.spyOn(Tunnels, 'findOneAndUpdate').mockReturnValue(mockChainablePopulate(afterDoc));
-
-      const res = await httpRequest({
-        method: 'PUT',
-        urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-        body: { advancedOptions: { usePrivateEndpoints: false } }
-      });
-
-      expect(res.status).toBe(202);
-      expect(res.body.reprovisioned).toBe(true);
-      expect(mockAddJob).toHaveBeenCalledTimes(2);
-
-      const x1Job = mockAddJob.mock.calls.find(c => c[0] === 'x1-machine');
-      const x4Job = mockAddJob.mock.calls.find(c => c[0] === 'x4-machine');
-      const x1Add = x1Job[3].tasks[0].params.requests[1].params;
-      const x4Add = x4Job[3].tasks[0].params.requests[1].params;
-      expect(x1Add.dst).toBe('129.203.198.205');
-      expect(x1Add.dstPort).toBe('51004');
-      expect(x4Add.dst).toBe('116.147.67.118');
-      expect(x4Add.dstPort).toBe('51001');
     });
 
-  it('rejects peer tunnels (400), concurrent modifications (409), and missing tunnels (404)',
-    async () => {
-      const tunnelId = new mongoose.Types.ObjectId();
-      const x4Ifc = makeWanIfc(x4IfcId, '192.168.100.171', '129.203.198.205', '51004');
-      const x4Dev = makeDeviceDoc(x4DevId, 'x4-machine', 'x4', x4Ifc);
-
-      // 404 missing/cross-org
-      jest.spyOn(Tunnels, 'findOne').mockReturnValue(mockChainablePopulate(null));
-      const missingRes = await httpRequest({
-        method: 'PUT',
-        urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-        body: { advancedOptions: { usePrivateEndpoints: true } }
+    jest.spyOn(Tunnels, 'find').mockImplementation((query = {}) => {
+      const matches = tunnelStore.filter(t => {
+        if (query.isActive !== undefined && t.isActive !== query.isActive) return false;
+        if (query._id?.$in) {
+          const ids = new Set(query._id.$in.map(String));
+          if (!ids.has(t._id.toString())) return false;
+        }
+        if (query.$or) {
+          const matchOr = query.$or.some(cond => {
+            if (cond.deviceA?.$in) {
+              return cond.deviceA.$in.map(String).includes(t.deviceA.toString());
+            }
+            if (cond.deviceB?.$in && t.deviceB) {
+              return cond.deviceB.$in.map(String).includes(t.deviceB.toString());
+            }
+            return false;
+          });
+          if (!matchOr) return false;
+        }
+        return true;
       });
-      expect(missingRes.status).toBe(404);
-
-      // 400 peer tunnel
-      const peerTunnel = makeTunnelDoc({
-        tunnelId,
-        num: 15,
-        devA: x4Dev,
-        ifcA: x4Ifc,
-        devB: null,
-        ifcB: null,
-        peer: new mongoose.Types.ObjectId()
-      });
-      jest.spyOn(Tunnels, 'findOne').mockReturnValue(mockChainablePopulate(peerTunnel));
-      const peerRes = await httpRequest({
-        method: 'PUT',
-        urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-        body: { advancedOptions: { usePrivateEndpoints: true } }
-      });
-      expect(peerRes.status).toBe(400);
-
-      // 409 concurrent modification in progress
-      const x1Ifc = makeWanIfc(
-        new mongoose.Types.ObjectId(), '192.168.100.155', '116.147.67.118', '51001'
-      );
-      const x1Dev = makeDeviceDoc(new mongoose.Types.ObjectId(), 'x1-machine', 'x1', x1Ifc);
-      const busyTunnel = makeTunnelDoc({
-        tunnelId,
-        num: 16,
-        devA: x1Dev,
-        ifcA: x1Ifc,
-        devB: x4Dev,
-        ifcB: x4Ifc,
-        pendingTunnelModification: true
-      });
-      jest.spyOn(Tunnels, 'findOne').mockReturnValue(mockChainablePopulate(busyTunnel));
-      const busyRes = await httpRequest({
-        method: 'PUT',
-        urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-        body: { advancedOptions: { usePrivateEndpoints: true } }
-      });
-      expect(busyRes.status).toBe(409);
-
-      expect(mockAddJob).not.toHaveBeenCalled();
+      return chainableResult(matches.map(populateTunnel));
     });
 
-  it('service-level defense-in-depth rejects invalid extra keys when called directly',
-    async () => {
-      const resNested = await TunnelsService.tunnelsIdPUT(
-        {
-          tunnelId: new mongoose.Types.ObjectId().toString(),
-          org: orgId.toString(),
-          advancedOptions: { usePrivateEndpoints: true, routing: 'bgp' }
-        },
-        { user: currentUser, server: 'https://manage.miwide.com' },
-        {}
-      );
-      expect(resNested.code).toBe(400);
-
-      const resTopLevel = await TunnelsService.tunnelsIdPUT(
-        {
-          tunnelId: new mongoose.Types.ObjectId().toString(),
-          org: orgId.toString(),
-          advancedOptions: { usePrivateEndpoints: true },
-          encryptionMethod: 'none'
-        },
-        { user: currentUser, server: 'https://manage.miwide.com' },
-        {}
-      );
-      expect(resTopLevel.code).toBe(400);
-      expect(mockAddJob).not.toHaveBeenCalled();
+    jest.spyOn(Tunnels, 'bulkWrite').mockImplementation(async (ops) => {
+      for (const op of ops) {
+        if (op.updateOne) {
+          const targetId = op.updateOne.filter._id.toString();
+          const row = tunnelStore.find(t => t._id.toString() === targetId);
+          if (row) Object.assign(row, op.updateOne.update);
+        }
+      }
+      return { acknowledged: true };
     });
 
-  it('handles idempotent no-op and pending tunnels without queuing device jobs', async () => {
-    const tunnelId = new mongoose.Types.ObjectId();
-    const x4Ifc = makeWanIfc(x4IfcId, '192.168.100.171', '129.203.198.205', '51004');
-    const x1Ifc = makeWanIfc(
-      new mongoose.Types.ObjectId(), '192.168.100.155', '116.147.67.118', '51001'
-    );
-    const x4Dev = makeDeviceDoc(x4DevId, 'x4-machine', 'x4', x4Ifc);
-    const x1Dev = makeDeviceDoc(new mongoose.Types.ObjectId(), 'x1-machine', 'x1', x1Ifc);
+    jest.spyOn(Tunnels, 'findOneAndUpdate').mockImplementation((query, update) => {
+      // Reuse inactive tunnel slot
+      if (query.isActive === false) {
+        const inactive = tunnelStore.find(t => t.isActive === false);
+        if (!inactive) return chainableResult(null);
+        Object.assign(inactive, update);
+        return chainableResult(inactive);
+      }
+      // Upsert by org + num
+      if (query.num !== undefined) {
+        let row = tunnelStore.find(t => t.num === query.num);
+        if (!row) {
+          row = { _id: new mongoose.Types.ObjectId(), org: orgId, num: query.num };
+          tunnelStore.push(row);
+        }
+        Object.assign(row, update);
+        return chainableResult(populateTunnel(row));
+      }
+      return chainableResult(null);
+    });
 
-    // Idempotent no-op (already true)
-    const alreadyEnabled = makeTunnelDoc({
-      tunnelId,
-      num: 11,
-      devA: x1Dev,
-      ifcA: x1Ifc,
-      devB: x4Dev,
-      ifcB: x4Ifc,
-      usePrivateEndpoints: true
+    jest.spyOn(TunnelIDs, 'findOneAndUpdate').mockImplementation(async () => {
+      nextTunnelNum += 1;
+      return { nextAvailID: nextTunnelNum };
     });
-    jest.spyOn(Tunnels, 'findOne').mockReturnValue(mockChainablePopulate(alreadyEnabled));
-    const updateSpy = jest.spyOn(Tunnels, 'findOneAndUpdate');
 
-    const noopRes = await httpRequest({
-      method: 'PUT',
-      urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-      body: { advancedOptions: { usePrivateEndpoints: true } }
+    // Step 1: Targeted delete of ONLY canary pair X1<->X4
+    const delRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'deltunnels',
+        tunnels: { [tX1X4._id.toString()]: true }
+      }
     });
-    expect(noopRes.status).toBe(200);
-    expect(noopRes.body.reprovisioned).toBe(false);
-    expect(noopRes.body.ids).toEqual([]);
-    expect(updateSpy).not.toHaveBeenCalled();
-    expect(mockAddJob).not.toHaveBeenCalled();
+    expect(delRes.status).toBe(202);
+    expect(delRes.body.ids).toHaveLength(2);
+    expect(delRes.headers.location).toContain('/api/jobs?');
+    expect(tX1X4.isActive).toBe(false);
+    // X1-X3 mesh and remaining X4 pairs are untouched
+    expect(tX1X2.isActive).toBe(true);
+    expect(tX1X3.isActive).toBe(true);
+    expect(tX2X3.isActive).toBe(true);
+    expect(tX2X4.isActive).toBe(true);
+    expect(tX3X4.isActive).toBe(true);
 
-    // Pending tunnel persists flag without queuing device jobs
-    const pendingBefore = makeTunnelDoc({
-      tunnelId,
-      num: 11,
-      devA: x1Dev,
-      ifcA: x1Ifc,
-      devB: x4Dev,
-      ifcB: x4Ifc,
-      usePrivateEndpoints: false,
-      isPending: true
-    });
-    const pendingAfter = makeTunnelDoc({
-      tunnelId,
-      num: 11,
-      devA: x1Dev,
-      ifcA: x1Ifc,
-      devB: x4Dev,
-      ifcB: x4Ifc,
-      usePrivateEndpoints: true,
-      isPending: true
-    });
-    Tunnels.findOne.mockReturnValue(mockChainablePopulate(pendingBefore));
-    updateSpy.mockReturnValue(mockChainablePopulate(pendingAfter));
+    expect(mockAddJob).toHaveBeenCalledTimes(2);
+    const delTargets = mockAddJob.mock.calls.map(c => c[0]).sort();
+    expect(delTargets).toEqual(['x1-machine', 'x4-machine']);
+    for (const call of mockAddJob.mock.calls) {
+      expect(call[3].tasks).toEqual([{
+        entity: 'agent',
+        message: 'remove-tunnel',
+        params: { 'tunnel-id': 4 }
+      }]);
+    }
 
-    const pendingRes = await httpRequest({
-      method: 'PUT',
-      urlPath: `/api/tunnels/${tunnelId.toString()}?org=${orgId.toString()}`,
-      body: { advancedOptions: { usePrivateEndpoints: true } }
+    // Step 2: Targeted recreate of ONLY canary pair X1<->X4 with usePrivateEndpoints=true
+    mockAddJob.mockClear();
+    const createPrivateRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'tunnels',
+        devices: { [x1Id.toString()]: true, [x4Id.toString()]: true },
+        meta: {
+          tunnelType: 'site-to-site',
+          pathLabels: [],
+          topology: 'fullMesh',
+          advancedOptions: {
+            routing: 'ospf',
+            usePrivateEndpoints: true
+          }
+        }
+      }
     });
-    expect(pendingRes.status).toBe(200);
-    expect(pendingRes.body.reprovisioned).toBe(false);
-    expect(pendingRes.body.tunnel.advancedOptions.usePrivateEndpoints).toBe(true);
-    expect(mockAddJob).not.toHaveBeenCalled();
+    expect(createPrivateRes.status).toBe(202);
+    expect(createPrivateRes.body.ids).toHaveLength(2);
+    expect(createPrivateRes.headers.location).toContain('/api/jobs?');
+    expect(tX1X4.isActive).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(true);
+
+    expect(mockAddJob).toHaveBeenCalledTimes(2);
+    const x1PrivateJob = mockAddJob.mock.calls.find(c => c[0] === 'x1-machine');
+    const x4PrivateJob = mockAddJob.mock.calls.find(c => c[0] === 'x4-machine');
+    expect(x1PrivateJob).toBeDefined();
+    expect(x4PrivateJob).toBeDefined();
+
+    const x1PrivateAdd = x1PrivateJob[3].tasks.find(t => t.message === 'add-tunnel').params;
+    const x4PrivateAdd = x4PrivateJob[3].tasks.find(t => t.message === 'add-tunnel').params;
+    expect(x1PrivateAdd.src).toBe('192.168.100.155');
+    expect(x1PrivateAdd.dst).toBe('192.168.100.171');
+    expect(x1PrivateAdd.dstPort).toBe('4789');
+    expect(x4PrivateAdd.src).toBe('192.168.100.171');
+    expect(x4PrivateAdd.dst).toBe('192.168.100.155');
+    expect(x4PrivateAdd.dstPort).toBe('4789');
+
+    // X1-X3 mesh and X2/X3 remained completely untouched
+    expect(mockAddJob.mock.calls.some(
+      c => c[0] === 'x2-machine' || c[0] === 'x3-machine'
+    )).toBe(false);
+    expect(tX1X2.isActive).toBe(true);
+    expect(tX1X2.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X3.isActive).toBe(true);
+    expect(tX1X3.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX2X3.isActive).toBe(true);
+    expect(tX2X3.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    // Step 3: Rollback canary X1<->X4 via targeted delete + recreate with flag omitted
+    mockAddJob.mockClear();
+    const delRollbackRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'deltunnels',
+        tunnels: { [tX1X4._id.toString()]: true }
+      }
+    });
+    expect(delRollbackRes.status).toBe(202);
+    mockAddJob.mockClear();
+
+    const createPublicRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'tunnels',
+        devices: { [x1Id.toString()]: true, [x4Id.toString()]: true },
+        meta: {
+          tunnelType: 'site-to-site',
+          pathLabels: [],
+          topology: 'fullMesh',
+          advancedOptions: { routing: 'ospf' }
+        }
+      }
+    });
+    expect(createPublicRes.status).toBe(202);
+    // Explicitly cleared on reused slot (fail-closed)
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    const x1PublicAdd = mockAddJob.mock.calls
+      .find(c => c[0] === 'x1-machine')[3].tasks
+      .find(t => t.message === 'add-tunnel').params;
+    const x4PublicAdd = mockAddJob.mock.calls
+      .find(c => c[0] === 'x4-machine')[3].tasks
+      .find(t => t.message === 'add-tunnel').params;
+    expect(x1PublicAdd.dst).toBe('129.203.198.205');
+    expect(x1PublicAdd.dstPort).toBe('51004');
+    expect(x4PublicAdd.dst).toBe('116.147.67.118');
+    expect(x4PublicAdd.dstPort).toBe('51001');
+
+    // Step 4: Verify X1<->X2 (same PublicIP) still uses private IPs + vxlanPort with default flag
+    mockAddJob.mockClear();
+    const delX1X2Res = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'deltunnels',
+        tunnels: { [tX1X2._id.toString()]: true }
+      }
+    });
+    expect(delX1X2Res.status).toBe(202);
+    mockAddJob.mockClear();
+
+    const recreateX1X2Res = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'tunnels',
+        devices: { [x1Id.toString()]: true, [x2Id.toString()]: true },
+        meta: {
+          tunnelType: 'site-to-site',
+          pathLabels: [],
+          topology: 'fullMesh',
+          advancedOptions: { routing: 'ospf' }
+        }
+      }
+    });
+    expect(recreateX1X2Res.status).toBe(202);
+    expect(tX1X2.advancedOptions.usePrivateEndpoints).toBe(false);
+    const x1MeshAdd = mockAddJob.mock.calls
+      .find(c => c[0] === 'x1-machine')[3].tasks
+      .find(t => t.message === 'add-tunnel').params;
+    const x2MeshAdd = mockAddJob.mock.calls
+      .find(c => c[0] === 'x2-machine')[3].tasks
+      .find(t => t.message === 'add-tunnel').params;
+    expect(x1MeshAdd.dst).toBe('192.168.100.113');
+    expect(x1MeshAdd.dstPort).toBe('4789');
+    expect(x2MeshAdd.dst).toBe('192.168.100.155');
+    expect(x2MeshAdd.dstPort).toBe('4789');
   });
 });

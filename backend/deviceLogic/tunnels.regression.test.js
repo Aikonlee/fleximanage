@@ -151,3 +151,173 @@ describe('tunnel deletion organization lookup', () => {
     expect(tunnelsModel.bulkWrite).not.toHaveBeenCalled();
   });
 });
+
+describe('tunnel destination selection (fail-closed same-LAN opt-in)', () => {
+  const meshKeys = {
+    key1: '1'.repeat(32),
+    key2: '2'.repeat(32),
+    key3: '3'.repeat(32),
+    key4: '4'.repeat(32)
+  };
+
+  const makeWan = (ipv4, publicIp, overrides = {}) => ({
+    devId: 'pci:00:03.0',
+    IPv4: ipv4,
+    IPv4Mask: '24',
+    gateway: '192.168.100.1',
+    PublicIP: publicIp,
+    PublicPort: '51478',
+    useFixedPublicPort: false,
+    ...overrides
+  });
+
+  const makePairTunnel = (ifcA, ifcB, advancedOptions = {}) => ({
+    num: 10,
+    deviceA: { versions: { agent: '6.6.0' } },
+    deviceB: { versions: { agent: '6.6.0' } },
+    interfaceA: ifcA,
+    interfaceB: ifcB,
+    encryptionMethod: 'psk',
+    tunnelKeys: { ...meshKeys },
+    advancedOptions
+  });
+
+  it('preserves private-IP selection for working X1-X3 mesh sharing one PublicIP', async () => {
+    const x1 = makeWan('192.168.100.155', '116.147.67.118');
+    const x2 = makeWan('192.168.100.113', '116.147.67.118');
+    const [[taskA], [taskB]] = await prepareTunnelAddJob(makePairTunnel(x1, x2), org, false, true);
+
+    expect(taskA.params.dst).toBe('192.168.100.113');
+    expect(taskB.params.dst).toBe('192.168.100.155');
+    expect(taskA.params.dstPort).toBe(4789);
+    expect(taskB.params.dstPort).toBe(4789);
+    expect(taskA.params.ipsec['local-sa']['integr-key']).toBe(meshKeys.key2);
+    expect(taskB.params.ipsec['local-sa']['integr-key']).toBe(meshKeys.key4);
+  });
+
+  it('fails closed to PublicIP by default for overlapping RFC1918 WANs', async () => {
+    const siteA = makeWan('192.168.100.155', '116.147.67.118');
+    const siteB = makeWan('192.168.100.171', '129.203.198.205');
+    const [[taskA], [taskB]] = await prepareTunnelAddJob(
+      makePairTunnel(siteA, siteB),
+      org,
+      false,
+      true
+    );
+
+    expect(taskA.params.dst).toBe('129.203.198.205');
+    expect(taskB.params.dst).toBe('116.147.67.118');
+    expect(taskA.params.dstPort).toBe('51478');
+    expect(taskB.params.dstPort).toBe('51478');
+  });
+
+  it('selects individual private peer IPs and org vxlanPort for X4<->X1/X2/X3 with org CIDR opt-in',
+    async () => {
+      const optInOrg = { ...org, directLanTunnelSubnets: ['192.168.100.0/24'] };
+      const x4 = makeWan('192.168.100.171', '129.203.198.205');
+      const peers = [
+        makeWan('192.168.100.155', '116.147.67.118'),
+        makeWan('192.168.100.113', '116.147.67.118'),
+        makeWan('192.168.100.175', '116.147.67.118')
+      ];
+
+      const x4Destinations = [];
+      for (const peerWan of peers) {
+        const [[taskPeer], [taskX4]] = await prepareTunnelAddJob(
+          makePairTunnel(peerWan, x4),
+          optInOrg,
+          false,
+          true
+        );
+        expect(taskPeer.params.dst).toBe('192.168.100.171');
+        expect(taskPeer.params.dstPort).toBe(4789);
+        expect(taskX4.params.dst).toBe(peerWan.IPv4);
+        expect(taskX4.params.dstPort).toBe(4789);
+        expect(taskX4.params.ipsec['local-sa']['crypto-key']).toBe(meshKeys.key3);
+        expect(taskX4.params.ipsec['local-sa']['integr-key']).toBe(meshKeys.key4);
+        x4Destinations.push(taskX4.params.dst);
+      }
+
+      expect(x4Destinations).toEqual([
+        '192.168.100.155',
+        '192.168.100.113',
+        '192.168.100.175'
+      ]);
+    });
+
+  it('keeps non-listed RFC1918 subnets on PublicIP even when another subnet is opted in',
+    async () => {
+      const optInOrg = { ...org, directLanTunnelSubnets: ['192.168.100.0/24'] };
+      const branchA = makeWan('192.168.1.10', '198.51.100.10', { gateway: '192.168.1.1' });
+      const branchB = makeWan('192.168.1.20', '203.0.113.20', { gateway: '192.168.1.1' });
+      const [[taskA], [taskB]] = await prepareTunnelAddJob(
+        makePairTunnel(branchA, branchB),
+        optInOrg,
+        false,
+        true
+      );
+
+      expect(taskA.params.dst).toBe('203.0.113.20');
+      expect(taskB.params.dst).toBe('198.51.100.10');
+    });
+
+  it('supports explicit per-tunnel pair opt-in without enabling other pairs', async () => {
+    const x1 = makeWan('192.168.100.155', '116.147.67.118');
+    const x4 = makeWan('192.168.100.171', '129.203.198.205');
+    const remote = makeWan('192.168.100.199', '203.0.113.99');
+
+    const [[taskX1], [taskX4]] = await prepareTunnelAddJob(
+      makePairTunnel(x1, x4, { usePrivateEndpoints: true }),
+      org,
+      false,
+      true
+    );
+    expect(taskX1.params.dst).toBe('192.168.100.171');
+    expect(taskX4.params.dst).toBe('192.168.100.155');
+    expect(taskX1.params.dstPort).toBe(4789);
+    expect(taskX4.params.dstPort).toBe(4789);
+
+    const [[taskX1Remote], [taskRemote]] = await prepareTunnelAddJob(
+      makePairTunnel(x1, remote, { usePrivateEndpoints: false }),
+      org,
+      false,
+      true
+    );
+    expect(taskX1Remote.params.dst).toBe('203.0.113.99');
+    expect(taskRemote.params.dst).toBe('116.147.67.118');
+  });
+
+  it('fails closed even when opted in if gateways, masks, subnets, or host IPs do not match',
+    async () => {
+      const optInOrg = { ...org, directLanTunnelSubnets: ['192.168.100.0/24'] };
+      const cases = [
+        [
+          makeWan('192.168.100.155', '116.147.67.118', { gateway: '192.168.100.1' }),
+          makeWan('192.168.100.171', '129.203.198.205', { gateway: '192.168.100.254' })
+        ],
+        [
+          makeWan('192.168.100.155', '116.147.67.118', { gateway: '' }),
+          makeWan('192.168.100.171', '129.203.198.205', { gateway: '' })
+        ],
+        [
+          makeWan('192.168.100.155', '116.147.67.118', { IPv4Mask: '24' }),
+          makeWan('192.168.100.171', '129.203.198.205', { IPv4Mask: '25' })
+        ],
+        [
+          makeWan('192.168.100.155', '116.147.67.118'),
+          makeWan('192.168.100.155', '129.203.198.205')
+        ]
+      ];
+
+      for (const [ifcA, ifcB] of cases) {
+        const [[taskA], [taskB]] = await prepareTunnelAddJob(
+          makePairTunnel(ifcA, ifcB, { usePrivateEndpoints: true }),
+          optInOrg,
+          false,
+          true
+        );
+        expect(taskA.params.dst).toBe('129.203.198.205');
+        expect(taskB.params.dst).toBe('116.147.67.118');
+      }
+    });
+});

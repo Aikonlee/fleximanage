@@ -80,6 +80,17 @@ const OrgSchema = new Schema({
       validator: validators.validateTunnelRangeIP,
       message: 'tunnelRange must be a valid IP address'
     }
+  },
+  // Explicit opt-in allowlist of canonical private IPv4 CIDRs (e.g. '192.168.100.0/24')
+  // where devices sharing the exact same subnet and gateway may build direct private-IP
+  // tunnels even when reporting different PublicIPs. Empty by default (fail-closed).
+  directLanTunnelSubnets: {
+    type: [String],
+    default: [],
+    validate: {
+      validator: validators.validateDirectLanTunnelSubnets,
+      message: 'directLanTunnelSubnets must contain valid canonical private IPv4 CIDRs'
+    }
   }
 });
 

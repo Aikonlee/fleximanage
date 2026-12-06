@@ -78,6 +78,12 @@ const tunnelAdvancedOptionsSchema = new Schema({
     type: String,
     enum: ['ospf', 'bgp'],
     default: 'ospf'
+  },
+  // Explicit per-tunnel opt-in allowing direct private IPv4 endpoints when both
+  // peers share the exact same private subnet and gateway despite differing PublicIPs.
+  usePrivateEndpoints: {
+    type: Boolean,
+    default: false
   }
 });
 

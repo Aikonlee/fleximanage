@@ -11081,6 +11081,10 @@ components:
           type: string
         tunnelRange:
           type: string
+        directLanTunnelSubnets:
+          type: array
+          items:
+            type: string
       type: object
     Organization:
       example:
@@ -11115,6 +11119,10 @@ components:
           type: string
         tunnelRange: 
           type: string
+        directLanTunnelSubnets:
+          type: array
+          items:
+            type: string
       type: object
     OrganizationSummary:
       example:

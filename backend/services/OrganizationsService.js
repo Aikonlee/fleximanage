@@ -63,14 +63,20 @@ const { validateOverlappingSubnets } = require('../deviceLogic/validators');
 const { checkOverlapping } = require('../utils/networks');
 const ObjectId = require('mongoose').Types.ObjectId;
 
-// Metadata an organization member may edit. account, group, tunnelRange, and
-// vxlanPort stay off this list and require account or group modify rights.
+// Metadata an organization member may edit. account, group, tunnelRange,
+// vxlanPort, and directLanTunnelSubnets stay off this list and require account
+// or group modify rights.
 const ORG_METADATA_FIELDS = ['name', 'description', 'encryptionMethod'];
 
 const sameValue = (left, right) => {
   if (left === right) return true;
   if (left === null || left === undefined || right === null || right === undefined) {
     return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, idx) => value === right[idx]);
   }
   return String(left) === String(right);
 };
@@ -124,7 +130,8 @@ class OrganizationsService {
       'group',
       'encryptionMethod',
       'vxlanPort',
-      'tunnelRange'
+      'tunnelRange',
+      'directLanTunnelSubnets'
     ]);
     retOrg._id = retOrg._id.toString();
     retOrg.account = retOrg.account.toString();
@@ -387,8 +394,9 @@ class OrganizationsService {
       const wantsGroup = changed('group');
       const wantsTunnel = changed('tunnelRange');
       const wantsVxlan = changed('vxlanPort');
+      const wantsDirectLanSubnets = changed('directLanTunnelSubnets');
 
-      if (wantsAccount || wantsGroup || wantsTunnel || wantsVxlan) {
+      if (wantsAccount || wantsGroup || wantsTunnel || wantsVxlan || wantsDirectLanSubnets) {
         let accountModify = null;
         const hasAccountModify = async () => {
           if (accountModify !== null) return accountModify;
@@ -414,11 +422,12 @@ class OrganizationsService {
         };
         const accountOk = await hasAccountModify();
         if (wantsAccount && accountOk) org.account = body.account;
-        if (wantsTunnel || wantsVxlan) {
+        if (wantsTunnel || wantsVxlan || wantsDirectLanSubnets) {
           const groupOk = accountOk || await hasGroupModify(origGroup);
           if (groupOk) {
             if (wantsTunnel) org.tunnelRange = body.tunnelRange;
             if (wantsVxlan) org.vxlanPort = body.vxlanPort;
+            if (wantsDirectLanSubnets) org.directLanTunnelSubnets = body.directLanTunnelSubnets;
           }
         }
         if (wantsGroup) {

@@ -24,6 +24,7 @@ const {
   prepareTunnelAddJob,
   prepareTunnelRemoveJob
 } = require('../deviceLogic/tunnels');
+const { shouldUsePrivateTunnelIps } = require('./tunnelEndpointSelection');
 const { validateModifyDeviceMsg, validateDhcpConfig } = require('./validators');
 const tunnelsModel = require('../models/tunnels');
 const { devices } = require('../models/devices');
@@ -719,32 +720,37 @@ const queueModifyDeviceJob = async (
           modifiedIfc.useFixedPublicPort !== origIfc.useFixedPublicPort
         );
       };
+      const endpointSelectionOptions = {
+        org: tunnelOrg,
+        advancedOptions
+      };
+      const origIsLocal = peer
+        ? false
+        : shouldUsePrivateTunnelIps(origIfcA, origIfcB, endpointSelectionOptions);
+      const nextIfcA = isObject(modifiedIfcA) ? modifiedIfcA : origIfcA;
+      const nextIfcB = isObject(modifiedIfcB) ? modifiedIfcB : origIfcB;
+      const nextIsLocal = peer
+        ? false
+        : shouldUsePrivateTunnelIps(nextIfcA, nextIfcB, endpointSelectionOptions);
+      const endpointModeChanged = !peer && origIsLocal !== nextIsLocal;
+
       const ifcAModified = tunnelParametersModified(origIfcA, modifiedIfcA);
       const ifcBModified = peer ? false : tunnelParametersModified(origIfcB, modifiedIfcB);
 
-      if (!ifcAModified && !ifcBModified) {
+      if (!ifcAModified && !ifcBModified && !endpointModeChanged) {
         checkIfModifyTunnelRequired(tunnel, origIfcA, origIfcB, modifiedIfcA, modifiedIfcB);
         continue;
       }
 
       // no need to recreate the tunnel with local direct connection
-      const isLocal = (ifcA, ifcB) => {
-        return !ifcA.PublicIP || !ifcB.PublicIP ||
-          ifcA.PublicIP === ifcB.PublicIP;
-      };
       const skipLocal = peer
         ? false
-        : (
-            isObject(modifiedIfcA) &&
-          modifiedIfcA.addr === `${origIfcA.IPv4}/${origIfcA.IPv4Mask}` &&
-          isLocal(modifiedIfcA, origIfcB) &&
-          isLocal(origIfcA, origIfcB)) ||
-          (
-            isObject(modifiedIfcB) &&
-            modifiedIfcB.addr === `${origIfcB.IPv4}/${origIfcB.IPv4Mask}` &&
-            isLocal(modifiedIfcB, origIfcA) &&
-            isLocal(origIfcB, origIfcA)
-          );
+        : origIsLocal &&
+          nextIsLocal &&
+          (!isObject(modifiedIfcA) ||
+            modifiedIfcA.addr === `${origIfcA.IPv4}/${origIfcA.IPv4Mask}`) &&
+          (!isObject(modifiedIfcB) ||
+            modifiedIfcB.addr === `${origIfcB.IPv4}/${origIfcB.IPv4Mask}`);
 
       if (skipLocal) {
         checkIfModifyTunnelRequired(tunnel, origIfcA, origIfcB, modifiedIfcA, modifiedIfcB);

@@ -48,6 +48,7 @@ const { transformBGP } = require('./jobParameters');
 const organizations = require('../models/organizations');
 const notificationsMgr = require('../notifications/notifications')();
 const { validateOSPFArea } = require('../models/validators');
+const { shouldUsePrivateTunnelIps } = require('./tunnelEndpointSelection');
 
 const intersectIfcLabels = (ifcLabelsA, ifcLabelsB) => {
   const intersection = [];
@@ -624,7 +625,9 @@ const applyTunnelAdd = async (devices, user, data) => {
   }
   // If ospfCost is not defined, use the default cost
   advancedOptions.ospfCost = Number(advancedOptions.ospfCost || defaultTunnelOspfCost);
-  const { mtu, mssClamp, ospfCost, ospfArea, routing } = advancedOptions || {};
+  const {
+    mtu, mssClamp, ospfCost, ospfArea, routing, usePrivateEndpoints
+  } = advancedOptions || {};
 
   if (mtu !== undefined && mtu !== '' && (isNaN(mtu) || mtu < 500 || mtu > 1500)) {
     logger.error('Wrong MTU value when creating tunnels', { params: { mtu } });
@@ -644,6 +647,12 @@ const applyTunnelAdd = async (devices, user, data) => {
   if (ospfArea && !validateOSPFArea(ospfArea)) {
     logger.error('Wrong OSPF area when creating tunnels', { params: { ospfArea } });
     throw new Error('OSPF area must be a valid area');
+  }
+
+  if (usePrivateEndpoints !== undefined && typeof usePrivateEndpoints !== 'boolean') {
+    logger.error('Wrong usePrivateEndpoints value when creating tunnels',
+      { params: { usePrivateEndpoints } });
+    throw new Error('usePrivateEndpoints must be a boolean');
   }
 
   if (topology !== 'hubAndSpoke' && topology !== 'fullMesh') {
@@ -1359,7 +1368,9 @@ const addTunnel = async (
   const tunnelKeys = encryptionMethod === 'psk' ? generateRandomKeys() : null;
 
   // Advanced tunnel options
-  const { mtu, mssClamp, ospfCost, ospfArea, routing } = advancedOptions || {};
+  const {
+    mtu, mssClamp, ospfCost, ospfArea, routing, usePrivateEndpoints
+  } = advancedOptions || {};
 
   // check if need to create the tunnel as pending
   let isPending = false;
@@ -1406,7 +1417,14 @@ const addTunnel = async (
       pendingReason: pendingReason,
       encryptionMethod,
       tunnelKeys,
-      advancedOptions: { mtu, mssClamp, ospfCost, ospfArea, routing },
+      advancedOptions: {
+        mtu,
+        mssClamp,
+        ospfCost,
+        ospfArea,
+        routing,
+        ...(usePrivateEndpoints !== undefined ? { usePrivateEndpoints } : {})
+      },
       peer: peer ? peer._id : null,
       notificationsSettings: notificationsSettings
     },
@@ -1973,19 +1991,16 @@ const isDevSupportsVxlanPort = (majorVer, minorVer) => {
 };
 
 const populateTunnelDestinations = (
-  paramsA, paramsB, ifcA, ifcB, isDevASupportsVxlanPort, isDevBSupportsVxlanPort, orgSourcePort
+  paramsA,
+  paramsB,
+  ifcA,
+  ifcB,
+  isDevASupportsVxlanPort,
+  isDevBSupportsVxlanPort,
+  orgSourcePort,
+  endpointSelectionOptions = {}
 ) => {
-  let usePrivateIps = false;
-
-  if (!ifcA.PublicIP || !ifcB.PublicIP) {
-    usePrivateIps = true;
-  }
-
-  // if both interfaces have the same public IP,
-  // it means that they can use their private IPs as destinations
-  if (ifcA.PublicIP === ifcB.PublicIP) {
-    usePrivateIps = true;
-  }
+  const usePrivateIps = shouldUsePrivateTunnelIps(ifcA, ifcB, endpointSelectionOptions);
 
   // populate destination ips
   paramsA.dst = usePrivateIps ? ifcB.IPv4 : ifcB.PublicIP;
@@ -2109,7 +2124,8 @@ const prepareTunnelParams = (
       deviceBIntf,
       isDevASupportsVxlanPort,
       isDevBSupportsVxlanPort,
-      orgSourcePort
+      orgSourcePort,
+      { org, advancedOptions }
     );
 
     paramsDeviceA['loopback-iface'] = {

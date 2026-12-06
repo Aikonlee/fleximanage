@@ -94,6 +94,105 @@ const notificationsSchema = new Schema(
   }
 );
 
+const endpointReprovisionSideSchema = new Schema({
+  _id: false,
+  machineId: {
+    type: String,
+    default: ''
+  },
+  jobId: {
+    type: String,
+    default: null
+  },
+  status: {
+    type: String,
+    enum: [
+      'pending',
+      'queued',
+      'completed',
+      'failed',
+      'removed',
+      'enqueue_failed',
+      'enqueue_uncertain',
+      'not_queued',
+      'not_required'
+    ],
+    default: 'pending'
+  },
+  error: {
+    type: String,
+    default: ''
+  },
+  updatedAt: {
+    type: Date,
+    default: null
+  }
+});
+
+const endpointReprovisionSchema = new Schema({
+  _id: false,
+  operationId: {
+    type: String,
+    required: true
+  },
+  action: {
+    type: String,
+    enum: ['reprovision', 'rollback'],
+    required: true
+  },
+  state: {
+    type: String,
+    enum: [
+      'preparing',
+      'queued',
+      'partial_queue_failed',
+      'failed',
+      'completed',
+      'rollback_preparing',
+      'rollback_queued',
+      'rollback_failed',
+      'rolled_back'
+    ],
+    required: true
+  },
+  previousUsePrivateEndpoints: {
+    type: Boolean,
+    required: true
+  },
+  targetUsePrivateEndpoints: {
+    type: Boolean,
+    required: true
+  },
+  requestedBy: {
+    type: String,
+    default: ''
+  },
+  startedAt: {
+    type: Date,
+    default: null
+  },
+  updatedAt: {
+    type: Date,
+    default: null
+  },
+  completedAt: {
+    type: Date,
+    default: null
+  },
+  lastError: {
+    type: String,
+    default: ''
+  },
+  deviceA: {
+    type: endpointReprovisionSideSchema,
+    default: null
+  },
+  deviceB: {
+    type: endpointReprovisionSideSchema,
+    default: null
+  }
+});
+
 /**
  * Tunnels Database Schema
  */
@@ -160,6 +259,11 @@ const tunnelSchema = new Schema({
   pendingTunnelModification: {
     type: Boolean,
     default: false
+  },
+  // Durable state machine for single-tunnel in-place endpoint reprovision/rollback
+  endpointReprovision: {
+    type: endpointReprovisionSchema,
+    default: null
   },
   // Tunnel status
   status: {

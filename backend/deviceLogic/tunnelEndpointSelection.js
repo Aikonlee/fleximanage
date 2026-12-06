@@ -164,13 +164,14 @@ const getSameReachableLanSubnet = (ifcA, ifcB) => {
  *   opt-in (advancedOptions.usePrivateEndpoints === true) AND strict same-LAN
  *   private subnet/gateway verification.
  *
- * Operational rollout (one-pair canary via existing manager dispatcher):
- * - Do not mutate endpoint mode in place across two independent device queues.
- * - Use authorized POST /api/devices/apply with method "deltunnels" targeting only
- *   the single canary tunnel ID, then POST /api/devices/apply with method "tunnels"
- *   targeting only that device pair and validated
- *   meta.advancedOptions.usePrivateEndpoints: true (leaving unrelated mesh tunnels
- *   such as X1-X3 untouched).
+ * Operational rollout (one-pair canary via in-place endpoint reprovision state machine):
+ * - Use authorized POST /api/tunnels/{tunnelId}/endpoint-reprovision with an explicit
+ *   target guard (num, deviceA, deviceB, interfaceA, interfaceB) and
+ *   usePrivateEndpoints: true to reprovision ONLY that single tunnel in place while
+ *   preserving its original _id, num, device order, interface IDs, PSK keys, and all
+ *   other tunnels.
+ * - Inspect durable and live queue state via GET /api/tunnels/{tunnelId}/endpoint-reprovision,
+ *   and revert via POST /api/tunnels/{tunnelId}/endpoint-reprovision/rollback.
  *
  * @param {object} ifcA
  * @param {object} ifcB

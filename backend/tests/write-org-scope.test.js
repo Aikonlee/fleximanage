@@ -175,3 +175,52 @@ test('devicesApplyPOST requests modify scope and rejects with no orgs', async ()
     code: 403
   }));
 });
+
+test('tunnelsIdEndpointReprovisionPOST requests modify scope and rejects with no orgs',
+  async () => {
+    const result = await TunnelsService.tunnelsIdEndpointReprovisionPOST(
+      {
+        tunnelId: deviceId,
+        org,
+        usePrivateEndpoints: true,
+        target: {
+          num: 4,
+          deviceA: deviceId,
+          deviceB: '507f1f77bcf86cd799439012',
+          interfaceA: '507f1f77bcf86cd799439013',
+          interfaceB: '507f1f77bcf86cd799439014'
+        }
+      },
+      { user, server: 'https://manage.miwide.com' },
+      {}
+    );
+    expectModifyCall(org, true);
+    expect(result).toEqual(expect.objectContaining({
+      error: 'You do not have permission to access this organization',
+      code: 403
+    }));
+  });
+
+test('tunnelsIdEndpointReprovisionRollbackPOST requests modify scope and rejects with no orgs',
+  async () => {
+    const result = await TunnelsService.tunnelsIdEndpointReprovisionRollbackPOST(
+      {
+        tunnelId: deviceId,
+        org,
+        target: {
+          num: 4,
+          deviceA: deviceId,
+          deviceB: '507f1f77bcf86cd799439012',
+          interfaceA: '507f1f77bcf86cd799439013',
+          interfaceB: '507f1f77bcf86cd799439014'
+        }
+      },
+      { user, server: 'https://manage.miwide.com' },
+      {}
+    );
+    expectModifyCall(org, true);
+    expect(result).toEqual(expect.objectContaining({
+      error: 'You do not have permission to access this organization',
+      code: 403
+    }));
+  });

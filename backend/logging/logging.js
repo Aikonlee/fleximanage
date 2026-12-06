@@ -249,7 +249,7 @@ const jobLogger = (job) => {
   ]);
   if (job.data.message && job.data.message.tasks) {
     logJob.data.message.tasks = job.data.message.tasks.map(
-      t => JSON.stringify(t).substring(0, 2048)
+      t => JSON.stringify(redact(t)).substring(0, 2048)
     );
   }
   if (job.data.response) logJob.data.response = deepObjectConvert(job.data.response);

@@ -32,6 +32,7 @@ const { getMajorVersion, getMinorVersion } = require('../versioning');
 const { validateNotificationsSettings } = require('../models/validators');
 const mongoConns = require('../mongoConns.js')();
 const logger = require('../logging/logging')({ module: module.filename, type: 'req' });
+const tunnelEndpointReprovision = require('../deviceLogic/tunnelEndpointReprovision');
 
 function isPlainObject (value) {
   if (!value || typeof value !== 'object') return false;
@@ -488,6 +489,170 @@ class TunnelsService {
       return Service.rejectResponse(
         e.message || 'Internal Server Error',
         e.status || 500
+      );
+    }
+  }
+
+  /**
+   * Reprovision a single active device-to-device tunnel's endpoint mode in place
+   * without deleting or recreating the tunnel or modifying PSK keys.
+   */
+  static async tunnelsIdEndpointReprovisionPOST (
+    { tunnelId, org, usePrivateEndpoints, target, ...unexpectedFields },
+    { user, server },
+    response
+  ) {
+    try {
+      if (Object.keys(unexpectedFields).length > 0) {
+        return Service.rejectResponse(
+          'Unexpected fields in tunnel endpoint reprovision request',
+          400
+        );
+      }
+
+      let orgList = await getAccessTokenOrgList(user, org, true, null, '', true);
+      if (!Array.isArray(orgList)) orgList = [];
+      orgList = orgList
+        .filter(Boolean)
+        .map(o => (typeof o === 'object' && o.id ? o.id : o).toString());
+      if (orgList.length === 0) {
+        return Service.rejectResponse(
+          'You do not have permission to access this organization',
+          403
+        );
+      }
+
+      const result = await tunnelEndpointReprovision.startReprovision({
+        tunnelId,
+        orgList,
+        usePrivateEndpoints,
+        target,
+        user
+      });
+
+      if (
+        result.code === 202 &&
+        response &&
+        typeof response.setHeader === 'function' &&
+        server &&
+        result.locationOrgId
+      ) {
+        response.setHeader(
+          'Location',
+          `${server}/api/tunnels/${encodeURIComponent(tunnelId)}/endpoint-reprovision?org=${
+            encodeURIComponent(result.locationOrgId)
+          }`
+        );
+      }
+
+      return Service.successResponse(removeSecretFields(result.body), result.code);
+    } catch (e) {
+      logger.error('Error starting tunnel endpoint reprovision', {
+        params: { tunnelId, error: e.message }
+      });
+      return Service.rejectResponse(
+        e.message || 'Internal Server Error',
+        e.status || 500,
+        removeSecretFields(e.data || {})
+      );
+    }
+  }
+
+  /**
+   * Roll back a single tunnel's endpoint reprovision (from partial_queue_failed,
+   * failed, rollback_failed, or committed private mode) preserving identity & PSK keys.
+   */
+  static async tunnelsIdEndpointReprovisionRollbackPOST (
+    { tunnelId, org, target, ...unexpectedFields },
+    { user, server },
+    response
+  ) {
+    try {
+      if (Object.keys(unexpectedFields).length > 0) {
+        return Service.rejectResponse(
+          'Unexpected fields in tunnel endpoint rollback request',
+          400
+        );
+      }
+
+      let orgList = await getAccessTokenOrgList(user, org, true, null, '', true);
+      if (!Array.isArray(orgList)) orgList = [];
+      orgList = orgList
+        .filter(Boolean)
+        .map(o => (typeof o === 'object' && o.id ? o.id : o).toString());
+      if (orgList.length === 0) {
+        return Service.rejectResponse(
+          'You do not have permission to access this organization',
+          403
+        );
+      }
+
+      const result = await tunnelEndpointReprovision.startRollback({
+        tunnelId,
+        orgList,
+        target,
+        user
+      });
+
+      if (
+        result.code === 202 &&
+        response &&
+        typeof response.setHeader === 'function' &&
+        server &&
+        result.locationOrgId
+      ) {
+        response.setHeader(
+          'Location',
+          `${server}/api/tunnels/${encodeURIComponent(tunnelId)}/endpoint-reprovision?org=${
+            encodeURIComponent(result.locationOrgId)
+          }`
+        );
+      }
+
+      return Service.successResponse(removeSecretFields(result.body), result.code);
+    } catch (e) {
+      logger.error('Error starting tunnel endpoint rollback', {
+        params: { tunnelId, error: e.message }
+      });
+      return Service.rejectResponse(
+        e.message || 'Internal Server Error',
+        e.status || 500,
+        removeSecretFields(e.data || {})
+      );
+    }
+  }
+
+  /**
+   * Readback durable endpoint reprovision state, live device queue status, and connectivity.
+   */
+  static async tunnelsIdEndpointReprovisionGET ({ tunnelId, org }, { user }) {
+    try {
+      let orgList = await getAccessTokenOrgList(user, org, true);
+      if (!Array.isArray(orgList)) orgList = [];
+      orgList = orgList
+        .filter(Boolean)
+        .map(o => (typeof o === 'object' && o.id ? o.id : o).toString());
+      if (orgList.length === 0) {
+        return Service.rejectResponse(
+          'You do not have permission to access this organization',
+          403
+        );
+      }
+
+      const result = await tunnelEndpointReprovision.getReprovisionStatus({
+        tunnelId,
+        orgList
+      });
+
+      return Service.successResponse(removeSecretFields(result.body), result.code);
+    } catch (e) {
+      logger.error('Error reading tunnel endpoint reprovision status', {
+        params: { tunnelId, error: e.message }
+      });
+      return Service.rejectResponse(
+        e.message || 'Internal Server Error',
+        e.status || 500,
+        removeSecretFields(e.data || {})
       );
     }
   }

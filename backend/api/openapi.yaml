@@ -1918,6 +1918,232 @@ paths:
       x-swagger-router-controller: Routes
       x-openapi-router-controller: TunnelsController
       x-openapi-router-service: TunnelsService
+  /tunnels/{tunnelId}/endpoint-reprovision:
+    get:
+      description: >-
+        Read back the durable single-tunnel endpoint reprovision state machine,
+        live device queue job states, and device websocket connectivity without
+        mutating database state or exposing tunnel PSK keys.
+      operationId: tunnelsIdEndpointReprovisionGET
+      parameters:
+      - description: Tunnel ID
+        explode: false
+        in: path
+        name: tunnelId
+        required: true
+        schema:
+          type: string
+        style: simple
+      - description: Organization to be filtered by
+        explode: true
+        in: query
+        name: org
+        required: false
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Current reprovision state and live readback
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Bad request
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Unauthorized
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Tunnel not found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Internal server error
+      security:
+      - apiKey: []
+      - bearerAuth: []
+      summary: Read back single-tunnel endpoint reprovision state
+      tags:
+      - Tunnels
+      x-openapi-router-controller: TunnelsController
+      x-openapi-router-service: TunnelsService
+    post:
+      description: >-
+        In-place single-tunnel endpoint reprovision state machine. Preserves
+        original tunnel _id, num, deviceA/deviceB order, interfaceA/interfaceB
+        IDs, PSK keys, and all other tunnels. Requires an exact target guard,
+        connected devices, and strict same-LAN invariants when enabling private
+        endpoints.
+      operationId: tunnelsIdEndpointReprovisionPOST
+      parameters:
+      - description: Tunnel ID
+        explode: false
+        in: path
+        name: tunnelId
+        required: true
+        schema:
+          type: string
+        style: simple
+      - description: Organization to be filtered by
+        explode: true
+        in: query
+        name: org
+        required: false
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TunnelEndpointReprovisionRequest'
+      responses:
+        "200":
+          description: No reprovision required (already matching or effective endpoints unchanged)
+        "202":
+          description: Reprovision jobs queued for both devices; awaiting completion
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Bad request
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Unauthorized
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Tunnel not found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Conflict (target guard mismatch, concurrent modification, unresolved failure, or device disconnected)
+        "502":
+          description: Queue enqueue failure or partial queue failure
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Internal server error
+      security:
+      - apiKey: []
+      - bearerAuth: []
+      summary: Reprovision a single tunnel's endpoint mode in place
+      tags:
+      - Tunnels
+      x-openapi-router-controller: TunnelsController
+      x-openapi-router-service: TunnelsService
+  /tunnels/{tunnelId}/endpoint-reprovision/rollback:
+    post:
+      description: >-
+        Durable atomic rollback for a single tunnel's endpoint reprovision (from
+        partial_queue_failed, failed, rollback_failed, or committed private
+        endpoint mode), preserving original _id, num, device order, interface
+        IDs, PSK keys, and all other tunnels.
+      operationId: tunnelsIdEndpointReprovisionRollbackPOST
+      parameters:
+      - description: Tunnel ID
+        explode: false
+        in: path
+        name: tunnelId
+        required: true
+        schema:
+          type: string
+        style: simple
+      - description: Organization to be filtered by
+        explode: true
+        in: query
+        name: org
+        required: false
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TunnelEndpointRollbackRequest'
+      responses:
+        "200":
+          description: Already at baseline endpoint mode
+        "202":
+          description: Rollback jobs queued; awaiting completion
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Bad request
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Unauthorized
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Tunnel not found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Conflict (target guard mismatch, in-flight operation, or device disconnected)
+        "502":
+          description: Rollback queue enqueue failure
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Internal server error
+      security:
+      - apiKey: []
+      - bearerAuth: []
+      summary: Roll back a single tunnel's endpoint reprovision in place
+      tags:
+      - Tunnels
+      x-openapi-router-controller: TunnelsController
+      x-openapi-router-service: TunnelsService
   /tunnels/notifications:
     put:
       operationId: tunnelsNotificationsPUT
@@ -13327,6 +13553,54 @@ components:
             'Link/Tunnel default drop rate':
               $ref: '#/components/schemas/tunnelNotificationsSchema'
       type: object
+    TunnelEndpointReprovisionTarget:
+      type: object
+      additionalProperties: false
+      required:
+      - num
+      - deviceA
+      - deviceB
+      - interfaceA
+      - interfaceB
+      properties:
+        num:
+          type: integer
+          minimum: 0
+        deviceA:
+          type: string
+          minLength: 24
+          maxLength: 24
+        deviceB:
+          type: string
+          minLength: 24
+          maxLength: 24
+        interfaceA:
+          type: string
+          minLength: 24
+          maxLength: 24
+        interfaceB:
+          type: string
+          minLength: 24
+          maxLength: 24
+    TunnelEndpointReprovisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - usePrivateEndpoints
+      - target
+      properties:
+        usePrivateEndpoints:
+          type: boolean
+        target:
+          $ref: '#/components/schemas/TunnelEndpointReprovisionTarget'
+    TunnelEndpointRollbackRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - target
+      properties:
+        target:
+          $ref: '#/components/schemas/TunnelEndpointReprovisionTarget'
     StaticRouteRequest:
       example:
         _id: _id

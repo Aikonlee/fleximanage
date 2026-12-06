@@ -22,6 +22,7 @@ const stop = require('./stop');
 const reset = require('./reset');
 const modify = require('./modifyDevice');
 const tunnels = require('./tunnels');
+const tunnelEndpointReprovision = require('./tunnelEndpointReprovision');
 const staticroutes = require('./staticroutes');
 const upgrade = require('./applyUpgrade');
 const mlpolicy = require('./mlpolicy');
@@ -87,6 +88,11 @@ const methods = {
     apply: tunnels.apply.applyTunnelDel,
     complete: tunnels.complete.completeTunnelDel,
     error: errorNOOP
+  },
+  tunnelEndpointReprovision: {
+    complete: tunnelEndpointReprovision.complete,
+    error: tunnelEndpointReprovision.error,
+    remove: tunnelEndpointReprovision.remove
   },
   staticroutes: {
     apply: staticroutes.apply,

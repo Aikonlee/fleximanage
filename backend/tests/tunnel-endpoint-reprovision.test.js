@@ -1,0 +1,1280 @@
+/** @jest-environment node */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const express = require('express');
+const YAML = require('yaml');
+const mongoose = require('mongoose');
+const OpenApiValidator = require('express-openapi-validator');
+
+jest.mock('../utils/membershipUtils', () => ({
+  getAccessTokenOrgList: jest.fn(),
+  getUserOrganizations: jest.fn(),
+  getUserOrgByID: jest.fn(),
+  orgUpdateFromNull: jest.fn()
+}));
+
+const mockAddJob = jest.fn();
+const mockGetJobById = jest.fn();
+const registeredRemoveCallbacks = {};
+const registeredErrorCallbacks = {};
+
+const mockProxy = (overrides = {}) => {
+  const store = { ...overrides };
+  return new Proxy(store, {
+    get (target, prop) {
+      if (prop === 'then') return undefined;
+      if (!Object.prototype.hasOwnProperty.call(target, prop)) {
+        target[prop] = jest.fn();
+      }
+      return target[prop];
+    }
+  });
+};
+
+jest.mock('../utils/deviceQueue', () => () => mockProxy({
+  addJob: mockAddJob,
+  getJobById: mockGetJobById,
+  registerJobRemoveCallback: jest.fn((name, cb) => {
+    registeredRemoveCallbacks[name] = cb;
+  }),
+  registerJobErrorCallback: jest.fn((name, cb) => {
+    registeredErrorCallbacks[name] = cb;
+  }),
+  callRemoveRegisteredCallback: jest.fn((name, job) => {
+    if (registeredRemoveCallbacks[name]) return registeredRemoveCallbacks[name](job);
+  }),
+  callErrorRegisteredCallback: jest.fn((name, job) => {
+    if (registeredErrorCallbacks[name]) {
+      return registeredErrorCallbacks[name](job.id, job.data.response);
+    }
+  })
+}));
+
+jest.mock('../periodic/deviceStatus', () => () => mockProxy({
+  getTunnelStatus: jest.fn(() => ({})),
+  getDeviceStatus: jest.fn(() => ({})),
+  clearTunnelStatus: jest.fn()
+}));
+
+jest.mock('../periodic/statusesInDb', () => () => ({}));
+
+const mockIsConnected = jest.fn(() => true);
+jest.mock('../websocket/Connections', () => () => ({
+  isConnected: mockIsConnected,
+  deviceDisconnect: jest.fn(),
+  devices: { updateDeviceInfo: jest.fn() }
+}));
+
+jest.mock('../notifications/notifications', () => () => ({
+  resolveNotificationsOfDeletedTunnels: jest.fn(async () => {})
+}));
+
+jest.mock('../deviceLogic/publicAddressLimiter', () => ({
+  release: jest.fn(async () => {})
+}));
+
+const capturedLogs = [];
+jest.mock('../logging/logging', () => () => ({
+  error: jest.fn((msg, ctx) => capturedLogs.push({ level: 'error', msg, ctx })),
+  warn: jest.fn((msg, ctx) => capturedLogs.push({ level: 'warn', msg, ctx })),
+  info: jest.fn((msg, ctx) => capturedLogs.push({ level: 'info', msg, ctx })),
+  debug: jest.fn((msg, ctx) => capturedLogs.push({ level: 'debug', msg, ctx })),
+  verbose: jest.fn((msg, ctx) => capturedLogs.push({ level: 'verbose', msg, ctx }))
+}));
+
+jest.mock('redis', () => ({
+  createClient: jest.fn(() => ({
+    on: jest.fn(),
+    auth: jest.fn(),
+    quit: jest.fn(),
+    connect: jest.fn()
+  }))
+}));
+
+const { getAccessTokenOrgList } = require('../utils/membershipUtils');
+const { preDefinedPermissions } = require('../models/membership');
+const Tunnels = require('../models/tunnels');
+const Organizations = require('../models/organizations');
+const { devices: DevicesModel } = require('../models/devices');
+const dispatcher = require('../deviceLogic/dispatcher');
+const openapiRouter = require('../utils/openapiRouter');
+const { redact } = require('../utils/redact');
+
+const openapiPath = path.join(__dirname, '..', 'api', 'openapi.yaml');
+const openapiSpec = YAML.parse(fs.readFileSync(openapiPath, 'utf8'));
+
+const orgId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439001');
+
+const CANARY_KEYS = {
+  key1: 'aa11bb22cc33dd44ee55ff6677889900',
+  key2: '11223344556677889900aabbccddeeff',
+  key3: 'ffeeddccbbaa00998877665544332211',
+  key4: '00998877665544332211ffeeddccbbaa'
+};
+
+const makeOrgDoc = () => ({
+  _id: orgId,
+  name: 'LabOrg',
+  encryptionMethod: 'psk',
+  tunnelRange: '10.100.0.0',
+  vxlanPort: '4789'
+});
+
+const makeWanIfc = (id, ipv4, publicIp, publicPort, overrides = {}) => {
+  const ifc = {
+    _id: id,
+    devId: 'pci:00:03.0',
+    name: 'wan0',
+    type: 'WAN',
+    isAssigned: true,
+    dhcp: 'no',
+    IPv4: ipv4,
+    IPv4Mask: '24',
+    gateway: '192.168.100.1',
+    PublicIP: publicIp,
+    PublicPort: publicPort,
+    useFixedPublicPort: false,
+    pathlabels: [],
+    bandwidthMbps: { tx: 100, rx: 100 },
+    ...overrides
+  };
+  ifc.toObject = () => ({ ...ifc });
+  return ifc;
+};
+
+const makeDeviceDoc = (id, machineId, hostname, ifc) => ({
+  _id: id,
+  org: orgId,
+  machineId,
+  name: hostname,
+  hostname,
+  versions: { agent: '6.6.0', router: '6.6.0' },
+  interfaces: [ifc],
+  staticroutes: [],
+  IKEv2: {},
+  bgp: { enable: false, localASN: '', neighbors: [] },
+  async populate () { return this; },
+  toObject () {
+    return {
+      ...this,
+      interfaces: this.interfaces.map(i => (i.toObject ? i.toObject() : { ...i }))
+    };
+  }
+});
+
+// Minimal faithful MongoDB query & update engine for atomic findOneAndUpdate semantics
+function getPath (obj, dotted) {
+  return dotted.split('.').reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);
+}
+
+function setPath (obj, dotted, value) {
+  const parts = dotted.split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const p = parts[i];
+    if (cur[p] == null || typeof cur[p] !== 'object') {
+      cur[p] = {};
+    }
+    cur = cur[p];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function normVal (v) {
+  if (v instanceof mongoose.Types.ObjectId) return v.toString();
+  if (v && typeof v === 'object' && v._id && !(v instanceof Date) && !Array.isArray(v)) {
+    return v._id.toString();
+  }
+  return v;
+}
+
+function matchCondition (actual, expected) {
+  if (expected && typeof expected === 'object' && !(expected instanceof mongoose.Types.ObjectId) &&
+      !(expected instanceof Date) && !Array.isArray(expected)) {
+    for (const [op, val] of Object.entries(expected)) {
+      if (op === '$in') {
+        const list = val.map(normVal);
+        if (!list.includes(normVal(actual))) return false;
+      } else if (op === '$nin') {
+        const list = val.map(normVal);
+        if (list.includes(normVal(actual))) return false;
+      } else if (op === '$ne') {
+        if (normVal(actual) === normVal(val)) return false;
+      } else {
+        throw new Error(`Unsupported query operator in test store: ${op}`);
+      }
+    }
+    return true;
+  }
+  return normVal(actual) === normVal(expected);
+}
+
+function matchesFilter (doc, filter = {}) {
+  for (const [key, expected] of Object.entries(filter)) {
+    if (key === '$or') {
+      if (!expected.some(branch => matchesFilter(doc, branch))) return false;
+    } else if (key === '$and') {
+      if (!expected.every(branch => matchesFilter(doc, branch))) return false;
+    } else {
+      const actual = getPath(doc, key);
+      if (!matchCondition(actual, expected)) return false;
+    }
+  }
+  return true;
+}
+
+function applyUpdate (doc, update = {}) {
+  if (update.$set) {
+    for (const [k, v] of Object.entries(update.$set)) {
+      setPath(doc, k, v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+    }
+  }
+  for (const [k, v] of Object.entries(update)) {
+    if (k.startsWith('$')) continue;
+    setPath(doc, k, v);
+  }
+}
+
+function chainable (resolver) {
+  let selectArg = null;
+  const populateFields = [];
+  const q = {
+    populate: jest.fn((field) => {
+      populateFields.push(field);
+      return q;
+    }),
+    select: jest.fn((fields) => {
+      selectArg = fields;
+      return q;
+    }),
+    lean: jest.fn(() => Promise.resolve(resolver({ selectArg, populateFields }))),
+    then: (res, rej) => Promise.resolve(resolver({ selectArg, populateFields })).then(res, rej)
+  };
+  return q;
+}
+
+function cloneDoc (doc) {
+  return {
+    ...doc,
+    tunnelKeys: doc.tunnelKeys ? { ...doc.tunnelKeys } : null,
+    advancedOptions: doc.advancedOptions ? { ...doc.advancedOptions } : null,
+    endpointReprovision: doc.endpointReprovision
+      ? JSON.parse(JSON.stringify(doc.endpointReprovision))
+      : null
+  };
+}
+
+function extractAgentTasks (call) {
+  const tasks = call[3].tasks;
+  if (tasks.length === 1 && tasks[0].message === 'aggregated') {
+    return tasks[0].params.requests;
+  }
+  return tasks;
+}
+
+function assertNoKeysLeaked (value) {
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+  for (const keyVal of Object.values(CANARY_KEYS)) {
+    expect(serialized).not.toContain(keyVal);
+  }
+  expect(serialized).not.toContain('tunnelKeys');
+}
+
+let server;
+let port;
+let currentUser = null;
+
+function httpRequest ({ method, urlPath, body }) {
+  return new Promise((resolve, reject) => {
+    const payload = body !== undefined ? JSON.stringify(body) : null;
+    const headers = { Authorization: 'Bearer test-token' };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: urlPath,
+      method,
+      headers
+    }, (res) => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try {
+          json = raw ? JSON.parse(raw) : null;
+        } catch {
+          json = null;
+        }
+        resolve({ status: res.statusCode, body: json, raw, headers: res.headers });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+describe('One-tunnel endpoint reprovision/rollback durable state machine', () => {
+  let x1Id; let x2Id; let x3Id; let x4Id;
+  let x1Ifc; let x2Ifc; let x3Ifc; let x4Ifc;
+  let devicesById;
+  let tX1X2; let tX1X3; let tX2X3; let tX1X4; let tX2X4; let tX3X4;
+  let tunnelStore;
+  let jobsById;
+  let nextJobSeq;
+  let connectedMap;
+  let origCanarySnapshot;
+
+  const populateDoc = (doc, { selectArg = null, populateFields = [] } = {}) => {
+    if (!doc) return null;
+    const copy = cloneDoc(doc);
+    if (selectArg && typeof selectArg === 'string' && selectArg.includes('-tunnelKeys')) {
+      delete copy.tunnelKeys;
+    }
+    if (populateFields.some(f => f === 'org' || (Array.isArray(f) && f.includes('org')))) {
+      copy.org = makeOrgDoc();
+    }
+    if (populateFields.some(f => f === 'deviceA' || (Array.isArray(f) && f.includes('deviceA')))) {
+      copy.deviceA = devicesById.get(doc.deviceA.toString()).toObject();
+    }
+    if (populateFields.some(f => f === 'deviceB' || (Array.isArray(f) && f.includes('deviceB')))) {
+      copy.deviceB = doc.deviceB ? devicesById.get(doc.deviceB.toString()).toObject() : null;
+    }
+    copy.toJSON = () => ({ ...copy });
+    return copy;
+  };
+
+  const canaryTargetGuard = () => ({
+    num: 4,
+    deviceA: x1Id.toString(),
+    deviceB: x4Id.toString(),
+    interfaceA: x1Ifc._id.toString(),
+    interfaceB: x4Ifc._id.toString()
+  });
+
+  const reprovUrl = () =>
+    `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`;
+  const rollbackUrl = () =>
+    `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision/rollback?org=${orgId.toString()}`;
+
+  const assertCanaryIdentityPreserved = (expectedUsePrivate) => {
+    expect(tX1X4._id.toString()).toBe(origCanarySnapshot._id);
+    expect(tX1X4.num).toBe(origCanarySnapshot.num);
+    expect(tX1X4.deviceA.toString()).toBe(origCanarySnapshot.deviceA);
+    expect(tX1X4.deviceB.toString()).toBe(origCanarySnapshot.deviceB);
+    expect(tX1X4.interfaceA.toString()).toBe(origCanarySnapshot.interfaceA);
+    expect(tX1X4.interfaceB.toString()).toBe(origCanarySnapshot.interfaceB);
+    expect(tX1X4.tunnelKeys).toEqual(CANARY_KEYS);
+    expect(tX1X4.isActive).toBe(true);
+    expect(tX1X4.encryptionMethod).toBe('psk');
+    expect(tX1X4.advancedOptions.ospfCost).toBe('100');
+    expect(tX1X4.advancedOptions.routing).toBe('ospf');
+    if (expectedUsePrivate !== undefined) {
+      expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(expectedUsePrivate);
+    }
+  };
+
+  const assertOtherFivePairsUntouched = () => {
+    for (const [other, expectedNum] of [
+      [tX1X2, 1],
+      [tX1X3, 2],
+      [tX2X3, 3],
+      [tX2X4, 5],
+      [tX3X4, 6]
+    ]) {
+      expect(other.num).toBe(expectedNum);
+      expect(other.isActive).toBe(true);
+      expect(other.pendingTunnelModification).toBe(false);
+      expect(other.endpointReprovision).toBeNull();
+      expect(other.advancedOptions.usePrivateEndpoints).toBe(false);
+    }
+    const touchedMachines = mockAddJob.mock.calls.map(c => c[0]);
+    expect(touchedMachines).not.toContain('x2-machine');
+    expect(touchedMachines).not.toContain('x3-machine');
+  };
+
+  beforeAll(async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+      req.user = currentUser;
+      next();
+    });
+    app.use(
+      OpenApiValidator.middleware({
+        apiSpec: openapiPath,
+        validateRequests: true,
+        validateResponses: false
+      })
+    );
+    app.use(openapiRouter(openapiSpec.components.schemas));
+    app.use((err, req, res, next) => {
+      res.status(err.status || err.code || 500).json({
+        message: err.message || 'Internal Server Error'
+      });
+    });
+
+    await new Promise((resolve) => {
+      server = http.createServer(app);
+      server.listen(0, '127.0.0.1', () => {
+        port = server.address().port;
+        resolve();
+      });
+    });
+  });
+
+  afterAll(async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    capturedLogs.length = 0;
+    jobsById = new Map();
+    nextJobSeq = 1;
+
+    currentUser = {
+      _id: 'user-manager',
+      username: 'ops-admin',
+      defaultOrg: { _id: orgId.toString() },
+      perms: { ...preDefinedPermissions.organization_manager }
+    };
+    getAccessTokenOrgList.mockResolvedValue([orgId.toString()]);
+
+    x1Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439101');
+    x2Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439102');
+    x3Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439103');
+    x4Id = new mongoose.Types.ObjectId('507f1f77bcf86cd799439104');
+
+    x1Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439201'),
+      '192.168.100.155', '116.147.67.118', '51001'
+    );
+    x2Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439202'),
+      '192.168.100.113', '116.147.67.118', '51002'
+    );
+    x3Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439203'),
+      '192.168.100.175', '116.147.67.118', '51003'
+    );
+    x4Ifc = makeWanIfc(
+      new mongoose.Types.ObjectId('507f1f77bcf86cd799439204'),
+      '192.168.100.171', '129.203.198.205', '51004'
+    );
+
+    devicesById = new Map([
+      [x1Id.toString(), makeDeviceDoc(x1Id, 'x1-machine', 'x1', x1Ifc)],
+      [x2Id.toString(), makeDeviceDoc(x2Id, 'x2-machine', 'x2', x2Ifc)],
+      [x3Id.toString(), makeDeviceDoc(x3Id, 'x3-machine', 'x3', x3Ifc)],
+      [x4Id.toString(), makeDeviceDoc(x4Id, 'x4-machine', 'x4', x4Ifc)]
+    ]);
+
+    connectedMap = new Map([
+      ['x1-machine', true],
+      ['x2-machine', true],
+      ['x3-machine', true],
+      ['x4-machine', true]
+    ]);
+    mockIsConnected.mockImplementation((machineId) => connectedMap.get(machineId) === true);
+
+    const makeStoredTunnel = (num, devA, ifcA, devB, ifcB, keys = CANARY_KEYS) => ({
+      _id: new mongoose.Types.ObjectId(),
+      org: orgId,
+      num,
+      isActive: true,
+      isPending: false,
+      deviceAconf: true,
+      deviceBconf: true,
+      pendingTunnelModification: false,
+      endpointReprovision: null,
+      encryptionMethod: 'psk',
+      tunnelKeys: { ...keys },
+      deviceA: devA._id,
+      interfaceA: ifcA._id,
+      deviceB: devB._id,
+      interfaceB: ifcB._id,
+      peer: null,
+      pathlabel: null,
+      advancedOptions: {
+        mtu: '',
+        mssClamp: '',
+        ospfCost: '100',
+        ospfArea: '',
+        routing: 'ospf',
+        usePrivateEndpoints: false
+      }
+    });
+
+    tX1X2 = makeStoredTunnel(1, devicesById.get(x1Id.toString()), x1Ifc,
+      devicesById.get(x2Id.toString()), x2Ifc);
+    tX1X3 = makeStoredTunnel(2, devicesById.get(x1Id.toString()), x1Ifc,
+      devicesById.get(x3Id.toString()), x3Ifc);
+    tX2X3 = makeStoredTunnel(3, devicesById.get(x2Id.toString()), x2Ifc,
+      devicesById.get(x3Id.toString()), x3Ifc);
+    tX1X4 = makeStoredTunnel(4, devicesById.get(x1Id.toString()), x1Ifc,
+      devicesById.get(x4Id.toString()), x4Ifc);
+    tX2X4 = makeStoredTunnel(5, devicesById.get(x2Id.toString()), x2Ifc,
+      devicesById.get(x4Id.toString()), x4Ifc);
+    tX3X4 = makeStoredTunnel(6, devicesById.get(x3Id.toString()), x3Ifc,
+      devicesById.get(x4Id.toString()), x4Ifc);
+
+    tunnelStore = [tX1X2, tX1X3, tX2X3, tX1X4, tX2X4, tX3X4];
+    origCanarySnapshot = {
+      _id: tX1X4._id.toString(),
+      num: tX1X4.num,
+      deviceA: tX1X4.deviceA.toString(),
+      deviceB: tX1X4.deviceB.toString(),
+      interfaceA: tX1X4.interfaceA.toString(),
+      interfaceB: tX1X4.interfaceB.toString()
+    };
+
+    mockAddJob.mockImplementation(async (machineId, username, oId, message, response) => {
+      const id = String(1000 + nextJobSeq++);
+      const job = {
+        id,
+        type: machineId,
+        _state: 'inactive',
+        _error: null,
+        data: {
+          message,
+          response,
+          metadata: { target: machineId, username, org: oId }
+        }
+      };
+      jobsById.set(id, job);
+      return job;
+    });
+
+    mockGetJobById.mockImplementation(async (id) => jobsById.get(String(id)) || null);
+
+    jest.spyOn(Organizations, 'findOne').mockImplementation(() => chainable(() => makeOrgDoc()));
+    jest.spyOn(DevicesModel, 'aggregate').mockReturnValue({
+      allowDiskUse: jest.fn().mockResolvedValue([])
+    });
+
+    jest.spyOn(Tunnels, 'findOne').mockImplementation((filter) => chainable((opts) => {
+      const doc = tunnelStore.find(t => matchesFilter(t, filter));
+      return populateDoc(doc, opts);
+    }));
+
+    jest.spyOn(Tunnels, 'findOneAndUpdate').mockImplementation((filter, update, options = {}) => {
+      const doc = tunnelStore.find(t => matchesFilter(t, filter));
+      if (!doc) return chainable(() => null);
+      const before = cloneDoc(doc);
+      applyUpdate(doc, update);
+      return chainable((opts) => populateDoc(options.new ? doc : before, opts));
+    });
+
+    jest.spyOn(Tunnels, 'updateOne').mockImplementation(async (filter, update) => {
+      const doc = tunnelStore.find(t => matchesFilter(t, filter));
+      if (!doc) return { matchedCount: 0, modifiedCount: 0 };
+      applyUpdate(doc, update);
+      return { matchedCount: 1, modifiedCount: 1 };
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('reprovisions one canary pair in-place, waits for both completions before commit, ' +
+     'supports readback and full rollback while preserving identity, PSK keys, and other 5 pairs',
+  async () => {
+    // 1. Start canary reprovision on ONLY X1<->X4
+    const startRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: {
+        usePrivateEndpoints: true,
+        target: canaryTargetGuard()
+      }
+    });
+
+    expect(startRes.status).toBe(202);
+    expect(startRes.body.status).toBe('pending');
+    expect(startRes.body.reprovisioned).toBe(false);
+    expect(startRes.body.ids).toHaveLength(2);
+    expect(startRes.body.operationId).toBeTruthy();
+    expect(startRes.headers.location).toContain(
+      `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision`
+    );
+    assertNoKeysLeaked(startRes.raw);
+
+    // Pending MUST NOT clear early; usePrivateEndpoints MUST NOT commit before both jobs finish
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('queued');
+
+    // Verify exact queued jobs on X1 and X4 with original num=4 and original PSK keys
+    expect(mockAddJob).toHaveBeenCalledTimes(2);
+    const callA = mockAddJob.mock.calls.find(c => c[0] === 'x1-machine');
+    const callB = mockAddJob.mock.calls.find(c => c[0] === 'x4-machine');
+    expect(callA).toBeDefined();
+    expect(callB).toBeDefined();
+    assertNoKeysLeaked(callA[4]); // job.data.response must NEVER carry keys
+    assertNoKeysLeaked(callB[4]);
+
+    const reqsA = extractAgentTasks(callA);
+    const reqsB = extractAgentTasks(callB);
+    expect(reqsA.map(r => r.message)).toEqual(['remove-tunnel', 'add-tunnel']);
+    expect(reqsB.map(r => r.message)).toEqual(['remove-tunnel', 'add-tunnel']);
+    expect(reqsA[0].params['tunnel-id']).toBe(4);
+    expect(reqsA[1].params['tunnel-id']).toBe(4);
+    expect(reqsA[1].params.src).toBe('192.168.100.155');
+    expect(reqsA[1].params.dst).toBe('192.168.100.171');
+    expect(reqsA[1].params.dstPort).toBe('4789');
+    expect(reqsA[1].params.ipsec['local-sa']['crypto-key']).toBe(CANARY_KEYS.key1);
+    expect(reqsA[1].params.ipsec['local-sa']['integr-key']).toBe(CANARY_KEYS.key2);
+    expect(reqsA[1].params.ipsec['remote-sa']['crypto-key']).toBe(CANARY_KEYS.key3);
+    expect(reqsA[1].params.ipsec['remote-sa']['integr-key']).toBe(CANARY_KEYS.key4);
+
+    expect(reqsB[1].params['tunnel-id']).toBe(4);
+    expect(reqsB[1].params.src).toBe('192.168.100.171');
+    expect(reqsB[1].params.dst).toBe('192.168.100.155');
+    expect(reqsB[1].params.dstPort).toBe('4789');
+    expect(reqsB[1].params.ipsec['local-sa']['crypto-key']).toBe(CANARY_KEYS.key3);
+    expect(reqsB[1].params.ipsec['local-sa']['integr-key']).toBe(CANARY_KEYS.key4);
+    assertOtherFivePairsUntouched();
+
+    // 2. Complete ONLY Device A -> still pending & uncommitted
+    const [jobAId, jobBId] = startRes.body.ids;
+    jobsById.get(jobAId)._state = 'complete';
+    await dispatcher.complete(jobAId, jobsById.get(jobAId).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('queued');
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('completed');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('queued');
+
+    // Readback mid-flight
+    const midReadback = await httpRequest({
+      method: 'GET',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+    });
+    expect(midReadback.status).toBe(200);
+    expect(midReadback.body.endpointReprovision.state).toBe('queued');
+    expect(midReadback.body.readback.inFlight).toBe(true);
+    expect(midReadback.body.readback.converged).toBe(false);
+    expect(midReadback.body.readback.deviceA.queueJobState).toBe('complete');
+    expect(midReadback.body.readback.deviceB.queueJobState).toBe('inactive');
+    assertNoKeysLeaked(midReadback.raw);
+
+    // 3. Complete Device B -> commits atomically and clears pendingTunnelModification
+    jobsById.get(jobBId)._state = 'complete';
+    await dispatcher.complete(jobBId, jobsById.get(jobBId).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('completed');
+    assertCanaryIdentityPreserved(true);
+    assertOtherFivePairsUntouched();
+
+    // Readback post-commit
+    const doneReadback = await httpRequest({
+      method: 'GET',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+    });
+    expect(doneReadback.status).toBe(200);
+    expect(doneReadback.body.readback.converged).toBe(true);
+    expect(doneReadback.body.readback.inFlight).toBe(false);
+    expect(doneReadback.body.tunnel.advancedOptions.usePrivateEndpoints).toBe(true);
+    assertNoKeysLeaked(doneReadback.raw);
+
+    // 4. Rollback committed canary back to public endpoints
+    mockAddJob.mockClear();
+    const rbRes = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRes.status).toBe(202);
+    expect(rbRes.body.status).toBe('pending');
+    expect(rbRes.body.reprovisioned).toBe(false);
+    expect(rbRes.body.ids).toHaveLength(2);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('rollback_queued');
+    assertNoKeysLeaked(rbRes.raw);
+
+    const rbCallA = mockAddJob.mock.calls.find(c => c[0] === 'x1-machine');
+    const rbCallB = mockAddJob.mock.calls.find(c => c[0] === 'x4-machine');
+    const rbReqsA = extractAgentTasks(rbCallA);
+    const rbReqsB = extractAgentTasks(rbCallB);
+    expect(rbReqsA[1].params.dst).toBe('129.203.198.205');
+    expect(rbReqsA[1].params.dstPort).toBe('51004');
+    expect(rbReqsA[1].params.ipsec['local-sa']['crypto-key']).toBe(CANARY_KEYS.key1);
+    expect(rbReqsB[1].params.dst).toBe('116.147.67.118');
+    expect(rbReqsB[1].params.dstPort).toBe('51001');
+    expect(rbReqsB[1].params.ipsec['local-sa']['crypto-key']).toBe(CANARY_KEYS.key3);
+
+    const [rbJobA, rbJobB] = rbRes.body.ids;
+    jobsById.get(rbJobA)._state = 'complete';
+    jobsById.get(rbJobB)._state = 'complete';
+    await dispatcher.complete(rbJobA, jobsById.get(rbJobA).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    await dispatcher.complete(rbJobB, jobsById.get(rbJobB).data.response);
+
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    assertCanaryIdentityPreserved(false);
+    assertOtherFivePairsUntouched();
+    assertNoKeysLeaked(capturedLogs);
+  });
+
+  it('handles failures BEFORE Queue A cleanly with zero side effects and lock release',
+    async () => {
+    // 1. Target guard mismatch (swapped deviceA/deviceB)
+      const swappedRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: {
+          usePrivateEndpoints: true,
+          target: {
+            ...canaryTargetGuard(),
+            deviceA: x4Id.toString(),
+            deviceB: x1Id.toString()
+          }
+        }
+      });
+      expect(swappedRes.status).toBe(409);
+      expect(mockAddJob).not.toHaveBeenCalled();
+      expect(tX1X4.pendingTunnelModification).toBe(false);
+
+      // 2. Device disconnected before Queue A
+      connectedMap.set('x4-machine', false);
+      const disconnectedRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(disconnectedRes.status).toBe(409);
+      expect(mockAddJob).not.toHaveBeenCalled();
+      expect(tX1X4.pendingTunnelModification).toBe(false);
+      connectedMap.set('x4-machine', true);
+
+      // 3. Missing PSK keys rejected without regenerating keys
+      const savedKeys = { ...tX1X4.tunnelKeys };
+      tX1X4.tunnelKeys = null;
+      const noKeysRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(noKeysRes.status).toBe(400);
+      expect(tX1X4.tunnelKeys).toBeNull();
+      expect(mockAddJob).not.toHaveBeenCalled();
+      tX1X4.tunnelKeys = savedKeys;
+
+      // 4. Queue A rejects before creating any job -> releases lock cleanly
+      mockAddJob.mockRejectedValueOnce(new Error('Redis connection lost before queue A'));
+      const failBeforeARes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(failBeforeARes.status).toBe(502);
+      expect(tX1X4.pendingTunnelModification).toBe(false);
+      expect(tX1X4.endpointReprovision).toBeNull();
+      assertCanaryIdentityPreserved(false);
+      assertOtherFivePairsUntouched();
+    });
+
+  it('handles failure AFTER Queue A / BEFORE Queue B (partial queue failure), blocks duplicates, ' +
+     'ignores late A completion, and rolls back cleanly',
+  async () => {
+    // Queue A succeeds, Queue B throws
+    const defaultAddJob = mockAddJob.getMockImplementation();
+    mockAddJob
+      .mockImplementationOnce(defaultAddJob)
+      .mockRejectedValueOnce(new Error('Redis timeout on queue B'));
+
+    const partialRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+
+    expect(partialRes.status).toBe(502);
+    expect(partialRes.body.status).toBe('partial_queue_failed');
+    expect(partialRes.body.rollbackRequired).toBe(true);
+    expect(partialRes.body.ids).toHaveLength(1);
+    assertNoKeysLeaked(partialRes.raw);
+
+    // Durable pending MUST remain true and usePrivateEndpoints MUST remain false
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('partial_queue_failed');
+    expect(tX1X4.endpointReprovision.deviceA.jobId).toBe(partialRes.body.ids[0]);
+    expect(tX1X4.endpointReprovision.deviceB.jobId).toBeNull();
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('enqueue_failed');
+
+    // Late completion of Job A MUST NOT commit or clear pendingTunnelModification
+    const jobAId = partialRes.body.ids[0];
+    jobsById.get(jobAId)._state = 'complete';
+    await dispatcher.complete(jobAId, jobsById.get(jobAId).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('partial_queue_failed');
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('completed');
+
+    // Duplicate forward request is blocked with 409 (never 200 completed)
+    const dupRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(dupRes.status).toBe(409);
+
+    // Rollback restores Device A even if Device B is disconnected (since B was never queued)
+    connectedMap.set('x4-machine', false);
+    mockAddJob.mockClear();
+    const rbRes = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRes.status).toBe(202);
+    expect(rbRes.body.status).toBe('pending');
+    expect(rbRes.body.ids).toHaveLength(1);
+    expect(mockAddJob).toHaveBeenCalledTimes(1);
+    expect(mockAddJob.mock.calls[0][0]).toBe('x1-machine');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('not_required');
+
+    const rbReqsA = extractAgentTasks(mockAddJob.mock.calls[0]);
+    expect(rbReqsA[1].params.dst).toBe('129.203.198.205');
+    expect(rbReqsA[1].params.dstPort).toBe('51004');
+    expect(rbReqsA[1].params.ipsec['local-sa']['crypto-key']).toBe(CANARY_KEYS.key1);
+
+    // Completing Device A's rollback finishes exact restoration
+    const rbJobA = rbRes.body.ids[0];
+    jobsById.get(rbJobA)._state = 'complete';
+    await dispatcher.complete(rbJobA, jobsById.get(rbJobA).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    assertCanaryIdentityPreserved(false);
+    assertOtherFivePairsUntouched();
+  });
+
+  it('aborts before Queue B if Device B disconnects after Queue A, ' +
+     'leaving durable partial_queue_failed',
+  async () => {
+    const defaultAddJob = mockAddJob.getMockImplementation();
+    mockAddJob.mockImplementationOnce(async (...args) => {
+      const job = await defaultAddJob(...args);
+      // Device B drops immediately after Queue A succeeds
+      connectedMap.set('x4-machine', false);
+      return job;
+    });
+
+    const res = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+
+    expect(res.status).toBe(409);
+    expect(res.body.status).toBe('partial_queue_failed');
+    expect(res.body.rollbackRequired).toBe(true);
+    expect(mockAddJob).toHaveBeenCalledTimes(1);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('partial_queue_failed');
+    expect(tX1X4.endpointReprovision.deviceB.jobId).toBeNull();
+  });
+
+  it('handles failure AFTER Queue B (broker error callback on Device B) ' +
+     'and rolls back both devices',
+  async () => {
+    const startRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(startRes.status).toBe(202);
+    const [jobAId, jobBId] = startRes.body.ids;
+
+    // A completes, B fails on broker
+    jobsById.get(jobAId)._state = 'complete';
+    await dispatcher.complete(jobAId, jobsById.get(jobAId).data.response);
+    jobsById.get(jobBId)._state = 'failed';
+    jobsById.get(jobBId)._error = 'Send Timeout';
+    await dispatcher.error(jobBId, jobsById.get(jobBId).data.response);
+
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('completed');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('failed');
+
+    // Readback reports rollbackRequired
+    const readback = await httpRequest({
+      method: 'GET',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+    });
+    expect(readback.status).toBe(200);
+    expect(readback.body.readback.rollbackRequired).toBe(true);
+    expect(readback.body.readback.converged).toBe(false);
+
+    // Rollback queues restoration to BOTH A and B
+    mockAddJob.mockClear();
+    const rbRes = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRes.status).toBe(202);
+    expect(rbRes.body.ids).toHaveLength(2);
+    expect(mockAddJob).toHaveBeenCalledTimes(2);
+
+    const [rbJobA, rbJobB] = rbRes.body.ids;
+    await dispatcher.complete(rbJobA, jobsById.get(rbJobA).data.response);
+    await dispatcher.complete(rbJobB, jobsById.get(rbJobB).data.response);
+
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    assertCanaryIdentityPreserved(false);
+    assertOtherFivePairsUntouched();
+  });
+
+  it('reconciles missed broker error callback via Kue getJobById on readback and rollback',
+    async () => {
+      const startRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(startRes.status).toBe(202);
+      const [jobAId, jobBId] = startRes.body.ids;
+
+      // Simulate missed broker callbacks: Kue shows A complete and B failed
+      jobsById.get(jobAId)._state = 'complete';
+      jobsById.get(jobBId)._state = 'failed';
+      jobsById.get(jobBId)._error = 'Error: Dangle Waiting';
+
+      const rbStatus = await httpRequest({
+        method: 'GET',
+        urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+      });
+      expect(rbStatus.status).toBe(200);
+      expect(rbStatus.body.readback.rollbackRequired).toBe(true);
+      expect(rbStatus.body.readback.deviceB.queueJobState).toBe('failed');
+
+      // Rollback reconciles Kue failed state and initiates rollback cleanly
+      mockAddJob.mockClear();
+      const rbRes = await httpRequest({
+        method: 'POST',
+        urlPath: rollbackUrl(),
+        body: { target: canaryTargetGuard() }
+      });
+      expect(rbRes.status).toBe(202);
+      expect(rbRes.body.ids).toHaveLength(2);
+    });
+
+  it('protects against concurrent duplicate reprovision and rollback requests with 409',
+    async () => {
+    // 1. Concurrent forward requests
+      const [r1, r2] = await Promise.all([
+        httpRequest({
+          method: 'POST',
+          urlPath: reprovUrl(),
+          body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+        }),
+        httpRequest({
+          method: 'POST',
+          urlPath: reprovUrl(),
+          body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+        })
+      ]);
+      const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([202, 409]);
+      expect(mockAddJob).toHaveBeenCalledTimes(2);
+
+      // 2. Duplicate while in-flight gets 409 (never 200 completed)
+      const inFlightDup = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(inFlightDup.status).toBe(409);
+      expect(mockAddJob).toHaveBeenCalledTimes(2);
+
+      // 3. Fail job B, then fire two concurrent rollback requests -> exactly one wins CAS
+      const winner = r1.status === 202 ? r1 : r2;
+      const jobBId = winner.body.ids[1];
+      await dispatcher.error(jobBId, jobsById.get(jobBId).data.response);
+      mockAddJob.mockClear();
+
+      const [rb1, rb2] = await Promise.all([
+        httpRequest({
+          method: 'POST',
+          urlPath: rollbackUrl(),
+          body: { target: canaryTargetGuard() }
+        }),
+        httpRequest({
+          method: 'POST',
+          urlPath: rollbackUrl(),
+          body: { target: canaryTargetGuard() }
+        })
+      ]);
+      const rbStatuses = [rb1.status, rb2.status].sort((a, b) => a - b);
+      expect(rbStatuses).toEqual([202, 409]);
+      expect(mockAddJob).toHaveBeenCalledTimes(2);
+    });
+
+  it('enforces RBAC, org modify scope, strict schema (no keys over HTTP), and log redaction',
+    async () => {
+    // Viewer rejected with 403 on write, allowed on GET readback without secrets
+      currentUser = {
+        _id: 'user-viewer',
+        username: 'viewer',
+        defaultOrg: { _id: orgId.toString() },
+        perms: { ...preDefinedPermissions.organization_viewer }
+      };
+      const viewerPost = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(viewerPost.status).toBe(403);
+
+      const viewerGet = await httpRequest({
+        method: 'GET',
+        urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+      });
+      expect(viewerGet.status).toBe(200);
+      assertNoKeysLeaked(viewerGet.raw);
+
+      // Manager without org modify scope rejected with 403
+      currentUser = {
+        _id: 'user-manager',
+        username: 'ops-admin',
+        defaultOrg: { _id: orgId.toString() },
+        perms: { ...preDefinedPermissions.organization_manager }
+      };
+      getAccessTokenOrgList.mockResolvedValueOnce([]);
+      const scopeRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(scopeRes.status).toBe(403);
+
+      // Attempting to send tunnelKeys via HTTP rejected with 400
+      const badBody = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: {
+          usePrivateEndpoints: true,
+          target: canaryTargetGuard(),
+          tunnelKeys: CANARY_KEYS
+        }
+      });
+      expect(badBody.status).toBe(400);
+      expect(mockAddJob).not.toHaveBeenCalled();
+
+      // Redaction defense-in-depth covers IPsec crypto-key and integr-key
+      const scrubbed = redact({
+        ipsec: {
+          'local-sa': {
+            'crypto-key': CANARY_KEYS.key1,
+            'integr-key': CANARY_KEYS.key2
+          }
+        }
+      });
+      expect(scrubbed.ipsec['local-sa']['crypto-key']).toBe('[REDACTED]');
+      expect(scrubbed.ipsec['local-sa']['integr-key']).toBe('[REDACTED]');
+    });
+
+  it('keeps durable lock when Queue A rejects with JobError containing saved job, ' +
+     'and recovers cleanly on rollback',
+  async () => {
+    const jobErr = new Error('updateSyncState failed after Kue save');
+    jobErr.job = { id: 'uncertain-a-1' };
+    mockAddJob.mockRejectedValueOnce(jobErr);
+
+    const res = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+
+    expect(res.status).toBe(502);
+    expect(res.body.status).toBe('partial_queue_failed');
+    expect(res.body.rollbackRequired).toBe(true);
+    expect(res.body.ids).toEqual(['uncertain-a-1']);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('enqueue_uncertain');
+    expect(tX1X4.endpointReprovision.deviceA.jobId).toBe('uncertain-a-1');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('not_queued');
+
+    mockAddJob.mockClear();
+    const rbRes = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRes.status).toBe(202);
+    expect(rbRes.body.ids).toHaveLength(1);
+    expect(mockAddJob).toHaveBeenCalledTimes(1);
+    expect(mockAddJob.mock.calls[0][0]).toBe('x1-machine');
+
+    const rbJobA = rbRes.body.ids[0];
+    await dispatcher.complete(rbJobA, jobsById.get(rbJobA).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    assertCanaryIdentityPreserved(false);
+  });
+
+  it('handles job remove callback, deviceQueue error callback signature, stale operationId ' +
+     'callbacks, rollback pre-queue/partial failure + retry, and post-commit no-op',
+  async () => {
+    // 1. Start reprovision, then trigger deviceQueue remove callback on jobB
+    const startRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(startRes.status).toBe(202);
+    const [jobAId, jobBId] = startRes.body.ids;
+    const oldJobA = jobsById.get(jobAId);
+    const oldJobB = jobsById.get(jobBId);
+
+    await registeredRemoveCallbacks.tunnelEndpointReprovision(oldJobB);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('removed');
+
+    // 2. Rollback fails BEFORE Queue A -> MUST preserve pending=true & state=failed
+    mockAddJob.mockRejectedValueOnce(new Error('Transient Redis down before rollback Queue A'));
+    const rbFailPreA = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbFailPreA.status).toBe(502);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+
+    // 3. Rollback partial queue failure (A queued, B fails) -> rollback_failed, retry ok
+    const defaultAddJob = mockAddJob.getMockImplementation();
+    mockAddJob
+      .mockImplementationOnce(defaultAddJob)
+      .mockRejectedValueOnce(new Error('Queue B error during rollback'));
+    const rbPartial = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbPartial.status).toBe(502);
+    expect(rbPartial.body.status).toBe('rollback_failed');
+    expect(rbPartial.body.rollbackRequired).toBe(true);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('rollback_failed');
+
+    // 4. Retry rollback -> succeeds queueing both; stale callback from op1 is ignored
+    mockAddJob.mockClear();
+    const rbRetry = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRetry.status).toBe(202);
+    const [rbJobA, rbJobB] = rbRetry.body.ids;
+
+    // Stale completion from oldJobA (op1) must NOT affect op3
+    await dispatcher.complete(oldJobA.id, oldJobA.data.response);
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('queued');
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+
+    // Complete rollback jobs
+    await dispatcher.complete(rbJobA, jobsById.get(rbJobA).data.response);
+    await dispatcher.complete(rbJobB, jobsById.get(rbJobB).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    assertCanaryIdentityPreserved(false);
+
+    // 5. Rollback when already at baseline returns 200 no_change with zero jobs
+    mockAddJob.mockClear();
+    const rbNoOp = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbNoOp.status).toBe(200);
+    expect(rbNoOp.body.status).toBe('no_change');
+    expect(rbNoOp.body.reprovisioned).toBe(false);
+    expect(mockAddJob).not.toHaveBeenCalled();
+
+    // 6. Test deviceQueue.callErrorRegisteredCallback signature (passes job.data.response wrapper)
+    const start2 = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(start2.status).toBe(202);
+    const job2B = jobsById.get(start2.body.ids[1]);
+    await registeredErrorCallbacks.tunnelEndpointReprovision(job2B.id, job2B.data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('failed');
+  });
+
+  it('keeps pendingTunnelModification locked if DB persistence fails AFTER Queue B, ' +
+     'and recovers via fallback/reconcile on rollback',
+  async () => {
+    const origFindOneAndUpdate = Tunnels.findOneAndUpdate.getMockImplementation();
+    let callCount = 0;
+    Tunnels.findOneAndUpdate.mockImplementation((filter, update, options) => {
+      callCount += 1;
+      // Call 1: lock (preparing), Call 2: persist jobA, Call 3: finalizeQueuedState -> throw
+      if (callCount === 3) {
+        return {
+          populate: jest.fn().mockReturnThis(),
+          then: (res, rej) =>
+            Promise.reject(new Error('Transient Mongo write timeout')).then(res, rej)
+        };
+      }
+      return origFindOneAndUpdate(filter, update, options);
+    });
+
+    const res = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+
+    expect(res.status).toBe(500);
+    expect(res.body.status).toBe('state_persist_failed');
+    expect(res.body.rollbackRequired).toBe(true);
+    expect(res.body.ids).toHaveLength(2);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('partial_queue_failed');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('enqueue_uncertain');
+
+    // Restore normal DB and verify rollback restores both devices cleanly
+    Tunnels.findOneAndUpdate.mockImplementation(origFindOneAndUpdate);
+    mockAddJob.mockClear();
+    const rbRes = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRes.status).toBe(202);
+    expect(rbRes.body.ids).toHaveLength(2);
+    expect(mockAddJob).toHaveBeenCalledTimes(2);
+
+    const [rbJobA, rbJobB] = rbRes.body.ids;
+    await dispatcher.complete(rbJobA, jobsById.get(rbJobA).data.response);
+    await dispatcher.complete(rbJobB, jobsById.get(rbJobB).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    assertCanaryIdentityPreserved(false);
+    assertOtherFivePairsUntouched();
+  });
+});

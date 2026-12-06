@@ -37,6 +37,8 @@ const SENSITIVE_FRAGMENTS = [
   'refreshjwt',
   'presharedkey',
   'tunnelkey',
+  'cryptokey',
+  'integrkey',
   'cakey',
   'serverkey',
   'clientkey',

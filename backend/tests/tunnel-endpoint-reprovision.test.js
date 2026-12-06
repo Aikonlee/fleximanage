@@ -95,9 +95,11 @@ jest.mock('redis', () => ({
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
 const { preDefinedPermissions } = require('../models/membership');
 const Tunnels = require('../models/tunnels');
+const TunnelIDs = require('../models/tunnelids');
 const Organizations = require('../models/organizations');
 const { devices: DevicesModel } = require('../models/devices');
 const dispatcher = require('../deviceLogic/dispatcher');
+const tunnelEndpointReprovision = require('../deviceLogic/tunnelEndpointReprovision');
 const openapiRouter = require('../utils/openapiRouter');
 const { redact } = require('../utils/redact');
 
@@ -201,6 +203,11 @@ function matchCondition (actual, expected) {
         if (list.includes(normVal(actual))) return false;
       } else if (op === '$ne') {
         if (normVal(actual) === normVal(val)) return false;
+      } else if (op === '$eq') {
+        if (normVal(actual) !== normVal(val)) return false;
+      } else if (op === '$exists') {
+        const exists = actual !== undefined;
+        if (exists !== Boolean(val)) return false;
       } else {
         throw new Error(`Unsupported query operator in test store: ${op}`);
       }
@@ -228,6 +235,13 @@ function applyUpdate (doc, update = {}) {
   if (update.$set) {
     for (const [k, v] of Object.entries(update.$set)) {
       setPath(doc, k, v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+    }
+  }
+  if (update.$inc) {
+    for (const [k, delta] of Object.entries(update.$inc)) {
+      const cur = getPath(doc, k);
+      const base = typeof cur === 'number' ? cur : 0;
+      setPath(doc, k, base + delta);
     }
   }
   for (const [k, v] of Object.entries(update)) {
@@ -490,6 +504,7 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
       org: orgId,
       num,
       isActive: true,
+      lifecycleGeneration: 0,
       isPending: false,
       deviceAconf: true,
       deviceBconf: true,
@@ -556,9 +571,28 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
     mockGetJobById.mockImplementation(async (id) => jobsById.get(String(id)) || null);
 
     jest.spyOn(Organizations, 'findOne').mockImplementation(() => chainable(() => makeOrgDoc()));
+    jest.spyOn(Organizations, 'findById').mockImplementation(() => chainable(() => makeOrgDoc()));
+    jest.spyOn(DevicesModel, 'find').mockImplementation(async (filter = {}) => {
+      const requested = filter._id?.$in ? new Set(filter._id.$in.map(String)) : null;
+      return Array.from(devicesById.values()).filter(
+        d => !requested || requested.has(d._id.toString())
+      );
+    });
     jest.spyOn(DevicesModel, 'aggregate').mockReturnValue({
       allowDiskUse: jest.fn().mockResolvedValue([])
     });
+
+    let nextAllocatedTunnelNum = 6;
+    jest.spyOn(TunnelIDs, 'findOneAndUpdate').mockImplementation(async () => {
+      nextAllocatedTunnelNum += 1;
+      return { nextAvailID: nextAllocatedTunnelNum };
+    });
+
+    jest.spyOn(Tunnels, 'find').mockImplementation((filter = {}) => chainable((opts) => {
+      return tunnelStore
+        .filter(t => matchesFilter(t, filter))
+        .map(doc => populateDoc(doc, opts));
+    }));
 
     jest.spyOn(Tunnels, 'findOne').mockImplementation((filter) => chainable((opts) => {
       const doc = tunnelStore.find(t => matchesFilter(t, filter));
@@ -566,8 +600,36 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
     }));
 
     jest.spyOn(Tunnels, 'findOneAndUpdate').mockImplementation((filter, update, options = {}) => {
-      const doc = tunnelStore.find(t => matchesFilter(t, filter));
-      if (!doc) return chainable(() => null);
+      let doc = tunnelStore.find(t => matchesFilter(t, filter));
+      if (!doc) {
+        if (options.upsert) {
+          // Enforce unique { org, num } index like MongoDB
+          const dup = tunnelStore.find(
+            t => normVal(t.org) === normVal(filter.org) && t.num === filter.num
+          );
+          if (dup) {
+            const dupErr = new Error('E11000 duplicate key error collection: tunnels');
+            dupErr.code = 11000;
+            return {
+              populate: jest.fn().mockReturnThis(),
+              select: jest.fn().mockReturnThis(),
+              then: (res, rej) => Promise.reject(dupErr).then(res, rej)
+            };
+          }
+          doc = {
+            _id: new mongoose.Types.ObjectId(),
+            org: filter.org,
+            num: filter.num,
+            lifecycleGeneration: 0,
+            isActive: false,
+            pendingTunnelModification: false,
+            endpointReprovision: null
+          };
+          tunnelStore.push(doc);
+        } else {
+          return chainable(() => null);
+        }
+      }
       const before = cloneDoc(doc);
       applyUpdate(doc, update);
       return chainable((opts) => populateDoc(options.new ? doc : before, opts));
@@ -578,6 +640,22 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
       if (!doc) return { matchedCount: 0, modifiedCount: 0 };
       applyUpdate(doc, update);
       return { matchedCount: 1, modifiedCount: 1 };
+    });
+
+    jest.spyOn(Tunnels, 'bulkWrite').mockImplementation(async (ops) => {
+      let matchedCount = 0;
+      let modifiedCount = 0;
+      for (const op of ops) {
+        if (op.updateOne) {
+          const doc = tunnelStore.find(t => matchesFilter(t, op.updateOne.filter));
+          if (doc) {
+            applyUpdate(doc, op.updateOne.update);
+            matchedCount += 1;
+            modifiedCount += 1;
+          }
+        }
+      }
+      return { matchedCount, modifiedCount };
     });
   });
 
@@ -1275,6 +1353,457 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
     expect(tX1X4.pendingTunnelModification).toBe(false);
     expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
     assertCanaryIdentityPreserved(false);
+    assertOtherFivePairsUntouched();
+  });
+
+  it('F1: fails closed on delete while reprovision/lock active, clears op on clean soft-delete,' +
+     ' bumps lifecycleGeneration across delete/recreate, and fences stale callbacks/reconcile',
+  async () => {
+    // 1. Start reprovision on canary X1<->X4 at lifecycleGeneration 0
+    const startRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(startRes.status).toBe(202);
+    const [gen0JobAId, gen0JobBId] = startRes.body.ids;
+    const gen0JobA = jobsById.get(gen0JobAId);
+    const gen0JobB = jobsById.get(gen0JobBId);
+    expect(gen0JobA.data.response.data.tunnelGeneration).toBe(0);
+    expect(gen0JobB.data.response.data.tunnelGeneration).toBe(0);
+    expect(tX1X4.lifecycleGeneration).toBe(0);
+    expect(tX1X4.endpointReprovision.tunnelGeneration).toBe(0);
+
+    // 2. DELETE /api/tunnels/:id MUST fail closed (409) and NOT destroy active op or lock
+    const delApiActive = await httpRequest({
+      method: 'DELETE',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}?org=${orgId.toString()}`
+    });
+    expect(delApiActive.status).toBe(409);
+    expect(tX1X4.isActive).toBe(true);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('queued');
+    expect(tX1X4.lifecycleGeneration).toBe(0);
+
+    // 3. Manager apply deltunnels (delTunnel) MUST also fail closed while op is active
+    mockAddJob.mockClear();
+    const delMgrActive = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'deltunnels',
+        tunnels: { [tX1X4._id.toString()]: true }
+      }
+    });
+    expect(mockAddJob).not.toHaveBeenCalled();
+    expect(delMgrActive.body.message).toContain(
+      'Cannot delete tunnel while a modification or endpoint reprovision operation is active'
+    );
+    expect(tX1X4.isActive).toBe(true);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('queued');
+    expect(tX1X4.lifecycleGeneration).toBe(0);
+
+    // 4. Fail job B -> still active/recoverable failed op -> BOTH delete paths still fail closed
+    await dispatcher.error(gen0JobBId, gen0JobB.data.response);
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+    const delApiFailed = await httpRequest({
+      method: 'DELETE',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}?org=${orgId.toString()}`
+    });
+    expect(delApiFailed.status).toBe(409);
+    expect(tX1X4.isActive).toBe(true);
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+
+    // 5. Roll back to terminal rolled_back state -> now explicitly no active op
+    mockAddJob.mockClear();
+    const rbRes = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRes.status).toBe(202);
+    const [rbJobA, rbJobB] = rbRes.body.ids;
+    await dispatcher.complete(rbJobA, jobsById.get(rbJobA).data.response);
+    await dispatcher.complete(rbJobB, jobsById.get(rbJobB).data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+
+    // 6. Now soft-delete via delTunnel succeeds, clears endpointReprovision, bumps generation
+    mockAddJob.mockClear();
+    const delClean = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'deltunnels',
+        tunnels: { [tX1X4._id.toString()]: true }
+      }
+    });
+    expect(delClean.status).toBe(202);
+    expect(tX1X4.isActive).toBe(false);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision).toBeNull();
+    expect(tX1X4.lifecycleGeneration).toBe(1);
+
+    // Stale callbacks while inactive MUST be ignored
+    expect(await dispatcher.complete(gen0JobAId, gen0JobA.data.response)).toBeNull();
+    expect(await dispatcher.error(gen0JobBId, gen0JobB.data.response)).toBeNull();
+    expect(await registeredRemoveCallbacks.tunnelEndpointReprovision(gen0JobB)).toBeNull();
+    expect(tX1X4.isActive).toBe(false);
+    expect(tX1X4.endpointReprovision).toBeNull();
+
+    // 7. Reactivate the SAME _id and num=4 via addTunnel -> generation increments, zero inheritance
+    mockAddJob.mockClear();
+    const recreateRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'tunnels',
+        devices: { [x1Id.toString()]: true, [x4Id.toString()]: true },
+        meta: {
+          tunnelType: 'site-to-site',
+          pathLabels: [],
+          topology: 'fullMesh',
+          advancedOptions: {
+            routing: 'ospf',
+            usePrivateEndpoints: false
+          }
+        }
+      }
+    });
+    expect(recreateRes.status).toBe(202);
+    expect(tX1X4._id.toString()).toBe(origCanarySnapshot._id);
+    expect(tX1X4.num).toBe(4);
+    expect(tX1X4.isActive).toBe(true);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision).toBeNull();
+    expect(tX1X4.lifecycleGeneration).toBeGreaterThanOrEqual(2);
+    const recreatedGen = tX1X4.lifecycleGeneration;
+
+    // 8. Start a new reprovision on reactivated tunnel -> uses new lifecycleGeneration
+    //    Restore canary keys for reprovision test
+    tX1X4.tunnelKeys = { ...CANARY_KEYS };
+    mockAddJob.mockClear();
+    const gen2Start = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(gen2Start.status).toBe(202);
+    expect(tX1X4.endpointReprovision.tunnelGeneration).toBe(recreatedGen);
+    const [gen2JobAId, gen2JobBId] = gen2Start.body.ids;
+    const gen2JobA = jobsById.get(gen2JobAId);
+    const gen2JobB = jobsById.get(gen2JobBId);
+
+    // Stale-generation and missing-generation callbacks (even with matching operationId!) ignored
+    const wrongGenPayload = {
+      ...gen2JobA.data.response,
+      data: { ...gen2JobA.data.response.data, tunnelGeneration: 0 }
+    };
+    const missingGenPayload = {
+      ...gen2JobA.data.response,
+      data: { ...gen2JobA.data.response.data }
+    };
+    delete missingGenPayload.data.tunnelGeneration;
+    expect(await dispatcher.complete(gen2JobAId, wrongGenPayload)).toBeNull();
+    expect(await dispatcher.complete(gen2JobAId, missingGenPayload)).toBeNull();
+    expect(await dispatcher.error(gen2JobBId, wrongGenPayload)).toBeNull();
+    expect(await registeredRemoveCallbacks.tunnelEndpointReprovision({
+      ...gen2JobB,
+      data: { response: wrongGenPayload }
+    })).toBeNull();
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('queued');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('queued');
+    expect(tX1X4.endpointReprovision.state).toBe('queued');
+
+    // tryCommitOperation and reconcileOperationFromQueue refuse mismatched generation
+    const staleSnapshot = {
+      ...cloneDoc(tX1X4),
+      endpointReprovision: {
+        ...cloneDoc(tX1X4).endpointReprovision,
+        tunnelGeneration: 0,
+        deviceA: { ...tX1X4.endpointReprovision.deviceA, status: 'completed' },
+        deviceB: { ...tX1X4.endpointReprovision.deviceB, status: 'completed' }
+      }
+    };
+    await tunnelEndpointReprovision.tryCommitOperation(
+      staleSnapshot,
+      tX1X4.endpointReprovision.operationId,
+      'queued'
+    );
+    expect(tX1X4.endpointReprovision.state).toBe('queued');
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    jobsById.get(gen2JobAId)._state = 'complete';
+    jobsById.get(gen2JobBId)._state = 'complete';
+    await tunnelEndpointReprovision.reconcileOperationFromQueue(
+      { ...cloneDoc(tX1X4), lifecycleGeneration: recreatedGen + 1 },
+      [orgId.toString()]
+    );
+    expect(tX1X4.endpointReprovision.state).toBe('queued');
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    // Matching generation completes and commits cleanly
+    await dispatcher.complete(gen2JobAId, gen2JobA.data.response);
+    await dispatcher.complete(gen2JobBId, gen2JobB.data.response);
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.state).toBe('completed');
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(true);
+
+    // 9. Clean DELETE /api/tunnels/:id clears terminal op and increments lifecycleGeneration
+    const delApiClean = await httpRequest({
+      method: 'DELETE',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}?org=${orgId.toString()}`
+    });
+    expect(delApiClean.status).toBe(200);
+    expect(tX1X4.isActive).toBe(false);
+    expect(tX1X4.endpointReprovision).toBeNull();
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.lifecycleGeneration).toBe(recreatedGen + 1);
+
+    // 10. Reactivation denied if an inactive slot somehow still carries an active op/lock
+    tX1X4.pendingTunnelModification = true;
+    tX1X4.endpointReprovision = {
+      operationId: 'orphaned-op',
+      tunnelGeneration: tX1X4.lifecycleGeneration,
+      action: 'reprovision',
+      state: 'queued'
+    };
+    const genBeforeBlockedReactivate = tX1X4.lifecycleGeneration;
+    mockAddJob.mockClear();
+    const newSlotRes = await httpRequest({
+      method: 'POST',
+      urlPath: `/api/devices/apply?org=${orgId.toString()}`,
+      body: {
+        method: 'tunnels',
+        devices: { [x1Id.toString()]: true, [x4Id.toString()]: true },
+        meta: {
+          tunnelType: 'site-to-site',
+          pathLabels: [],
+          topology: 'fullMesh',
+          advancedOptions: { routing: 'ospf', usePrivateEndpoints: false }
+        }
+      }
+    });
+    expect(newSlotRes.status).toBe(202);
+    // Locked inactive slot num=4 was NOT reactivated or overwritten; new slot num=7 was allocated
+    expect(tX1X4.isActive).toBe(false);
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.endpointReprovision.operationId).toBe('orphaned-op');
+    expect(tX1X4.lifecycleGeneration).toBe(genBeforeBlockedReactivate);
+    const allocatedNew = tunnelStore.find(t => t.num === 7);
+    expect(allocatedNew).toBeDefined();
+    expect(allocatedNew.isActive).toBe(true);
+    expect(allocatedNew.endpointReprovision).toBeNull();
+    assertOtherFivePairsUntouched();
+  });
+
+  it('F4: concurrent fast callbacks during persistA and finalizeQueuedState never clobber ' +
+     'completed/failed/removed/enqueue_uncertain and commit only when both satisfied',
+  async () => {
+    const defaultAddJob = mockAddJob.getMockImplementation();
+
+    // Case 1: Ultra-fast complete for BOTH A and B fires BEFORE finalizeQueuedState writes side B
+    mockAddJob
+      .mockImplementationOnce(async (...args) => {
+        const jobA = await defaultAddJob(...args);
+        jobA._state = 'complete';
+        // Fire fast Device A complete BEFORE persist jobA runs
+        await dispatcher.complete(jobA.id, jobA.data.response);
+        return jobA;
+      })
+      .mockImplementationOnce(async (...args) => {
+        const jobB = await defaultAddJob(...args);
+        jobB._state = 'complete';
+        // Fire fast Device B complete BEFORE finalizeQueuedState writes deviceB
+        await dispatcher.complete(jobB.id, jobB.data.response);
+        return jobB;
+      });
+
+    const fastBothRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(fastBothRes.status).toBe(202);
+    // Neither deviceA nor deviceB was clobbered back to 'queued'; both converged and committed!
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('completed');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('completed');
+    expect(tX1X4.endpointReprovision.deviceA.jobId).toBe(fastBothRes.body.ids[0]);
+    expect(tX1X4.endpointReprovision.deviceB.jobId).toBe(fastBothRes.body.ids[1]);
+    expect(tX1X4.endpointReprovision.state).toBe('completed');
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    assertCanaryIdentityPreserved(true);
+
+    // Case 2: Rollback where ONLY Device B completes ultra-fast before finalizeQueuedState;
+    //         deviceB must remain 'completed' (never clobbered to 'queued') and NOT commit early
+    mockAddJob.mockClear();
+    mockAddJob
+      .mockImplementationOnce(defaultAddJob)
+      .mockImplementationOnce(async (...args) => {
+        const jobB = await defaultAddJob(...args);
+        jobB._state = 'complete';
+        await dispatcher.complete(jobB.id, jobB.data.response);
+        return jobB;
+      });
+
+    const fastBOnlyRb = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(fastBOnlyRb.status).toBe(202);
+    expect(tX1X4.endpointReprovision.state).toBe('rollback_queued');
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('queued');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('completed');
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(true);
+
+    // Completing A now finishes rollback cleanly
+    const fastBOnlyJobA = fastBOnlyRb.body.ids[0];
+    await dispatcher.complete(fastBOnlyJobA, jobsById.get(fastBOnlyJobA).data.response);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    assertCanaryIdentityPreserved(false);
+
+    // Case 3: Ultra-fast Device B error callback fires BEFORE finalizeQueuedState writes side B
+    mockAddJob.mockClear();
+    mockAddJob
+      .mockImplementationOnce(defaultAddJob)
+      .mockImplementationOnce(async (...args) => {
+        const jobB = await defaultAddJob(...args);
+        jobB._state = 'failed';
+        await dispatcher.error(jobB.id, {
+          ...jobB.data.response,
+          data: {
+            ...jobB.data.response.data,
+            error: 'Fast broker reject on B'
+          }
+        });
+        return jobB;
+      });
+
+    const fastBErrRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(fastBErrRes.status).toBe(202);
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('failed');
+    expect(tX1X4.endpointReprovision.deviceB.error).toBe('Fast broker reject on B');
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    // Reset to clean state via rollback
+    mockAddJob.mockClear();
+    const rbReset1 = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    const [rb1A, rb1B] = rbReset1.body.ids;
+    await dispatcher.complete(rb1A, jobsById.get(rb1A).data.response);
+    await dispatcher.complete(rb1B, jobsById.get(rb1B).data.response);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+
+    // Case 4: Mid-finalize race — Device B remove callback fires BETWEEN side B write
+    //         and CAS transition preparing -> queued
+    mockAddJob.mockClear();
+    const origFindOneAndUpdate = Tunnels.findOneAndUpdate.getMockImplementation();
+    let injectedMidRace = false;
+    let capturedJobB = null;
+    mockAddJob
+      .mockImplementationOnce(defaultAddJob)
+      .mockImplementationOnce(async (...args) => {
+        capturedJobB = await defaultAddJob(...args);
+        return capturedJobB;
+      });
+    Tunnels.findOneAndUpdate.mockImplementation((filter, update, options) => {
+      // Intercept the CAS transition from preparing -> queued right before it executes
+      if (!injectedMidRace &&
+          filter['endpointReprovision.state'] === 'preparing' &&
+          update.$set?.['endpointReprovision.state'] === 'queued' &&
+          capturedJobB) {
+        injectedMidRace = true;
+        // Simulate concurrent remove callback mutating deviceB to 'removed' mid-flight
+        tX1X4.endpointReprovision.deviceB.status = 'removed';
+        tX1X4.endpointReprovision.deviceB.error = 'Job removed mid-finalize';
+      }
+      return origFindOneAndUpdate(filter, update, options);
+    });
+
+    const midRaceRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    Tunnels.findOneAndUpdate.mockImplementation(origFindOneAndUpdate);
+    expect(midRaceRes.status).toBe(202);
+    expect(injectedMidRace).toBe(true);
+    // CAS refused preparing -> queued and reconciled to failed!
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('removed');
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    // Case 5: Direct finalizeQueuedState MUST NOT overwrite enqueue_uncertain on deviceB
+    tX1X4.endpointReprovision.state = 'preparing';
+    tX1X4.endpointReprovision.deviceB.status = 'enqueue_uncertain';
+    tX1X4.endpointReprovision.deviceB.error = 'Uncertain queue save';
+    const uncertainFinal = await tunnelEndpointReprovision.finalizeQueuedState({
+      tunnelId: tX1X4._id.toString(),
+      orgId: orgId.toString(),
+      operationId: tX1X4.endpointReprovision.operationId,
+      tunnelGeneration: tX1X4.lifecycleGeneration,
+      preparingState: 'preparing',
+      queuedState: 'queued',
+      failedState: 'failed',
+      sideBUpdate: { jobId: '9999', status: 'queued' }
+    });
+    expect(uncertainFinal.endpointReprovision.deviceB.status).toBe('enqueue_uncertain');
+    expect(uncertainFinal.endpointReprovision.state).toBe('failed');
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+
+    // Reset to clean state via rollback
+    mockAddJob.mockClear();
+    const rbReset2 = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    const [rb2A, rb2B] = rbReset2.body.ids;
+    await dispatcher.complete(rb2A, jobsById.get(rb2A).data.response);
+    await dispatcher.complete(rb2B, jobsById.get(rb2B).data.response);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+
+    // Case 6: Ultra-fast Device A error callback BEFORE persist jobA aborts before Device B
+    mockAddJob.mockClear();
+    mockAddJob.mockImplementationOnce(async (...args) => {
+      const jobA = await defaultAddJob(...args);
+      jobA._state = 'failed';
+      await dispatcher.error(jobA.id, {
+        ...jobA.data.response,
+        data: {
+          ...jobA.data.response.data,
+          error: 'Fast broker reject on A'
+        }
+      });
+      return jobA;
+    });
+
+    const fastAErrRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(fastAErrRes.status).toBe(502);
+    expect(mockAddJob).toHaveBeenCalledTimes(1); // Device B never enqueued!
+    expect(tX1X4.endpointReprovision.deviceA.status).toBe('failed');
+    expect(tX1X4.endpointReprovision.deviceB.status).toBe('not_queued');
+    expect(tX1X4.endpointReprovision.state).toBe('failed');
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
     assertOtherFivePairsUntouched();
   });
 });

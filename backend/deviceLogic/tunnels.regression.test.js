@@ -420,7 +420,9 @@ describe('tunnel destination selection (per-tunnel explicit opt-in only)', () =>
       }
     );
 
-    expect(capturedUpdate.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(capturedUpdate.$set.advancedOptions.usePrivateEndpoints).toBe(false);
+    expect(capturedUpdate.$set.endpointReprovision).toBeNull();
+    expect(capturedUpdate.$inc.lifecycleGeneration).toBe(1);
 
     // Rejects usePrivateEndpoints=true with 400 before any DB write or job enqueue when
     // strict same-LAN subnet/gateway invariants fail

@@ -6,13 +6,14 @@ const crypto = require('crypto');
 const mongoose = require('mongoose');
 const configs = require('../configs')();
 const Tunnels = require('../models/tunnels');
-const connections = require('../websocket/Connections')();
+const getConnections = () => require('../websocket/Connections')();
 const deviceQueues = require('../utils/deviceQueue')(
   configs.get('kuePrefix'),
   configs.get('redisUrl')
 );
 const logger = require('../logging/logging')({ module: module.filename, type: 'job' });
 const {
+  ACTIVE_REPROVISION_STATES,
   prepareTunnelAddJob,
   prepareTunnelRemoveJob
 } = require('./tunnels');
@@ -41,7 +42,42 @@ const TERMINAL_STATES = new Set([
   'rolled_back'
 ]);
 
+const SIDE_FAILURE_STATUSES = [
+  'failed',
+  'removed',
+  'enqueue_failed',
+  'enqueue_uncertain'
+];
+
 const PREPARING_STALE_MS = 30000;
+
+function isValidGeneration (value) {
+  return Number.isInteger(value) && value >= 0;
+}
+
+function getTunnelGeneration (tunnel) {
+  return isValidGeneration(tunnel?.lifecycleGeneration) ? tunnel.lifecycleGeneration : 0;
+}
+
+function withGenerationMatch (filter, generation) {
+  if (generation === 0) {
+    const genCondition = {
+      $or: [
+        { lifecycleGeneration: 0 },
+        { lifecycleGeneration: { $exists: false } },
+        { lifecycleGeneration: null }
+      ]
+    };
+    if (filter.$and) {
+      return { ...filter, $and: [...filter.$and, genCondition] };
+    }
+    if (filter.$or) {
+      return { ...filter, $and: [genCondition] };
+    }
+    return { ...filter, ...genCondition };
+  }
+  return { ...filter, lifecycleGeneration: generation };
+}
 
 const DEVICE_POPULATE_FIELDS =
   '_id machineId name hostname versions interfaces IKEv2 bgp staticroutes';
@@ -149,6 +185,7 @@ function sanitizeReprovisionState (op) {
   const plain = toPlain(op);
   return {
     operationId: plain.operationId || '',
+    tunnelGeneration: isValidGeneration(plain.tunnelGeneration) ? plain.tunnelGeneration : 0,
     action: plain.action || '',
     state: plain.state || '',
     previousUsePrivateEndpoints: plain.previousUsePrivateEndpoints === true,
@@ -172,6 +209,7 @@ function sanitizeTunnelSummary (tunnel) {
     org: toIdString(plain.org),
     num: plain.num,
     isActive: plain.isActive === true,
+    lifecycleGeneration: getTunnelGeneration(plain),
     isPending: plain.isPending === true,
     pendingTunnelModification: plain.pendingTunnelModification === true,
     encryptionMethod: plain.encryptionMethod || '',
@@ -286,7 +324,14 @@ function isSideSatisfied (side, allowNotRequired) {
 
 async function tryCommitOperation (tunnelDoc, operationId, expectedState) {
   const op = tunnelDoc?.endpointReprovision;
-  if (!op || op.operationId !== operationId || op.state !== expectedState) {
+  if (!tunnelDoc || tunnelDoc.isActive !== true ||
+      !op || op.operationId !== operationId || op.state !== expectedState) {
+    return tunnelDoc;
+  }
+
+  const tunnelGeneration = op.tunnelGeneration;
+  if (!isValidGeneration(tunnelGeneration) ||
+      getTunnelGeneration(tunnelDoc) !== tunnelGeneration) {
     return tunnelDoc;
   }
 
@@ -304,7 +349,10 @@ async function tryCommitOperation (tunnelDoc, operationId, expectedState) {
     {
       _id: tunnelDoc._id,
       org: toIdString(tunnelDoc.org),
+      isActive: true,
+      lifecycleGeneration: tunnelGeneration,
       'endpointReprovision.operationId': operationId,
+      'endpointReprovision.tunnelGeneration': tunnelGeneration,
       'endpointReprovision.state': expectedState,
       'endpointReprovision.deviceA.status': sideCondition,
       'endpointReprovision.deviceB.status': sideCondition
@@ -329,6 +377,7 @@ async function tryCommitOperation (tunnelDoc, operationId, expectedState) {
         orgId: toIdString(tunnelDoc.org),
         num: tunnelDoc.num,
         operationId,
+        tunnelGeneration,
         state: terminalState,
         usePrivateEndpoints: committedUsePrivate
       }
@@ -339,28 +388,54 @@ async function tryCommitOperation (tunnelDoc, operationId, expectedState) {
   return tunnelDoc;
 }
 
-async function markSideFailed ({ tunnelId, orgId, operationId, side, status, errorMessage }) {
-  if (!tunnelId || !orgId || !operationId || !['deviceA', 'deviceB'].includes(side)) {
+async function markSideFailed ({
+  tunnelId,
+  orgId,
+  operationId,
+  tunnelGeneration,
+  jobId = null,
+  side,
+  status,
+  errorMessage
+}) {
+  if (!tunnelId || !orgId || !operationId || !isValidGeneration(tunnelGeneration) ||
+      !['deviceA', 'deviceB'].includes(side)) {
     return null;
   }
 
   const now = new Date();
+  const jobIdStr = jobId != null ? String(jobId) : null;
+  const sideFilter = {
+    _id: new mongoose.Types.ObjectId(tunnelId),
+    org: orgId,
+    isActive: true,
+    lifecycleGeneration: tunnelGeneration,
+    'endpointReprovision.operationId': operationId,
+    'endpointReprovision.tunnelGeneration': tunnelGeneration,
+    'endpointReprovision.state': { $nin: Array.from(TERMINAL_STATES) },
+    [`endpointReprovision.${side}.status`]: { $ne: 'completed' }
+  };
+  if (jobIdStr != null) {
+    sideFilter.$or = [
+      { [`endpointReprovision.${side}.jobId`]: jobIdStr },
+      { [`endpointReprovision.${side}.jobId`]: null }
+    ];
+  }
+
+  const sideSet = {
+    [`endpointReprovision.${side}.status`]: status,
+    [`endpointReprovision.${side}.error`]: errorMessage || 'Job failed',
+    [`endpointReprovision.${side}.updatedAt`]: now,
+    'endpointReprovision.lastError': errorMessage || 'Job failed',
+    'endpointReprovision.updatedAt': now
+  };
+  if (jobIdStr != null) {
+    sideSet[`endpointReprovision.${side}.jobId`] = jobIdStr;
+  }
+
   const updated = await Tunnels.findOneAndUpdate(
-    {
-      _id: new mongoose.Types.ObjectId(tunnelId),
-      org: orgId,
-      'endpointReprovision.operationId': operationId,
-      'endpointReprovision.state': { $nin: Array.from(TERMINAL_STATES) }
-    },
-    {
-      $set: {
-        [`endpointReprovision.${side}.status`]: status,
-        [`endpointReprovision.${side}.error`]: errorMessage || 'Job failed',
-        [`endpointReprovision.${side}.updatedAt`]: now,
-        'endpointReprovision.lastError': errorMessage || 'Job failed',
-        'endpointReprovision.updatedAt': now
-      }
-    },
+    sideFilter,
+    { $set: sideSet },
     { new: true }
   );
 
@@ -379,7 +454,10 @@ async function markSideFailed ({ tunnelId, orgId, operationId, side, status, err
       {
         _id: updated._id,
         org: orgId,
+        isActive: true,
+        lifecycleGeneration: tunnelGeneration,
         'endpointReprovision.operationId': operationId,
+        'endpointReprovision.tunnelGeneration': tunnelGeneration,
         'endpointReprovision.state': curState
       },
       {
@@ -403,6 +481,7 @@ async function markSideFailed ({ tunnelId, orgId, operationId, side, status, err
 const complete = async (jobId, data) => {
   const payload = data && !data.operationId && data.data ? data.data : data;
   if (!payload || !payload.tunnelId || !payload.org || !payload.operationId ||
+      !isValidGeneration(payload.tunnelGeneration) ||
       !['deviceA', 'deviceB'].includes(payload.side)) {
     logger.warn('Tunnel endpoint reprovision complete callback received invalid payload', {
       params: { jobId: jobId != null ? String(jobId) : null }
@@ -410,7 +489,7 @@ const complete = async (jobId, data) => {
     return null;
   }
 
-  const { tunnelId, org, operationId, side } = payload;
+  const { tunnelId, org, operationId, tunnelGeneration, side } = payload;
   const now = new Date();
   const jobIdStr = jobId != null ? String(jobId) : null;
 
@@ -419,8 +498,12 @@ const complete = async (jobId, data) => {
       {
         _id: new mongoose.Types.ObjectId(tunnelId),
         org,
+        isActive: true,
+        lifecycleGeneration: tunnelGeneration,
         'endpointReprovision.operationId': operationId,
+        'endpointReprovision.tunnelGeneration': tunnelGeneration,
         'endpointReprovision.state': { $nin: Array.from(TERMINAL_STATES) },
+        [`endpointReprovision.${side}.status`]: { $nin: ['failed', 'removed'] },
         $or: [
           { [`endpointReprovision.${side}.jobId`]: jobIdStr },
           { [`endpointReprovision.${side}.jobId`]: null }
@@ -454,6 +537,7 @@ const complete = async (jobId, data) => {
         tunnelId,
         org,
         operationId,
+        tunnelGeneration,
         side,
         jobId: jobIdStr,
         error: err.message
@@ -471,6 +555,7 @@ const complete = async (jobId, data) => {
 const error = async (jobId, res) => {
   const payload = res && !res.operationId && res.data ? res.data : res;
   if (!payload || !payload.tunnelId || !payload.org || !payload.operationId ||
+      !isValidGeneration(payload.tunnelGeneration) ||
       !['deviceA', 'deviceB'].includes(payload.side)) {
     logger.warn('Tunnel endpoint reprovision error callback received invalid payload', {
       params: { jobId: jobId != null ? String(jobId) : null }
@@ -483,6 +568,8 @@ const error = async (jobId, res) => {
       tunnelId: payload.tunnelId,
       orgId: payload.org,
       operationId: payload.operationId,
+      tunnelGeneration: payload.tunnelGeneration,
+      jobId: jobId != null ? String(jobId) : null,
       side: payload.side,
       status: 'failed',
       errorMessage: payload.error || 'Device reprovision job failed'
@@ -492,6 +579,7 @@ const error = async (jobId, res) => {
       params: {
         tunnelId: payload.tunnelId,
         operationId: payload.operationId,
+        tunnelGeneration: payload.tunnelGeneration,
         side: payload.side,
         jobId: jobId != null ? String(jobId) : null,
         error: err.message
@@ -508,6 +596,7 @@ const remove = async (job) => {
   if (!job || job._state === 'complete') return null;
   const payload = job?.data?.response?.data;
   if (!payload || !payload.tunnelId || !payload.org || !payload.operationId ||
+      !isValidGeneration(payload.tunnelGeneration) ||
       !['deviceA', 'deviceB'].includes(payload.side)) {
     return null;
   }
@@ -517,6 +606,8 @@ const remove = async (job) => {
       tunnelId: payload.tunnelId,
       orgId: payload.org,
       operationId: payload.operationId,
+      tunnelGeneration: payload.tunnelGeneration,
+      jobId: job.id != null ? String(job.id) : null,
       side: payload.side,
       status: 'removed',
       errorMessage: 'Job removed from queue before completion'
@@ -526,6 +617,7 @@ const remove = async (job) => {
       params: {
         tunnelId: payload.tunnelId,
         operationId: payload.operationId,
+        tunnelGeneration: payload.tunnelGeneration,
         side: payload.side,
         jobId: job.id != null ? String(job.id) : null,
         error: err.message
@@ -558,12 +650,26 @@ async function readQueueJobSummary (jobId) {
  */
 async function reconcileOperationFromQueue (tunnel, orgList) {
   const op = tunnel?.endpointReprovision;
-  if (!op) {
+  if (!op || tunnel.isActive !== true) {
     return tunnel;
   }
 
   const orgId = toIdString(tunnel.org);
   const tunnelId = toIdString(tunnel._id);
+  const tunnelGeneration = getTunnelGeneration(tunnel);
+
+  if (!isValidGeneration(op.tunnelGeneration) || op.tunnelGeneration !== tunnelGeneration) {
+    logger.warn('Ignoring endpoint reprovision with mismatched tunnel generation', {
+      params: {
+        tunnelId,
+        orgId,
+        operationId: op.operationId,
+        opGeneration: op.tunnelGeneration,
+        tunnelGeneration
+      }
+    });
+    return tunnel;
+  }
 
   // Recover a stale preparing state left behind by a crash or DB outage after lock acquisition
   if (op.state === 'preparing' || op.state === 'rollback_preparing') {
@@ -579,7 +685,10 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
         {
           _id: tunnel._id,
           org: orgId,
+          isActive: true,
+          lifecycleGeneration: tunnelGeneration,
           'endpointReprovision.operationId': op.operationId,
+          'endpointReprovision.tunnelGeneration': tunnelGeneration,
           'endpointReprovision.state': op.state
         },
         {
@@ -615,6 +724,7 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
         tunnelId,
         org: orgId,
         operationId: op.operationId,
+        tunnelGeneration,
         side
       });
       changed = true;
@@ -623,6 +733,8 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
         tunnelId,
         orgId,
         operationId: op.operationId,
+        tunnelGeneration,
+        jobId: sideInfo.jobId,
         side,
         status: 'failed',
         errorMessage: summary.error || 'Job failed in device queue'
@@ -633,6 +745,8 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
         tunnelId,
         orgId,
         operationId: op.operationId,
+        tunnelGeneration,
+        jobId: sideInfo.jobId,
         side,
         status: 'removed',
         errorMessage: 'Job missing from device queue before completion'
@@ -641,7 +755,17 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
     }
   }
 
-  if (!changed) return tunnel;
+  if (!changed) {
+    const isRollback = op.state === 'rollback_queued';
+    if (isSideSatisfied(op.deviceA, isRollback) && isSideSatisfied(op.deviceB, isRollback)) {
+      const committed = await tryCommitOperation(tunnel, op.operationId, op.state);
+      if (committed && committed.endpointReprovision?.state !== op.state) {
+        const reloaded = await loadPopulatedTunnel(tunnelId, orgList);
+        return reloaded || tunnel;
+      }
+    }
+    return tunnel;
+  }
   const reloaded = await loadPopulatedTunnel(tunnelId, orgList);
   return reloaded || tunnel;
 }
@@ -655,10 +779,14 @@ async function enqueueSideJob ({
   tunnelId,
   num,
   operationId,
+  tunnelGeneration,
   action,
   side,
   deviceId
 }) {
+  if (!isValidGeneration(tunnelGeneration)) {
+    throw new Error(`Invalid tunnel generation for ${side}`);
+  }
   const job = await deviceQueues.addJob(
     machineId,
     username,
@@ -671,6 +799,7 @@ async function enqueueSideJob ({
         org: orgId,
         num,
         operationId,
+        tunnelGeneration,
         action,
         side,
         deviceId,
@@ -690,51 +819,92 @@ async function finalizeQueuedState ({
   tunnelId,
   orgId,
   operationId,
+  tunnelGeneration,
   preparingState,
   queuedState,
   failedState,
   sideBUpdate
 }) {
-  const now = new Date();
-  const updateSet = {
-    'endpointReprovision.updatedAt': now
-  };
-  if (sideBUpdate) {
-    updateSet['endpointReprovision.deviceB.jobId'] = sideBUpdate.jobId;
-    updateSet['endpointReprovision.deviceB.status'] = sideBUpdate.status;
-    updateSet['endpointReprovision.deviceB.error'] = '';
-    updateSet['endpointReprovision.deviceB.updatedAt'] = now;
+  if (!isValidGeneration(tunnelGeneration)) {
+    throw createHttpError(500, 'Invalid tunnel generation during queued state finalization');
   }
 
-  // First record deviceB jobId without clobbering deviceA (which may already have completed/failed)
-  let doc = await Tunnels.findOneAndUpdate(
-    {
-      _id: new mongoose.Types.ObjectId(tunnelId),
-      org: orgId,
-      'endpointReprovision.operationId': operationId
-    },
-    { $set: updateSet },
-    { new: true }
-  );
+  const now = new Date();
+  const tunnelObjectId = new mongoose.Types.ObjectId(tunnelId);
+  const baseFilter = {
+    _id: tunnelObjectId,
+    org: orgId,
+    isActive: true,
+    lifecycleGeneration: tunnelGeneration,
+    'endpointReprovision.operationId': operationId,
+    'endpointReprovision.tunnelGeneration': tunnelGeneration
+  };
 
+  // 1. Only write deviceB fields if deviceB is still pending (never clobber fast callbacks
+  //    or uncertain state: completed/failed/removed/enqueue_uncertain)
+  if (sideBUpdate) {
+    await Tunnels.findOneAndUpdate(
+      {
+        ...baseFilter,
+        'endpointReprovision.state': preparingState,
+        'endpointReprovision.deviceB.status': 'pending'
+      },
+      {
+        $set: {
+          'endpointReprovision.deviceB.jobId': sideBUpdate.jobId,
+          'endpointReprovision.deviceB.status': sideBUpdate.status,
+          'endpointReprovision.deviceB.error': '',
+          'endpointReprovision.deviceB.updatedAt': now,
+          'endpointReprovision.updatedAt': now
+        }
+      },
+      { new: true }
+    );
+  }
+
+  // 2. Re-read authoritative state after side B write so concurrent fast callbacks are observed
+  let doc = await Tunnels.findOne(baseFilter);
   if (!doc || !doc.endpointReprovision) {
     throw createHttpError(500, 'Failed to persist queued endpoint reprovision state');
   }
 
-  const op = doc.endpointReprovision;
-  const anySideFailed = [op.deviceA?.status, op.deviceB?.status].some(
-    s => s === 'failed' || s === 'removed'
-  );
-
-  if (op.state === preparingState) {
-    const nextState = anySideFailed ? failedState : queuedState;
-    const transitioned = await Tunnels.findOneAndUpdate(
+  // Backfill deviceB.jobId ONLY if still null without touching status/error
+  if (sideBUpdate?.jobId && doc.endpointReprovision.deviceB?.jobId == null) {
+    const backfilled = await Tunnels.findOneAndUpdate(
       {
-        _id: doc._id,
-        org: orgId,
-        'endpointReprovision.operationId': operationId,
-        'endpointReprovision.state': preparingState
+        ...baseFilter,
+        'endpointReprovision.deviceB.jobId': null
       },
+      {
+        $set: {
+          'endpointReprovision.deviceB.jobId': sideBUpdate.jobId,
+          'endpointReprovision.updatedAt': new Date()
+        }
+      },
+      { new: true }
+    );
+    if (backfilled) doc = backfilled;
+  }
+
+  // 3. CAS transition from preparingState ONLY if state is unchanged (and no side failed
+  //    when transitioning to queuedState); re-read/reconcile on CAS miss
+  const op = doc.endpointReprovision;
+  if (op.state === preparingState) {
+    const anySideFailed = [op.deviceA?.status, op.deviceB?.status].some(
+      s => SIDE_FAILURE_STATUSES.includes(s)
+    );
+    const nextState = anySideFailed ? failedState : queuedState;
+    const casFilter = {
+      ...baseFilter,
+      'endpointReprovision.state': preparingState
+    };
+    if (!anySideFailed) {
+      casFilter['endpointReprovision.deviceA.status'] = { $nin: SIDE_FAILURE_STATUSES };
+      casFilter['endpointReprovision.deviceB.status'] = { $nin: SIDE_FAILURE_STATUSES };
+    }
+
+    const transitioned = await Tunnels.findOneAndUpdate(
+      casFilter,
       {
         $set: {
           'endpointReprovision.state': nextState,
@@ -743,10 +913,40 @@ async function finalizeQueuedState ({
       },
       { new: true }
     );
-    if (transitioned) doc = transitioned;
+    if (transitioned) {
+      doc = transitioned;
+    } else {
+      const refreshed = await Tunnels.findOne(baseFilter);
+      if (!refreshed || !refreshed.endpointReprovision) {
+        throw createHttpError(500, 'Failed to persist queued endpoint reprovision state');
+      }
+      doc = refreshed;
+      const refreshedOp = doc.endpointReprovision;
+      if (refreshedOp.state === preparingState) {
+        const refreshedFailed = [refreshedOp.deviceA?.status, refreshedOp.deviceB?.status].some(
+          s => SIDE_FAILURE_STATUSES.includes(s)
+        );
+        if (refreshedFailed) {
+          const failedDoc = await Tunnels.findOneAndUpdate(
+            {
+              ...baseFilter,
+              'endpointReprovision.state': preparingState
+            },
+            {
+              $set: {
+                'endpointReprovision.state': failedState,
+                'endpointReprovision.updatedAt': new Date()
+              }
+            },
+            { new: true }
+          );
+          if (failedDoc) doc = failedDoc;
+        }
+      }
+    }
   }
 
-  // Handle ultra-fast completion if callbacks already completed all required sides
+  // 4. Commit ONLY if both sides are satisfied and state is unchanged at queuedState
   if (doc.endpointReprovision?.state === queuedState) {
     doc = await tryCommitOperation(doc, operationId, queuedState);
   }
@@ -758,6 +958,7 @@ async function executeSideQueueSequence ({
   tunnel,
   orgId,
   operationId,
+  tunnelGeneration,
   action,
   user,
   targetUsePrivateEndpoints,
@@ -774,14 +975,22 @@ async function executeSideQueueSequence ({
   const deviceB = tunnel.deviceB;
   const username = user?.username || 'system';
   const actionLabel = action === 'rollback' ? 'Rollback' : 'Reprovision';
+  const failedState = action === 'rollback' ? 'rollback_failed' : 'failed';
+  const opBaseFilter = {
+    _id: tunnel._id,
+    org: orgId,
+    isActive: true,
+    lifecycleGeneration: tunnelGeneration,
+    'endpointReprovision.operationId': operationId,
+    'endpointReprovision.tunnelGeneration': tunnelGeneration
+  };
 
   const restorePriorLockBeforeAnyJob = async () => {
     try {
       await Tunnels.updateOne(
         {
-          _id: tunnel._id,
-          org: orgId,
-          'endpointReprovision.operationId': operationId
+          ...opBaseFilter,
+          'endpointReprovision.state': preparingState
         },
         {
           $set: {
@@ -792,7 +1001,7 @@ async function executeSideQueueSequence ({
       );
     } catch (restoreErr) {
       logger.error('Failed to release reprovision lock after pre-queue error', {
-        params: { tunnelId, orgId, operationId, error: restoreErr.message }
+        params: { tunnelId, orgId, operationId, tunnelGeneration, error: restoreErr.message }
       });
     }
   };
@@ -817,6 +1026,7 @@ async function executeSideQueueSequence ({
   }
 
   // Re-verify connectivity right before Queue A
+  const connections = getConnections();
   if (needA && !connections.isConnected(deviceA.machineId)) {
     await restorePriorLockBeforeAnyJob();
     throw createHttpError(
@@ -847,6 +1057,7 @@ async function executeSideQueueSequence ({
         tunnelId,
         num: tunnel.num,
         operationId,
+        tunnelGeneration,
         action,
         side: 'deviceA',
         deviceId: toIdString(deviceA._id)
@@ -860,13 +1071,13 @@ async function executeSideQueueSequence ({
         throw createHttpError(502, `Failed to queue ${action} job for deviceA: ${errA.message}`);
       }
 
-      // Kue saved the job before updateSyncState failed -> keep durable lock!
+      // Kue saved the job before updateSyncState failed -> keep durable lock without clobbering
       const now = new Date();
-      await Tunnels.updateOne(
+      const uncertainRes = await Tunnels.updateOne(
         {
-          _id: tunnel._id,
-          org: orgId,
-          'endpointReprovision.operationId': operationId
+          ...opBaseFilter,
+          'endpointReprovision.state': preparingState,
+          'endpointReprovision.deviceA.status': 'pending'
         },
         {
           $set: {
@@ -883,6 +1094,22 @@ async function executeSideQueueSequence ({
           }
         }
       );
+      if (!uncertainRes || uncertainRes.matchedCount === 0) {
+        await Tunnels.updateOne(
+          {
+            ...opBaseFilter,
+            'endpointReprovision.state': preparingState
+          },
+          {
+            $set: {
+              pendingTunnelModification: true,
+              'endpointReprovision.state': partialFailState,
+              'endpointReprovision.lastError': errA.message,
+              'endpointReprovision.updatedAt': now
+            }
+          }
+        );
+      }
       return {
         code: 502,
         body: {
@@ -896,14 +1123,14 @@ async function executeSideQueueSequence ({
       };
     }
 
-    // Persist Job A ID durably before touching Device B
+    // Persist Job A ID durably before touching Device B without clobbering fast callbacks
     try {
       const now = new Date();
-      const persistedA = await Tunnels.findOneAndUpdate(
+      let docA = await Tunnels.findOneAndUpdate(
         {
-          _id: tunnel._id,
-          org: orgId,
-          'endpointReprovision.operationId': operationId
+          ...opBaseFilter,
+          'endpointReprovision.state': preparingState,
+          'endpointReprovision.deviceA.status': 'pending'
         },
         {
           $set: {
@@ -916,17 +1143,86 @@ async function executeSideQueueSequence ({
         },
         { new: true }
       );
-      if (!persistedA) {
-        throw new Error('Tunnel operation record missing while persisting job A');
+      if (!docA) {
+        docA = await Tunnels.findOne(opBaseFilter);
+        if (!docA || !docA.endpointReprovision) {
+          throw new Error('Tunnel operation record missing while persisting job A');
+        }
+        if (docA.endpointReprovision.deviceA?.jobId == null) {
+          const backfilledA = await Tunnels.findOneAndUpdate(
+            {
+              ...opBaseFilter,
+              'endpointReprovision.deviceA.jobId': null
+            },
+            {
+              $set: {
+                'endpointReprovision.deviceA.jobId': jobAId,
+                'endpointReprovision.updatedAt': new Date()
+              }
+            },
+            { new: true }
+          );
+          if (backfilledA) docA = backfilledA;
+        }
+        const opA = docA.endpointReprovision;
+        const sideAFailed = SIDE_FAILURE_STATUSES.includes(opA.deviceA?.status);
+        if (opA.state !== preparingState || sideAFailed) {
+          if (needB && opA.deviceB?.status === 'pending') {
+            const markedB = await Tunnels.findOneAndUpdate(
+              {
+                ...opBaseFilter,
+                'endpointReprovision.deviceB.status': 'pending'
+              },
+              {
+                $set: {
+                  'endpointReprovision.deviceB.status': 'not_queued',
+                  'endpointReprovision.deviceB.updatedAt': new Date(),
+                  'endpointReprovision.updatedAt': new Date()
+                }
+              },
+              { new: true }
+            );
+            if (markedB) docA = markedB;
+          }
+          if (docA.endpointReprovision?.state === preparingState) {
+            const failedDocA = await Tunnels.findOneAndUpdate(
+              {
+                ...opBaseFilter,
+                'endpointReprovision.state': preparingState
+              },
+              {
+                $set: {
+                  'endpointReprovision.state': failedState,
+                  'endpointReprovision.updatedAt': new Date()
+                }
+              },
+              { new: true }
+            );
+            if (failedDocA) docA = failedDocA;
+          }
+          return {
+            code: 502,
+            body: {
+              status: docA.endpointReprovision?.state || failedState,
+              reprovisioned: false,
+              rollbackRequired: true,
+              operationId,
+              ids: jobIds,
+              message: docA.endpointReprovision?.lastError ||
+                'Device A job failed before device B enqueue',
+              tunnel: sanitizeTunnelSummary(docA),
+              endpointReprovision: sanitizeReprovisionState(docA.endpointReprovision)
+            }
+          };
+        }
       }
     } catch (persistAErr) {
       // Do NOT clear pendingTunnelModification; job A is already queued
       try {
         await Tunnels.updateOne(
           {
-            _id: tunnel._id,
-            org: orgId,
-            'endpointReprovision.operationId': operationId
+            ...opBaseFilter,
+            'endpointReprovision.state': preparingState
           },
           {
             $set: {
@@ -961,11 +1257,11 @@ async function executeSideQueueSequence ({
       const devBLabel = deviceB.hostname || deviceB.machineId;
       const reason = `Device ${devBLabel} disconnected before job enqueue`;
       const now = new Date();
-      const partialDoc = await Tunnels.findOneAndUpdate(
+      let partialDoc = await Tunnels.findOneAndUpdate(
         {
-          _id: tunnel._id,
-          org: orgId,
-          'endpointReprovision.operationId': operationId
+          ...opBaseFilter,
+          'endpointReprovision.state': preparingState,
+          'endpointReprovision.deviceB.status': 'pending'
         },
         {
           $set: {
@@ -981,10 +1277,13 @@ async function executeSideQueueSequence ({
         },
         { new: true }
       );
+      if (!partialDoc) {
+        partialDoc = await Tunnels.findOne(opBaseFilter);
+      }
       return {
         code: 409,
         body: {
-          status: partialFailState,
+          status: partialDoc?.endpointReprovision?.state || partialFailState,
           reprovisioned: false,
           rollbackRequired: true,
           operationId,
@@ -1006,6 +1305,7 @@ async function executeSideQueueSequence ({
         tunnelId,
         num: tunnel.num,
         operationId,
+        tunnelGeneration,
         action,
         side: 'deviceB',
         deviceId: toIdString(deviceB._id)
@@ -1015,11 +1315,11 @@ async function executeSideQueueSequence ({
       const uncertainBId = errB?.job?.id != null ? String(errB.job.id) : null;
       if (uncertainBId) jobIds.push(uncertainBId);
       const now = new Date();
-      const partialDoc = await Tunnels.findOneAndUpdate(
+      let partialDoc = await Tunnels.findOneAndUpdate(
         {
-          _id: tunnel._id,
-          org: orgId,
-          'endpointReprovision.operationId': operationId
+          ...opBaseFilter,
+          'endpointReprovision.state': preparingState,
+          'endpointReprovision.deviceB.status': 'pending'
         },
         {
           $set: {
@@ -1037,10 +1337,28 @@ async function executeSideQueueSequence ({
         },
         { new: true }
       );
+      if (!partialDoc) {
+        partialDoc = await Tunnels.findOneAndUpdate(
+          {
+            ...opBaseFilter,
+            'endpointReprovision.state': preparingState
+          },
+          {
+            $set: {
+              pendingTunnelModification: true,
+              'endpointReprovision.state': partialFailState,
+              'endpointReprovision.lastError': errB.message,
+              'endpointReprovision.updatedAt': now
+            }
+          },
+          { new: true }
+        );
+        if (!partialDoc) partialDoc = await Tunnels.findOne(opBaseFilter);
+      }
       return {
         code: 502,
         body: {
-          status: partialFailState,
+          status: partialDoc?.endpointReprovision?.state || partialFailState,
           reprovisioned: false,
           rollbackRequired: true,
           operationId,
@@ -1060,34 +1378,54 @@ async function executeSideQueueSequence ({
       tunnelId,
       orgId,
       operationId,
+      tunnelGeneration,
       preparingState,
       queuedState,
-      failedState: action === 'rollback' ? 'rollback_failed' : 'failed',
+      failedState,
       sideBUpdate: needB ? { jobId: jobBId, status: 'queued' } : null
     });
   } catch (persistBErr) {
-    // Best-effort fallback to mark failed state with jobBId; pendingTunnelModification stays true
+    // Best-effort fallback to mark failed state without clobbering progressed side B
     try {
-      const fallbackSet = {
-        pendingTunnelModification: true,
-        'endpointReprovision.state': partialFailState,
-        'endpointReprovision.lastError': persistBErr.message,
-        'endpointReprovision.updatedAt': new Date()
-      };
+      const now = new Date();
+      let updatedFallback = null;
       if (needB && jobBId) {
-        fallbackSet['endpointReprovision.deviceB.jobId'] = jobBId;
-        fallbackSet['endpointReprovision.deviceB.status'] = 'enqueue_uncertain';
-        fallbackSet['endpointReprovision.deviceB.error'] = persistBErr.message;
-        fallbackSet['endpointReprovision.deviceB.updatedAt'] = new Date();
+        updatedFallback = await Tunnels.updateOne(
+          {
+            ...opBaseFilter,
+            'endpointReprovision.state': preparingState,
+            'endpointReprovision.deviceB.status': 'pending'
+          },
+          {
+            $set: {
+              pendingTunnelModification: true,
+              'endpointReprovision.state': partialFailState,
+              'endpointReprovision.lastError': persistBErr.message,
+              'endpointReprovision.updatedAt': now,
+              'endpointReprovision.deviceB.jobId': jobBId,
+              'endpointReprovision.deviceB.status': 'enqueue_uncertain',
+              'endpointReprovision.deviceB.error': persistBErr.message,
+              'endpointReprovision.deviceB.updatedAt': now
+            }
+          }
+        );
       }
-      await Tunnels.updateOne(
-        {
-          _id: tunnel._id,
-          org: orgId,
-          'endpointReprovision.operationId': operationId
-        },
-        { $set: fallbackSet }
-      );
+      if (!updatedFallback || updatedFallback.matchedCount === 0) {
+        await Tunnels.updateOne(
+          {
+            ...opBaseFilter,
+            'endpointReprovision.state': preparingState
+          },
+          {
+            $set: {
+              pendingTunnelModification: true,
+              'endpointReprovision.state': partialFailState,
+              'endpointReprovision.lastError': persistBErr.message,
+              'endpointReprovision.updatedAt': now
+            }
+          }
+        );
+      }
     } catch {
       // Primary DB write already failed; pendingTunnelModification stays true from lock
     }
@@ -1110,6 +1448,7 @@ async function executeSideQueueSequence ({
       orgId,
       num: tunnel.num,
       operationId,
+      tunnelGeneration,
       action,
       ids: jobIds,
       state: finalizedDoc.endpointReprovision?.state
@@ -1232,7 +1571,8 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
   });
 
   const orgId = toIdString(tunnel.org);
-  const atomicTargetFilter = {
+  const tunnelGeneration = getTunnelGeneration(tunnel);
+  const atomicTargetFilter = withGenerationMatch({
     _id: tunnel._id,
     org: { $in: orgList },
     num: guard.num,
@@ -1243,8 +1583,9 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     isActive: true,
     peer: null,
     isPending: { $ne: true },
-    pendingTunnelModification: { $ne: true }
-  };
+    pendingTunnelModification: { $ne: true },
+    'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+  }, tunnelGeneration);
 
   if (prevEffective === nextEffective) {
     const updatedNoReprov = await Tunnels.findOneAndUpdate(
@@ -1268,6 +1609,7 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     };
   }
 
+  const connections = getConnections();
   if (!connections.isConnected(tunnel.deviceA.machineId)) {
     throw createHttpError(
       409,
@@ -1289,9 +1631,11 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     atomicTargetFilter,
     {
       $set: {
+        lifecycleGeneration: tunnelGeneration,
         pendingTunnelModification: true,
         endpointReprovision: {
           operationId,
+          tunnelGeneration,
           action: 'reprovision',
           state: 'preparing',
           previousUsePrivateEndpoints: prevUsePrivate,
@@ -1335,6 +1679,7 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     tunnel: lockedTunnel,
     orgId,
     operationId,
+    tunnelGeneration,
     action: 'reprovision',
     user,
     targetUsePrivateEndpoints: usePrivateEndpoints,
@@ -1401,7 +1746,8 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
   }
 
   const orgId = toIdString(tunnel.org);
-  const baseTargetFilter = {
+  const tunnelGeneration = getTunnelGeneration(tunnel);
+  const baseTargetFilter = withGenerationMatch({
     _id: tunnel._id,
     org: { $in: orgList },
     num: guard.num,
@@ -1412,7 +1758,7 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     isActive: true,
     peer: null,
     isPending: { $ne: true }
-  };
+  }, tunnelGeneration);
 
   let rollbackTarget;
   let needA = true;
@@ -1421,6 +1767,15 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
   let priorPendingFlag;
 
   if (existingOp && RECOVERABLE_FAILED_STATES.has(existingOp.state)) {
+    const existingOpGen = isValidGeneration(existingOp.tunnelGeneration)
+      ? existingOp.tunnelGeneration
+      : 0;
+    if (existingOpGen !== tunnelGeneration) {
+      throw createHttpError(
+        409,
+        'Cannot rollback endpoint reprovision from a mismatched tunnel lifecycle generation'
+      );
+    }
     rollbackTarget = existingOp.previousUsePrivateEndpoints === true;
     // If deviceB was provably never queued during partial_queue_failed, only restore deviceA
     if (
@@ -1437,6 +1792,9 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
       'endpointReprovision.operationId': existingOp.operationId,
       'endpointReprovision.state': existingOp.state
     };
+    if (isValidGeneration(existingOp.tunnelGeneration)) {
+      casFilter['endpointReprovision.tunnelGeneration'] = existingOp.tunnelGeneration;
+    }
     priorPendingFlag = true;
   } else if (tunnel.pendingTunnelModification === true) {
     throw createHttpError(409, 'Tunnel modification is already in progress');
@@ -1460,7 +1818,8 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     needB = true;
     casFilter = {
       ...baseTargetFilter,
-      pendingTunnelModification: { $ne: true }
+      pendingTunnelModification: { $ne: true },
+      'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
     };
     priorPendingFlag = false;
   }
@@ -1472,6 +1831,7 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     );
   }
 
+  const connections = getConnections();
   if (needA && !connections.isConnected(tunnel.deviceA.machineId)) {
     throw createHttpError(
       409,
@@ -1493,9 +1853,11 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     casFilter,
     {
       $set: {
+        lifecycleGeneration: tunnelGeneration,
         pendingTunnelModification: true,
         endpointReprovision: {
           operationId,
+          tunnelGeneration,
           action: 'rollback',
           state: 'rollback_preparing',
           previousUsePrivateEndpoints: rollbackTarget,
@@ -1539,6 +1901,7 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     tunnel: lockedTunnel,
     orgId,
     operationId,
+    tunnelGeneration,
     action: 'rollback',
     user,
     targetUsePrivateEndpoints: rollbackTarget,
@@ -1576,6 +1939,7 @@ async function getReprovisionStatus ({ tunnelId, orgList }) {
   const op = sanitizeReprovisionState(tunnel.endpointReprovision);
   const machineA = tunnel.deviceA?.machineId || op?.deviceA?.machineId || '';
   const machineB = tunnel.deviceB?.machineId || op?.deviceB?.machineId || '';
+  const connections = getConnections();
   const connectedA = machineA ? connections.isConnected(machineA) : false;
   const connectedB = machineB ? connections.isConnected(machineB) : false;
 
@@ -1631,10 +1995,13 @@ async function getReprovisionStatus ({ tunnelId, orgList }) {
 
 module.exports = {
   DISPATCHER_METHOD,
+  ACTIVE_REPROVISION_STATES,
   startReprovision,
   startRollback,
   getReprovisionStatus,
   reconcileOperationFromQueue,
+  finalizeQueuedState,
+  tryCommitOperation,
   complete,
   error,
   remove,

@@ -512,12 +512,24 @@ describe('Authorized POST /api/devices/apply targeted tunnel private-endpoint wo
       return chainableResult(matches.map(populateTunnel));
     });
 
+    const applyMongoUpdate = (row, update = {}) => {
+      if (update.$set) Object.assign(row, update.$set);
+      if (update.$inc) {
+        for (const [k, delta] of Object.entries(update.$inc)) {
+          row[k] = (typeof row[k] === 'number' ? row[k] : 0) + delta;
+        }
+      }
+      for (const [k, v] of Object.entries(update)) {
+        if (!k.startsWith('$')) row[k] = v;
+      }
+    };
+
     jest.spyOn(Tunnels, 'bulkWrite').mockImplementation(async (ops) => {
       for (const op of ops) {
         if (op.updateOne) {
           const targetId = op.updateOne.filter._id.toString();
           const row = tunnelStore.find(t => t._id.toString() === targetId);
-          if (row) Object.assign(row, op.updateOne.update);
+          if (row) applyMongoUpdate(row, op.updateOne.update);
         }
       }
       return { acknowledged: true };
@@ -528,7 +540,7 @@ describe('Authorized POST /api/devices/apply targeted tunnel private-endpoint wo
       if (query.isActive === false) {
         const inactive = tunnelStore.find(t => t.isActive === false);
         if (!inactive) return chainableResult(null);
-        Object.assign(inactive, update);
+        applyMongoUpdate(inactive, update);
         return chainableResult(inactive);
       }
       // Upsert by org + num
@@ -538,7 +550,7 @@ describe('Authorized POST /api/devices/apply targeted tunnel private-endpoint wo
           row = { _id: new mongoose.Types.ObjectId(), org: orgId, num: query.num };
           tunnelStore.push(row);
         }
-        Object.assign(row, update);
+        applyMongoUpdate(row, update);
         return chainableResult(populateTunnel(row));
       }
       return chainableResult(null);

@@ -135,6 +135,10 @@ const endpointReprovisionSchema = new Schema({
     type: String,
     required: true
   },
+  tunnelGeneration: {
+    type: Number,
+    default: 0
+  },
   action: {
     type: String,
     enum: ['reprovision', 'rollback'],
@@ -212,6 +216,11 @@ const tunnelSchema = new Schema({
   isActive: {
     type: Boolean,
     default: false
+  },
+  // Monotonic non-keyed lifecycle generation incremented on deactivation and reactivation
+  lifecycleGeneration: {
+    type: Number,
+    default: 0
   },
   encryptionMethod: {
     type: String,

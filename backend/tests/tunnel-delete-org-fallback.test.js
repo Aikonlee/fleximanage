@@ -86,8 +86,10 @@ describe('applyTunnelDel organization resolution', () => {
     expect(orgModel.findById).not.toHaveBeenCalled();
     expect(tunnelsModel.bulkWrite).toHaveBeenCalledTimes(1);
     const [ops] = tunnelsModel.bulkWrite.mock.calls[0];
-    expect(ops[0].updateOne.filter).toEqual({ _id: 'tun1', org: ORG_ID });
-    expect(ops[0].updateOne.update.tunnelKeys).toBeNull();
+    expect(ops[0].updateOne.filter).toEqual(expect.objectContaining({ _id: 'tun1', org: ORG_ID }));
+    expect(ops[0].updateOne.update.$set.tunnelKeys).toBeNull();
+    expect(ops[0].updateOne.update.$set.endpointReprovision).toBeNull();
+    expect(ops[0].updateOne.update.$inc.lifecycleGeneration).toBe(1);
     expect(res.message).toContain('Tunnel was in pending state');
   });
 

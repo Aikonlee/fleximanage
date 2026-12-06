@@ -53,6 +53,23 @@ const {
   shouldUsePrivateTunnelIps
 } = require('./tunnelEndpointSelection');
 
+const ACTIVE_REPROVISION_STATES = [
+  'preparing',
+  'queued',
+  'partial_queue_failed',
+  'failed',
+  'rollback_preparing',
+  'rollback_queued',
+  'rollback_failed'
+];
+
+const hasActiveTunnelOperation = (tunnel) => {
+  if (!tunnel) return false;
+  if (tunnel.pendingTunnelModification === true) return true;
+  const state = tunnel.endpointReprovision?.state;
+  return Boolean(state && ACTIVE_REPROVISION_STATES.includes(state));
+};
+
 const intersectIfcLabels = (ifcLabelsA, ifcLabelsB) => {
   const intersection = [];
   ifcLabelsA.forEach(label => {
@@ -912,10 +929,22 @@ const generateTunnelPromise = async (user, org, pathLabel, deviceA, deviceB,
     // Get a unique tunnel number
     // Search first in deleted tunnels
     const tunnelResp = await tunnelsModel.findOneAndUpdate(
-      // Query
-      { isActive: false, org: org },
-      // Update, make sure other query doesn't find the same number
-      { isActive: true },
+      // Query: never reactivate a slot with an active modification/reprovision lock
+      {
+        isActive: false,
+        org: org,
+        pendingTunnelModification: { $ne: true },
+        'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+      },
+      // Update: reserve slot, clear any terminal reprovision metadata, and bump generation
+      {
+        $set: {
+          isActive: true,
+          pendingTunnelModification: false,
+          endpointReprovision: null
+        },
+        $inc: { lifecycleGeneration: 1 }
+      },
       // Options
       { upsert: false }
     );
@@ -983,8 +1012,21 @@ const generateTunnelPromise = async (user, org, pathLabel, deviceA, deviceB,
     if (tunnelnum !== null && !err.message.includes('pending')) {
       try {
         await tunnelsModel.findOneAndUpdate(
-          { num: tunnelnum, isActive: true, org: org },
-          { isActive: false },
+          {
+            num: tunnelnum,
+            isActive: true,
+            org: org,
+            pendingTunnelModification: { $ne: true },
+            'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+          },
+          {
+            $set: {
+              isActive: false,
+              pendingTunnelModification: false,
+              endpointReprovision: null
+            },
+            $inc: { lifecycleGeneration: 1 }
+          },
           { upsert: false }
         );
       } catch (error) {
@@ -1461,37 +1503,44 @@ const addTunnel = async (
   }
 
   const tunnel = await tunnelsModel.findOneAndUpdate(
-    // Query, use the org and tunnel number
+    // Query, use the org and tunnel number; fail closed if an operation is active
     {
       org: org,
-      num: tunnelnum
+      num: tunnelnum,
+      pendingTunnelModification: { $ne: true },
+      'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
     },
     // Update
     {
-      isActive: true,
-      deviceAconf: false,
-      deviceBconf: false,
-      deviceA: deviceA._id,
-      interfaceA: deviceAIntf._id,
-      deviceB: peer ? null : deviceB._id,
-      interfaceB: peer ? null : deviceBIntf._id,
-      pathlabel: pathLabel,
-      isPending: isPending,
-      pendingType: pendingType,
-      pendingTime: isPending ? new Date() : '',
-      pendingReason: pendingReason,
-      encryptionMethod,
-      tunnelKeys,
-      advancedOptions: {
-        mtu,
-        mssClamp,
-        ospfCost,
-        ospfArea,
-        routing,
-        usePrivateEndpoints: !peer && usePrivateEndpoints === true
+      $set: {
+        isActive: true,
+        deviceAconf: false,
+        deviceBconf: false,
+        pendingTunnelModification: false,
+        endpointReprovision: null,
+        deviceA: deviceA._id,
+        interfaceA: deviceAIntf._id,
+        deviceB: peer ? null : deviceB._id,
+        interfaceB: peer ? null : deviceBIntf._id,
+        pathlabel: pathLabel,
+        isPending: isPending,
+        pendingType: pendingType,
+        pendingTime: isPending ? new Date() : '',
+        pendingReason: pendingReason,
+        encryptionMethod,
+        tunnelKeys,
+        advancedOptions: {
+          mtu,
+          mssClamp,
+          ospfCost,
+          ospfArea,
+          routing,
+          usePrivateEndpoints: !peer && usePrivateEndpoints === true
+        },
+        peer: peer ? peer._id : null,
+        notificationsSettings: notificationsSettings
       },
-      peer: peer ? peer._id : null,
-      notificationsSettings: notificationsSettings
+      $inc: { lifecycleGeneration: 1 }
     },
     // Options
     { upsert: true, new: true }
@@ -1501,16 +1550,30 @@ const addTunnel = async (
     .populate('peer')
     .populate('org');
 
+  if (!tunnel) {
+    throw new Error(
+      'Cannot activate tunnel while a modification or endpoint reprovision operation is active'
+    );
+  }
+
   if (!tunnel.deviceA || (!tunnel.peer && !tunnel.deviceB)) {
     await tunnelsModel.findOneAndUpdate({
-      org: org, num: tunnelnum
+      org: org,
+      num: tunnelnum,
+      isActive: true,
+      pendingTunnelModification: { $ne: true },
+      'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
     }, {
-      isActive: false,
-      deviceAconf: false,
-      deviceBconf: false,
-      pendingTunnelModification: false,
-      status: 'down',
-      tunnelKeys: null
+      $set: {
+        isActive: false,
+        deviceAconf: false,
+        deviceBconf: false,
+        pendingTunnelModification: false,
+        endpointReprovision: null,
+        status: 'down',
+        tunnelKeys: null
+      },
+      $inc: { lifecycleGeneration: 1 }
     });
     throw new Error('Some devices were removed');
   }
@@ -1672,7 +1735,7 @@ const applyTunnelDel = async (devices, user, data) => {
       matchPipeline,
       dataPipeline,
       filterPipeline
-    } = getTunnelsPipeline([data.org], filters);
+    } = getTunnelsPipeline([data.org], filters, true, true);
     const pipeline = [...matchPipeline, ...dataPipeline, ...filterPipeline];
     tunnelsArray = await tunnelsModel.aggregate(pipeline).allowDiskUse(true);
   }
@@ -1775,6 +1838,12 @@ const applyTunnelDel = async (devices, user, data) => {
 const delTunnel = async (tunnel, user, org, updateOps) => {
   const { _id, isPending, num, deviceA, deviceB, peer } = tunnel;
 
+  if (hasActiveTunnelOperation(tunnel)) {
+    throw new Error(
+      'Cannot delete tunnel while a modification or endpoint reprovision operation is active'
+    );
+  }
+
   // Check if tunnel used by any static route
   // const organization = await organizations.findOne({ _id: org }).lean();
   const { ip1, ip2 } = generateTunnelParams(num, org.tunnelRange);
@@ -1794,14 +1863,24 @@ const delTunnel = async (tunnel, user, org, updateOps) => {
 
   updateOps.push({
     updateOne: {
-      filter: { _id, org: org._id },
+      filter: {
+        _id,
+        org: org._id,
+        isActive: true,
+        pendingTunnelModification: { $ne: true },
+        'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+      },
       update: {
-        isActive: false,
-        deviceAconf: false,
-        deviceBconf: false,
-        pendingTunnelModification: false,
-        status: 'down',
-        tunnelKeys: null
+        $set: {
+          isActive: false,
+          deviceAconf: false,
+          deviceBconf: false,
+          pendingTunnelModification: false,
+          endpointReprovision: null,
+          status: 'down',
+          tunnelKeys: null
+        },
+        $inc: { lifecycleGeneration: 1 }
       },
       upsert: false
     }
@@ -2570,5 +2649,6 @@ module.exports = {
   prepareTunnelAddJob: prepareTunnelAddJob,
   prepareTunnelRemoveJob: prepareTunnelRemoveJob,
   sendAddTunnelsJobs: sendAddTunnelsJobs,
-  getTunnelConfigDependencies: getTunnelConfigDependencies
+  getTunnelConfigDependencies: getTunnelConfigDependencies,
+  ACTIVE_REPROVISION_STATES: ACTIVE_REPROVISION_STATES
 };

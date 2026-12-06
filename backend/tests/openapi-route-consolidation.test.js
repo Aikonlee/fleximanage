@@ -63,6 +63,7 @@ const selectQuery = (value) => ({
 beforeEach(() => {
   getAccessTokenOrgList.mockReset();
   jest.spyOn(Tunnels, 'findOneAndUpdate').mockReturnValue(selectQuery(null));
+  jest.spyOn(Tunnels, 'findOne').mockReturnValue(selectQuery(null));
 });
 
 afterEach(() => {
@@ -141,12 +142,20 @@ test('tunnelsDELETE rejects when the tunnel is missing', async () => {
   }));
   expect(result.payload).toBeUndefined();
   expect(Tunnels.findOneAndUpdate).toHaveBeenCalledWith(
-    {
+    expect.objectContaining({
       _id: expect.any(Object),
       org: { $in: [org] },
-      isActive: true
-    },
-    { isActive: false },
+      isActive: true,
+      pendingTunnelModification: { $ne: true }
+    }),
+    expect.objectContaining({
+      $set: expect.objectContaining({
+        isActive: false,
+        pendingTunnelModification: false,
+        endpointReprovision: null
+      }),
+      $inc: { lifecycleGeneration: 1 }
+    }),
     { new: true }
   );
 });

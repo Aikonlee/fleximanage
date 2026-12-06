@@ -87,7 +87,12 @@ const generateRandomKeys = () => {
  * Generates a pipeline for mongoose aggregate query to get filtered tunnels
  * @return {Array} an array of query stages
  */
-const getTunnelsPipeline = (orgList, filters, detailed = true) => {
+const getTunnelsPipeline = (
+  orgList,
+  filters,
+  detailed = true,
+  includeModificationState = false
+) => {
   const matchPipeline = [{
     $match: {
       org: { $in: orgList.map(o => new mongoose.Types.ObjectId(o)) },
@@ -286,6 +291,10 @@ const getTunnelsPipeline = (orgList, filters, detailed = true) => {
 
     project.$project['org._id'] = 1;
     project.$project['org.vxlanPort'] = 1;
+  }
+  if (includeModificationState) {
+    project.$project.pendingTunnelModification = 1;
+    project.$project['endpointReprovision.state'] = 1;
   }
   dataPipeline.push(project);
 

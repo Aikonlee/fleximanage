@@ -461,17 +461,45 @@ class TunnelsService {
       }
 
       logger.info('Deleting tunnel', { params: { tunnelId, orgIds: orgList } });
+      const tunnelObjectId = new mongoose.Types.ObjectId(tunnelId);
       const resp = await Tunnels.findOneAndUpdate(
         {
-          _id: new mongoose.Types.ObjectId(tunnelId),
+          _id: tunnelObjectId,
           org: { $in: orgList },
-          isActive: true
+          isActive: true,
+          pendingTunnelModification: { $ne: true },
+          'endpointReprovision.state': {
+            $nin: tunnelEndpointReprovision.ACTIVE_REPROVISION_STATES
+          }
         },
-        { isActive: false },
+        {
+          $set: {
+            isActive: false,
+            pendingTunnelModification: false,
+            endpointReprovision: null
+          },
+          $inc: { lifecycleGeneration: 1 }
+        },
         { new: true }
       ).select('-tunnelKeys');
 
       if (resp == null) {
+        const activeExisting = typeof Tunnels.findOne === 'function'
+          ? await Tunnels.findOne({
+            _id: tunnelObjectId,
+            org: { $in: orgList },
+            isActive: true
+          }).select('_id pendingTunnelModification endpointReprovision')
+          : null;
+        if (activeExisting) {
+          logger.warn('Refusing to delete tunnel with active modification or reprovision', {
+            params: { tunnelId, orgIds: orgList }
+          });
+          return Service.rejectResponse(
+            'Cannot delete tunnel while a modification or endpoint reprovision operation is active',
+            409
+          );
+        }
         logger.warn('Tunnel not found or already deleted', {
           params: { tunnelId, orgIds: orgList }
         });

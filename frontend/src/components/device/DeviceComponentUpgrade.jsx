@@ -32,10 +32,14 @@ export default function DeviceComponentUpgrade ({ device }) {
     setUpgradeResult(null);
     setDispatched(false);
     try {
-      const { data } = await api.post('/componentCandidates/check', { deviceUuid });
+      const { data } = await api.post(
+        '/componentCandidates/check',
+        { deviceUuid },
+        { timeout: 120_000 }
+      );
       setResult(data);
     } catch (error) {
-      setCheckError(error.response?.data?.error || error.message || '检查组件新版本失败');
+      setCheckError(error.response?.data?.error || error.message || 'Failed to check for component updates');
     } finally {
       setChecking(false);
     }
@@ -56,7 +60,7 @@ export default function DeviceComponentUpgrade ({ device }) {
       setDispatched(true);
       setResult(previous => previous ? { ...previous, allowlisted: true } : previous);
     } catch (error) {
-      setUpgradeError(error.response?.data?.error || error.message || '组件升级下发失败');
+      setUpgradeError(error.response?.data?.error || error.message || 'Failed to dispatch component upgrade');
     } finally {
       setUpgrading(false);
     }
@@ -72,11 +76,11 @@ export default function DeviceComponentUpgrade ({ device }) {
           disabled={checking || upgrading}
         >
           {checking
-            ? <><Spinner size="sm" className="me-2" />检查中...</>
-            : <><FaSearch className="me-1" />检查组件新版本</>}
+            ? <><Spinner size="sm" className="me-2" />Checking...</>
+            : <><FaSearch className="me-1" />Check for New Component Version</>}
         </Button>
         <span className="text-muted small">
-          当前组件版本: <strong>{currentVersion || 'unknown'}</strong>
+          Current Component Version: <strong>{currentVersion || 'unknown'}</strong>
         </span>
       </div>
 
@@ -93,11 +97,11 @@ export default function DeviceComponentUpgrade ({ device }) {
               <>
                 <Alert variant="info" className="mb-2 py-2 small">
                   <div className="fw-semibold">
-                    发现新组件版本: {result.candidate.version}
-                    {!result.allowlisted && <span className="text-warning ms-1">（设备尚未添加到组件白名单）</span>}
+                    Found new component version: {result.candidate.version}
+                    {!result.allowlisted && <span className="text-warning ms-1">(device is not in the component allowlist)</span>}
                   </div>
                   <div className="text-muted">
-                    当前版本: {result.currentVersion || 'unknown'} / SHA256: {result.candidate.sha256}
+                    Current version: {result.currentVersion || 'unknown'} / SHA256: {result.candidate.sha256}
                   </div>
                 </Alert>
                 <Button
@@ -107,28 +111,26 @@ export default function DeviceComponentUpgrade ({ device }) {
                   disabled={upgrading || dispatched}
                 >
                   {upgrading
-                    ? <><Spinner size="sm" className="me-2" />下发中...</>
+                    ? <><Spinner size="sm" className="me-2" />Dispatching...</>
                     : dispatched
-                      ? '已下发'
-                      : <><FaUpload className="me-1" />{result.allowlisted ? '手动升级' : '添加白名单并升级'}</>}
+                      ? 'Dispatched'
+                      : <><FaUpload className="me-1" />{result.allowlisted ? 'Manual upgrade' : 'Add to allowlist and upgrade'}</>}
                 </Button>
               </>
             ) : (
               <Alert variant="warning" className="mb-0 py-2 small">
                 {registrationMismatch
-                  ? `发现新组件版本 ${result.candidate.version}，但当前注册的组件候选为 ${result.registeredVersion || '无'}，不匹配；无法直接下发，请先注册/同步组件候选。`
+                  ? `Found new component version ${result.candidate.version}, but the currently registered component candidate is ${result.registeredVersion || 'none'}, which does not match; cannot dispatch directly. Register or sync the component candidate first.`
                   : candidatePaused
-                    ? '组件候选已暂停；请先恢复候选，再执行检查/升级。'
+                    ? 'The component candidate is paused; resume the candidate before checking or upgrading.'
                     : !result.agentSupportsComponentInstall
-                    ? 'component-install 未在控制平面启用/未确认，无法下发。'
-                    : `发现新组件版本 ${result.candidate.version}，但当前 agent ${result.currentVersion || 'unknown'} 低于
-                {result.minimumAgentVersion}；component-install 不能直接引导旧 agent 升级。
-                需要先完成设备级/bootstrap 升级，之后再用此按钮升级。`}
+                      ? 'component-install is not enabled or confirmed on the control plane; cannot dispatch.'
+                      : `Found new component version ${result.candidate.version}, but the current agent ${result.currentVersion || 'unknown'} is lower than the minimum agent version ${result.minimumAgentVersion}; component-install cannot bootstrap an old agent. Complete a device-level or bootstrap upgrade first, then use this button to upgrade.`}
               </Alert>
             )
           ) : (
             <Alert variant="secondary" className="mb-0 py-2 small">
-              当前已是最新组件版本（{result.candidate?.version || '无可升级版本'}）。
+              Already on the latest component version ({result.candidate?.version || 'none available'}).
             </Alert>
           )}
         </div>
@@ -142,7 +144,7 @@ export default function DeviceComponentUpgrade ({ device }) {
 
       {upgradeResult && (
         <Alert variant="success" className="mt-2 mb-0 py-2 small">
-          已下发组件升级任务 job {upgradeResult.jobId}（目标版本 {upgradeResult.version}）。请稍后在设备日志查看执行结果。
+          Component upgrade job {upgradeResult.jobId} dispatched (target version {upgradeResult.version}). Check the device logs for the result later.
         </Alert>
       )}
     </div>

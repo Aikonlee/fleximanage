@@ -3,8 +3,32 @@
 const express = require('express');
 const createError = require('http-errors');
 const Joi = require('joi');
-const { isAbsolute } = require('path');
+const path = require('path');
+const { isAbsolute } = path;
 const { verifyAdmin } = require('../authenticate');
+
+const RELEASE_VERIFIER_DIR = path.join(__dirname, '..', 'deviceLogic', 'component-release');
+const RELEASE_VERIFIER_OPTIONS = Object.freeze({
+  verifierPath: path.join(RELEASE_VERIFIER_DIR, 'verify_component.py'),
+  keyringPath: path.join(RELEASE_VERIFIER_DIR, 'pinned-release-key.gpg'),
+  pythonPath: '/usr/bin/python3'
+});
+
+function resolveVerifierOptions (env = process.env) {
+  const explicit = {
+    verifierPath: env.COMPONENT_CANDIDATE_VERIFIER_PATH,
+    keyringPath: env.COMPONENT_CANDIDATE_KEYRING_PATH,
+    pythonPath: env.COMPONENT_CANDIDATE_PYTHON_PATH
+  };
+  const hasExplicit = Object.values(explicit).every(value =>
+    typeof value === 'string' && isAbsolute(value) && !value.includes('\0')
+  );
+  return {
+    explicit,
+    hasExplicit,
+    verifierOptions: hasExplicit ? explicit : RELEASE_VERIFIER_OPTIONS
+  };
+}
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const OBJECT_ID = /^[a-f0-9]{24}$/;
@@ -103,11 +127,7 @@ function createService (verifierOptions) {
 
 module.exports = function componentCandidatesRouter ({ service } = {}) {
   const router = express.Router({ caseSensitive: true });
-  const verifierOptions = {
-    verifierPath: process.env.COMPONENT_CANDIDATE_VERIFIER_PATH,
-    keyringPath: process.env.COMPONENT_CANDIDATE_KEYRING_PATH,
-    pythonPath: process.env.COMPONENT_CANDIDATE_PYTHON_PATH
-  };
+  const { explicit, hasExplicit, verifierOptions } = resolveVerifierOptions();
   let candidateService = service;
   router.use(verifyAdmin);
 
@@ -131,8 +151,11 @@ module.exports = function componentCandidatesRouter ({ service } = {}) {
 
         const actor = String(req.user.id ?? req.user._id ?? '');
         if (!actor.trim()) throw createError(403, 'An authenticated user ID is required');
+        if (operation === 'register' && !service && !hasExplicit) {
+          throw createError(503, 'Component candidate verifier is not configured');
+        }
         if (operation === 'register' && !service) {
-          requireVerifierPaths(verifierOptions);
+          requireVerifierPaths(explicit);
         }
         candidateService ??= createService(verifierOptions);
         return res.status(status).json(await candidateService[operation]({ ...value, actor }));
@@ -153,6 +176,8 @@ module.exports = function componentCandidatesRouter ({ service } = {}) {
   router.use((req, res, next) => next(createError(404)));
   return router;
 };
+
+module.exports.resolveVerifierOptions = resolveVerifierOptions;
 
 function requireVerifierPaths (verifierOptions) {
   for (const path of Object.values(verifierOptions)) {

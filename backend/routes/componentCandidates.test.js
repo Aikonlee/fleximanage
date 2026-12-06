@@ -267,6 +267,34 @@ test.each([
   for (const fn of Object.values(service)) expect(fn).not.toHaveBeenCalled();
 });
 
+test('default verifier options are absolute packaged paths', () => {
+  const { hasExplicit, verifierOptions } = createRouter.resolveVerifierOptions({});
+  expect(hasExplicit).toBe(false);
+  for (const value of Object.values(verifierOptions)) {
+    expect(typeof value).toBe('string');
+    expect(path.isAbsolute(value)).toBe(true);
+    expect(value.includes('\0')).toBe(false);
+  }
+  expect(fs.existsSync(verifierOptions.verifierPath)).toBe(true);
+  expect(fs.existsSync(verifierOptions.keyringPath)).toBe(true);
+  expect(verifierOptions.pythonPath).toBe('/usr/bin/python3');
+});
+
+test('explicit verifier paths win and are required for registration', () => {
+  const explicit = createRouter.resolveVerifierOptions({
+    COMPONENT_CANDIDATE_VERIFIER_PATH: '/tmp/verify_component.py',
+    COMPONENT_CANDIDATE_KEYRING_PATH: '/tmp/keyring.gpg',
+    COMPONENT_CANDIDATE_PYTHON_PATH: '/usr/bin/python3'
+  });
+  expect(explicit.hasExplicit).toBe(true);
+  expect(explicit.verifierOptions).toBe(explicit.explicit);
+
+  const partial = createRouter.resolveVerifierOptions({
+    COMPONENT_CANDIDATE_VERIFIER_PATH: '/tmp/verify_component.py'
+  });
+  expect(partial.hasExplicit).toBe(false);
+});
+
 test('default registration fails closed without explicitly configured verifier paths', async () => {
   const result = await request('POST', '/register', { allowedDeviceUuids: [deviceUuid] },
     'admin', '/unconfigured' + base);

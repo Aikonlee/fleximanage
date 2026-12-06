@@ -276,7 +276,7 @@ def verify(keyring, *, download=fetch, fingerprint=FINGERPRINT, now=None):
     if not re.fullmatch(r"[0-9A-F]{40}", fingerprint):
         raise VerificationError("invalid pinned fingerprint")
     dist = f"dists/{SUITE}/"
-    with tempfile.TemporaryDirectory(prefix=".component-verifier-", dir=Path(__file__).resolve().parent) as directory:
+    with tempfile.TemporaryDirectory(prefix=".component-verifier-") as directory:
         signed = read_artifact(download, dist + "InRelease", RELEASE_LIMIT)
         release = verify_signature(signed, keyring, fingerprint, Path(directory))
     path, digest, size = release_index(release, now if now is not None else dt.datetime.now(dt.timezone.utc))

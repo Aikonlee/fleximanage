@@ -724,6 +724,7 @@ const DeviceInfo = () => {
               <tbody>
                 {device.interfaces?.map((iface, idx) => {
                   const isIfaceAssigned = (interfaceChanges[iface._id]?.isAssigned !== undefined) ? interfaceChanges[iface._id].isAssigned : iface.isAssigned;
+                  const isUnmanaged = !isIfaceAssigned && iface.deviceType !== 'lte';
                   const isUp = iface.linkStatus === 'up' || (iface.IPv4 && iface.IPv4.length > 0); // Simple heuristic for green status
                   const effectiveType = interfaceChanges[iface._id]?.type ?? iface.type ?? '';
                   const isKnownInterfaceType = ['WAN', 'LAN', 'TRUNK'].includes(effectiveType);
@@ -782,6 +783,8 @@ const DeviceInfo = () => {
                           value={interfaceChanges[iface._id]?.IPv4 !== undefined ? interfaceChanges[iface._id].IPv4 : (iface.IPv4 ? `${iface.IPv4}/${iface.IPv4Mask || '24'}` : '')}
                           onChange={(e) => handleInterfaceEdit(iface, 'IPv4', e.target.value)}
                           placeholder="IP/Mask"
+                          disabled={isUnmanaged}
+                          title={isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : ''}
                           style={{ minWidth: '130px' }}
                         />
                       </td>
@@ -792,6 +795,8 @@ const DeviceInfo = () => {
                           value={(interfaceChanges[iface._id]?.gateway !== undefined ? interfaceChanges[iface._id].gateway : iface.gateway) || ''}
                           onChange={(e) => handleInterfaceEdit(iface, 'gateway', e.target.value)}
                           placeholder="Gateway"
+                          disabled={isUnmanaged}
+                          title={isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : ''}
                           style={{ minWidth: '120px' }}
                         />
                       </td>

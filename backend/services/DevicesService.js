@@ -78,6 +78,7 @@ const { getAgentBroker } = require('../utils/httpUtils');
 const Joi = require('joi');
 const { getStartEndIp } = require('../utils/networks');
 const errorCodes = require('../errorCodes');
+const { isUnmanagedInterfaceChange } = require('./unmanagedInterfaceUpdate');
 
 const plainSubdoc = (value) => {
   if (!value) return {};
@@ -2357,17 +2358,13 @@ class DevicesService {
                 // It might be that the IP of the LTE interface is changed when a user
                 // changes the unassigned LTE configuration.
                 // In this case, we don't want to throw the below error
-                if (!updIntf.isAssigned && updIntf.deviceType !== 'lte') {
-                  if ((updIntf.IPv4 && updIntf.IPv4 !== origIntf.IPv4) ||
-                  (updIntf.IPv4Mask && updIntf.IPv4Mask !== origIntf.IPv4Mask) ||
-                  (updIntf.gateway && updIntf.gateway !== origIntf.gateway)) {
-                    logger.warn(
-                      'Unassigned interface is managed by the device host, parameters not applied',
-                      { params: { deviceId: id, request: updIntf } }
-                    );
-                    return origIntf;
-                  }
-                };
+                if (isUnmanagedInterfaceChange(origIntf, updIntf)) {
+                  throw createError(400,
+                    `Interface ${origIntf.name} is not managed by FlexiManage (unassigned). ` +
+                    'Enable "Assigned" or change the IP on the device; ' +
+                    'FlexiManage cannot modify it.'
+                  );
+                }
                 // Not allowed to modify parameters of PPPoE interfaces
                 if (updIntf.deviceType === 'pppoe') {
                   if ((updIntf.IPv4 && updIntf.IPv4 !== origIntf.IPv4) ||

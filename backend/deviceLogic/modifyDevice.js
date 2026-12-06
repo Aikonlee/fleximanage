@@ -484,7 +484,8 @@ const queueModifyDeviceJob = async (
     const interfaces = [...messageParams.modify_interfaces.interfaces];
     interfaces.forEach(ifc => {
       interfacesIdsSet.add(ifc._id);
-      modifiedIfcsMap[ifc._id] = ifc;
+      const ifcKey = ifc._id !== undefined && ifc._id !== null ? ifc._id.toString() : ifc._id;
+      modifiedIfcsMap[ifcKey] = ifc;
     });
   }
   const modifiedInterfaces = Array.from(interfacesIdsSet);
@@ -721,7 +722,6 @@ const queueModifyDeviceJob = async (
         );
       };
       const endpointSelectionOptions = {
-        org: tunnelOrg,
         advancedOptions
       };
       const origIsLocal = peer

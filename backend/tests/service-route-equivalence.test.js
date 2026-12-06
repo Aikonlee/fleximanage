@@ -231,7 +231,6 @@ test('accounts select rejects an app access key before changing defaultAccount',
 
 test('organization PUT keeps name and ignores restricted fields without rights', async () => {
   const org = makeOrg();
-  org.directLanTunnelSubnets = [];
   Organizations.findOne.mockResolvedValue(org);
   const result = await OrganizationsService.organizationsIdPUT({
     id: 'org-id',
@@ -242,7 +241,6 @@ test('organization PUT keeps name and ignores restricted fields without rights',
     group: 'beta',
     tunnelRange: '10.200.0.0',
     vxlanPort: '4790',
-    directLanTunnelSubnets: ['192.168.100.0/24'],
     role: 'owner'
   }, { user: orgUser() }, response());
 
@@ -254,14 +252,12 @@ test('organization PUT keeps name and ignores restricted fields without rights',
   expect(org.group).toBe('alpha');
   expect(org.tunnelRange).toBe('10.100.0.0');
   expect(org.vxlanPort).toBe('4789');
-  expect(org.directLanTunnelSubnets).toEqual([]);
   expect(org.role).toBeUndefined();
   expect(result.body.name).toBe('renamed');
   expect(result.body.account).toBe('acct-id');
   expect(result.body.group).toBe('alpha');
   expect(result.body.tunnelRange).toBe('10.100.0.0');
   expect(result.body.vxlanPort).toBe('4789');
-  expect(result.body.directLanTunnelSubnets).toEqual([]);
   expect(authSessions.revokeAll).not.toHaveBeenCalled();
   expect(getAccessTokenOrgList).toHaveBeenCalledWith(
     expect.any(Object), null, false, 'acct-id', '', true

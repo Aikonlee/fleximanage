@@ -152,3 +152,20 @@ test('tunnelsNotificationsPUT requests modify scope and rejects with no orgs', a
     code: 403
   }));
 });
+
+test('tunnelsIdPUT requests modify scope and rejects with no orgs', async () => {
+  const result = await TunnelsService.tunnelsIdPUT(
+    {
+      tunnelId: deviceId,
+      org,
+      advancedOptions: { usePrivateEndpoints: true }
+    },
+    { user, server: 'https://manage.miwide.com' },
+    {}
+  );
+  expectModifyCall(org, true);
+  expect(result).toEqual(expect.objectContaining({
+    error: 'You do not have permission to access this organization',
+    code: 403
+  }));
+});

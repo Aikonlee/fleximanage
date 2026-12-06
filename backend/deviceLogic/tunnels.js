@@ -655,6 +655,12 @@ const applyTunnelAdd = async (devices, user, data) => {
     throw new Error('usePrivateEndpoints must be a boolean');
   }
 
+  if (isPeer && usePrivateEndpoints === true) {
+    logger.error('usePrivateEndpoints is not supported for peer tunnels',
+      { params: { usePrivateEndpoints } });
+    throw new Error('usePrivateEndpoints is not supported for peer tunnels');
+  }
+
   if (topology !== 'hubAndSpoke' && topology !== 'fullMesh') {
     logger.error('Unknown topology when creating tunnels', { params: { topology: topology } });
     throw new Error('Unknown topology when creating tunnels');
@@ -1423,7 +1429,7 @@ const addTunnel = async (
         ospfCost,
         ospfArea,
         routing,
-        ...(usePrivateEndpoints !== undefined ? { usePrivateEndpoints } : {})
+        usePrivateEndpoints: !peer && usePrivateEndpoints === true
       },
       peer: peer ? peer._id : null,
       notificationsSettings: notificationsSettings
@@ -2125,7 +2131,7 @@ const prepareTunnelParams = (
       isDevASupportsVxlanPort,
       isDevBSupportsVxlanPort,
       orgSourcePort,
-      { org, advancedOptions }
+      { advancedOptions }
     );
 
     paramsDeviceA['loopback-iface'] = {

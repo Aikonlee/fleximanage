@@ -75,8 +75,6 @@ const validateIPv6Mask = mask => {
 };
 const validateIPv6 = (ip) => { return ip === '' || net.isIPv6(ip); };
 const validateIPaddr = (ip) => { return validateIPv4(ip) || validateIPv6(ip); };
-const { validateDirectLanTunnelSubnets } = require('../deviceLogic/tunnelEndpointSelection');
-
 const validateTunnelRangeIP = (ip) => {
   return networkStart(ip + '/' + configs.get('tunnelRangeMask')) === ip;
 };
@@ -493,6 +491,5 @@ module.exports = {
   validateNotificationField,
   validateNotificationsThresholds,
   validateEmailNotifications,
-  validateWebhookSettings,
-  validateDirectLanTunnelSubnets
+  validateWebhookSettings
 };

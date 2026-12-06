@@ -6,7 +6,6 @@ const net = require('net');
 
 const MIN_PRIVATE_LAN_PREFIX = 8;
 const MAX_PRIVATE_LAN_PREFIX = 29;
-const MAX_DIRECT_LAN_SUBNETS = 64;
 
 const ipv4ToUint32 = (ip) => {
   const parts = ip.split('.');
@@ -61,56 +60,6 @@ const isPrivateIPv4Uint32 = (ipInt) => {
   // 100.64.0.0/10 (RFC 6598)
   if (((ipInt & 0xffc00000) >>> 0) === 0x64400000) return true;
   return false;
-};
-
-/**
- * Validates and returns a canonical private IPv4 CIDR (e.g. "192.168.100.0/24"),
- * or null if invalid, non-canonical, too broad/narrow, or outside private space.
- * @param {*} cidr
- * @returns {string|null}
- */
-const normalizePrivateLanCidr = (cidr) => {
-  if (typeof cidr !== 'string') return null;
-  const parts = cidr.split('/');
-  if (parts.length !== 2) return null;
-
-  const [ip, maskStr] = parts;
-  if (!net.isIPv4(ip)) return null;
-  const prefix = parsePrefix(maskStr);
-  if (prefix === null) return null;
-
-  const ipInt = ipv4ToUint32(ip);
-  const maskInt = prefixToMaskUint32(prefix);
-  const networkInt = (ipInt & maskInt) >>> 0;
-  const broadcastInt = (networkInt | (~maskInt >>> 0)) >>> 0;
-
-  if (ipInt !== networkInt) return null;
-  if (!isPrivateIPv4Uint32(networkInt) || !isPrivateIPv4Uint32(broadcastInt)) {
-    return null;
-  }
-
-  return `${uint32ToIpv4(networkInt)}/${prefix}`;
-};
-
-/**
- * Schema validator for organization directLanTunnelSubnets allowlist.
- * @param {*} subnets
- * @returns {boolean}
- */
-const validateDirectLanTunnelSubnets = (subnets) => {
-  if (subnets === undefined || subnets === null) return true;
-  if (!Array.isArray(subnets) || subnets.length > MAX_DIRECT_LAN_SUBNETS) {
-    return false;
-  }
-  const seen = new Set();
-  for (const entry of subnets) {
-    const normalized = normalizePrivateLanCidr(entry);
-    if (!normalized || normalized !== entry || seen.has(normalized)) {
-      return false;
-    }
-    seen.add(normalized);
-  }
-  return true;
 };
 
 /**
@@ -211,18 +160,17 @@ const getSameReachableLanSubnet = (ifcA, ifcB) => {
  *
  * Fail-closed guarantee:
  * - Preserves existing behavior when either PublicIP is missing or both match.
- * - When PublicIPs differ, NEVER auto-selects private IPs without explicit opt-in
- *   (per-tunnel advancedOptions.usePrivateEndpoints === true OR exact CIDR match
- *   in org.directLanTunnelSubnets) AND strict same-LAN verification.
+ * - When PublicIPs differ, NEVER auto-selects private IPs without explicit per-tunnel
+ *   opt-in (advancedOptions.usePrivateEndpoints === true) AND strict same-LAN
+ *   private subnet/gateway verification.
  *
  * @param {object} ifcA
  * @param {object} ifcB
  * @param {object} [options]
- * @param {object|null} [options.org]
  * @param {object|null} [options.advancedOptions]
  * @returns {boolean}
  */
-const shouldUsePrivateTunnelIps = (ifcA, ifcB, { org = null, advancedOptions = null } = {}) => {
+const shouldUsePrivateTunnelIps = (ifcA, ifcB, { advancedOptions = null } = {}) => {
   if (!ifcA || !ifcB) return false;
 
   const pubA = ifcA.PublicIP || '';
@@ -236,31 +184,15 @@ const shouldUsePrivateTunnelIps = (ifcA, ifcB, { org = null, advancedOptions = n
     return true;
   }
 
-  const pairOptIn = advancedOptions?.usePrivateEndpoints === true;
-  const orgSubnets = Array.isArray(org?.directLanTunnelSubnets)
-    ? org.directLanTunnelSubnets
-    : [];
-
-  if (!pairOptIn && orgSubnets.length === 0) {
+  if (advancedOptions?.usePrivateEndpoints !== true) {
     return false;
   }
 
-  const sharedSubnet = getSameReachableLanSubnet(ifcA, ifcB);
-  if (!sharedSubnet) {
-    return false;
-  }
-
-  if (pairOptIn) {
-    return true;
-  }
-
-  return orgSubnets.some(entry => normalizePrivateLanCidr(entry) === sharedSubnet);
+  return getSameReachableLanSubnet(ifcA, ifcB) !== null;
 };
 
 module.exports = {
   isPrivateIPv4Uint32,
-  normalizePrivateLanCidr,
-  validateDirectLanTunnelSubnets,
   parseInterfaceIPv4,
   getSameReachableLanSubnet,
   shouldUsePrivateTunnelIps

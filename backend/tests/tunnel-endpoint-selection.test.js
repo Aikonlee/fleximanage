@@ -1,67 +1,35 @@
 const {
   isPrivateIPv4Uint32,
-  normalizePrivateLanCidr,
-  validateDirectLanTunnelSubnets,
   parseInterfaceIPv4,
   getSameReachableLanSubnet,
   shouldUsePrivateTunnelIps
 } = require('../deviceLogic/tunnelEndpointSelection');
 
 describe('tunnelEndpointSelection', () => {
-  describe('normalizePrivateLanCidr & validateDirectLanTunnelSubnets', () => {
-    it.each([
-      '10.0.0.0/8',
-      '10.20.30.0/24',
-      '172.16.0.0/12',
-      '172.31.255.0/24',
-      '192.168.100.0/24',
-      '192.168.100.0/29',
-      '100.64.10.0/24'
-    ])('accepts canonical private CIDR %s', (cidr) => {
-      expect(normalizePrivateLanCidr(cidr)).toBe(cidr);
-      expect(validateDirectLanTunnelSubnets([cidr])).toBe(true);
-    });
+  describe('org-level CIDR feature removal', () => {
+    it('does not expose org-level directLanTunnelSubnets schema or validator', () => {
+      const Organizations = require('../models/organizations');
+      const validators = require('../models/validators');
+      const selection = require('../deviceLogic/tunnelEndpointSelection');
 
-    it.each([
-      '0.0.0.0/0',
-      '10.0.0.0/7',
-      '192.0.0.0/8',
-      '172.0.0.0/8',
-      '192.168.100.1/24',
-      '192.168.100.0/30',
-      '192.168.100.0/31',
-      '192.168.100.155/32',
-      '198.51.100.0/24',
-      '8.8.8.0/24',
-      '127.0.0.0/8',
-      '169.254.0.0/16',
-      '224.0.0.0/24',
-      ' 192.168.100.0/24',
-      '192.168.100.0/24 ',
-      '192.168.100.0/24/1',
-      'not-a-cidr',
-      '',
-      null,
-      123
-    ])('rejects unsafe or invalid CIDR %p', (cidr) => {
-      expect(normalizePrivateLanCidr(cidr)).toBeNull();
-      expect(validateDirectLanTunnelSubnets([cidr])).toBe(false);
+      expect(Organizations.schema.path('directLanTunnelSubnets')).toBeUndefined();
+      expect(validators.validateDirectLanTunnelSubnets).toBeUndefined();
+      expect(selection.validateDirectLanTunnelSubnets).toBeUndefined();
+      expect(selection.normalizePrivateLanCidr).toBeUndefined();
     });
+  });
 
-    it('rejects duplicate entries and oversized allowlists', () => {
-      expect(validateDirectLanTunnelSubnets(['192.168.100.0/24', '192.168.100.0/24'])).toBe(false);
-      const tooMany = Array.from({ length: 65 }, (_, i) => `10.0.${i}.0/24`);
-      expect(validateDirectLanTunnelSubnets(tooMany)).toBe(false);
-      expect(validateDirectLanTunnelSubnets('192.168.100.0/24')).toBe(false);
-      expect(validateDirectLanTunnelSubnets([])).toBe(true);
-      expect(validateDirectLanTunnelSubnets(undefined)).toBe(true);
-    });
-
-    it('identifies private IPv4 integer boundaries accurately', () => {
+  describe('isPrivateIPv4Uint32', () => {
+    it('identifies private RFC1918 and RFC6598 IPv4 boundaries accurately', () => {
+      expect(isPrivateIPv4Uint32(0x0a000001)).toBe(true); // 10.0.0.1
+      expect(isPrivateIPv4Uint32(0xac100001)).toBe(true); // 172.16.0.1
+      expect(isPrivateIPv4Uint32(0xac1ffffe)).toBe(true); // 172.31.255.254
       expect(isPrivateIPv4Uint32(0xc0a86401)).toBe(true); // 192.168.100.1
+      expect(isPrivateIPv4Uint32(0x64400001)).toBe(true); // 100.64.0.1
       expect(isPrivateIPv4Uint32(0x08080808)).toBe(false); // 8.8.8.8
       expect(isPrivateIPv4Uint32(0x7f000001)).toBe(false); // 127.0.0.1
       expect(isPrivateIPv4Uint32(0xa9fe0101)).toBe(false); // 169.254.1.1
+      expect(isPrivateIPv4Uint32(0xe0000001)).toBe(false); // 224.0.0.1
     });
   });
 
@@ -75,8 +43,10 @@ describe('tunnelEndpointSelection', () => {
       expect(getSameReachableLanSubnet(dbIfc, modIfc)).toBe('192.168.100.0/24');
     });
 
-    it('rejects network/broadcast host IPs, gateway collisions, and out-of-subnet gateways', () => {
+    it('rejects network/broadcast host IPs, gateway collisions, bad gateways, ' +
+       'invalid masks, and non-private space', () => {
       const base = { IPv4: '192.168.100.155', IPv4Mask: '24', gateway: '192.168.100.1' };
+      // Network and broadcast host IPs
       expect(getSameReachableLanSubnet(
         base,
         { IPv4: '192.168.100.0', IPv4Mask: '24', gateway: '192.168.100.1' }
@@ -85,17 +55,40 @@ describe('tunnelEndpointSelection', () => {
         base,
         { IPv4: '192.168.100.255', IPv4Mask: '24', gateway: '192.168.100.1' }
       )).toBeNull();
+      // Host collides with gateway
       expect(getSameReachableLanSubnet(
         base,
         { IPv4: '192.168.100.1', IPv4Mask: '24', gateway: '192.168.100.1' }
       )).toBeNull();
+      // Identical host IP
+      expect(getSameReachableLanSubnet(base, { ...base })).toBeNull();
+      // Out-of-subnet gateway
       expect(getSameReachableLanSubnet(
         { IPv4: '192.168.100.155', IPv4Mask: '24', gateway: '10.0.0.1' },
         { IPv4: '192.168.100.171', IPv4Mask: '24', gateway: '10.0.0.1' }
       )).toBeNull();
+      // Missing or mismatched gateway
+      expect(getSameReachableLanSubnet(
+        { IPv4: '192.168.100.155', IPv4Mask: '24', gateway: '' },
+        { IPv4: '192.168.100.171', IPv4Mask: '24', gateway: '' }
+      )).toBeNull();
+      expect(getSameReachableLanSubnet(
+        base,
+        { IPv4: '192.168.100.171', IPv4Mask: '24', gateway: '192.168.100.254' }
+      )).toBeNull();
+      // Non-private subnet
       expect(getSameReachableLanSubnet(
         { IPv4: '198.51.100.10', IPv4Mask: '24', gateway: '198.51.100.1' },
         { IPv4: '198.51.100.11', IPv4Mask: '24', gateway: '198.51.100.1' }
+      )).toBeNull();
+      // Prefix outside 8..29
+      expect(getSameReachableLanSubnet(
+        { IPv4: '192.168.100.1', IPv4Mask: '30', gateway: '192.168.100.2' },
+        { IPv4: '192.168.100.2', IPv4Mask: '30', gateway: '192.168.100.2' }
+      )).toBeNull();
+      expect(getSameReachableLanSubnet(
+        { IPv4: '10.0.0.2', IPv4Mask: '7', gateway: '10.0.0.1' },
+        { IPv4: '10.0.0.3', IPv4Mask: '7', gateway: '10.0.0.1' }
       )).toBeNull();
     });
   });
@@ -125,52 +118,37 @@ describe('tunnelEndpointSelection', () => {
       )).toBe(true);
     });
 
-    it('fails closed when PublicIPs differ without explicit opt-in', () => {
+    it('fails closed when PublicIPs differ without explicit per-tunnel opt-in ' +
+       '(even if org has legacy directLanTunnelSubnets)', () => {
       expect(shouldUsePrivateTunnelIps(x1, x4)).toBe(false);
-      expect(shouldUsePrivateTunnelIps(x1, x4, { org: { directLanTunnelSubnets: [] } }))
-        .toBe(false);
-    });
-
-    it('requires exact CIDR match in org.directLanTunnelSubnets (never supernet match)', () => {
-      expect(shouldUsePrivateTunnelIps(x1, x4, {
-        org: { directLanTunnelSubnets: ['192.168.0.0/16'] }
-      })).toBe(false);
-
       expect(shouldUsePrivateTunnelIps(x1, x4, {
         org: { directLanTunnelSubnets: ['192.168.100.0/24'] }
-      })).toBe(true);
+      })).toBe(false);
+      expect(shouldUsePrivateTunnelIps(x1, x4, {
+        org: { directLanTunnelSubnets: ['192.168.100.0/24'] },
+        advancedOptions: { usePrivateEndpoints: false }
+      })).toBe(false);
     });
 
-    it('supports explicit per-tunnel pair opt-in', () => {
+    it('allows private endpoints ONLY with explicit per-tunnel ' +
+       'advancedOptions.usePrivateEndpoints=true and strict invariants', () => {
       expect(shouldUsePrivateTunnelIps(x1, x4, {
         advancedOptions: { usePrivateEndpoints: true }
       })).toBe(true);
+
+      // Fails closed if gateway differs even when opted in
+      expect(shouldUsePrivateTunnelIps(
+        x1,
+        { ...x4, gateway: '192.168.100.254' },
+        { advancedOptions: { usePrivateEndpoints: true } }
+      )).toBe(false);
     });
   });
 
-  describe('Mongoose schema validation for explicit opt-in fields', () => {
-    it('validates directLanTunnelSubnets on Organization and usePrivateEndpoints on Tunnel', () => {
-      const Organizations = require('../models/organizations');
+  describe('Mongoose schema validation for per-tunnel usePrivateEndpoints', () => {
+    it('persists usePrivateEndpoints on Tunnel advancedOptions defaulting to false', () => {
       const Tunnels = require('../models/tunnels');
       const mongoose = require('mongoose');
-
-      const validOrg = new Organizations({
-        name: 'LabOrg',
-        group: 'default',
-        directLanTunnelSubnets: ['192.168.100.0/24']
-      });
-      expect(validOrg.validateSync()).toBeUndefined();
-
-      const defaultOrg = new Organizations({ name: 'DefaultOrg', group: 'default' });
-      expect(defaultOrg.directLanTunnelSubnets).toEqual([]);
-      expect(defaultOrg.validateSync()).toBeUndefined();
-
-      const badOrg = new Organizations({
-        name: 'BadOrg',
-        group: 'default',
-        directLanTunnelSubnets: ['0.0.0.0/0']
-      });
-      expect(badOrg.validateSync().errors.directLanTunnelSubnets).toBeDefined();
 
       const tunnel = new Tunnels({
         org: new mongoose.Types.ObjectId(),

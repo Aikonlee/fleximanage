@@ -178,7 +178,7 @@ const configEnv = {
     // Allow users registration, otherwise by invitation only
     allowUsersRegistration: true,
     // Software version query link
-    SwRepositoryUrl: 'https://deb.flexiwan.com/info/flexiwan-router/latest',
+    SwRepositoryUrl: 'https://deb.opensource-opennetworking.org/info/flexiwan-router/latest',
     // Software version update email link. ${version} is replaced in run time
     // eslint-disable-next-line no-template-curly-in-string
     SwVersionUpdateUrl: 'https://sandbox.flexiwan.com/Templates/notification_email_${version}.json',
@@ -287,7 +287,7 @@ const configEnv = {
   development: {
     clientStaticDir: '../frontend/build',
     mailerBypassCert: true,
-    SwRepositoryUrl: 'https://deb.flexiwan.com/info/flexiwan-router/latest-testing',
+    SwRepositoryUrl: 'https://deb.opensource-opennetworking.org/info/flexiwan-router/latest-testing',
     userTokenExpiration: 604800,
     logLevel: 'debug',
     mailerPort: 1025
@@ -338,7 +338,7 @@ const configEnv = {
     useFlexiBilling: true,
     logFilePath: '/var/log/flexiwan/flexiwan.log',
     reqLogFilePath: '/var/log/flexiwan/flexiwanReq.log',
-    SwRepositoryUrl: 'https://deb.flexiwan.com/info/flexiwan-router/latest',
+    SwRepositoryUrl: 'https://deb.opensource-opennetworking.org/info/flexiwan-router/latest',
     logLevel: 'info',
     logUserName: true
   },
@@ -358,7 +358,7 @@ const configEnv = {
     billingDefaultPlan: 'enterprise',
     useFlexiBilling: true,
     billingRedirectOkUrl: 'https://manage.flexiwan.com/ok.html',
-    SwRepositoryUrl: 'https://deb.flexiwan.com/info/flexiwan-router/latest',
+    SwRepositoryUrl: 'https://deb.opensource-opennetworking.org/info/flexiwan-router/latest',
     logLevel: 'info',
     logUserName: true,
     corsWhiteList: ['https://manage.flexiwan.com:443', 'http://manage.flexiwan.com:80'],
@@ -382,7 +382,7 @@ const configEnv = {
     billingDefaultPlan: 'enterprise',
     useFlexiBilling: true,
     billingRedirectOkUrl: 'https://appqa01.flexiwan.com/ok.html',
-    SwRepositoryUrl: 'https://deb.flexiwan.com/info/flexiwan-router/latest-testing',
+    SwRepositoryUrl: 'https://deb.opensource-opennetworking.org/info/flexiwan-router/latest-testing',
     logLevel: 'debug',
     logUserName: true,
     corsWhiteList: ['https://appqa01.flexiwan.com:443', 'http://appqa01.flexiwan.com:80'],
@@ -407,7 +407,7 @@ const configEnv = {
     billingDefaultPlan: 'enterprise',
     useFlexiBilling: true,
     billingRedirectOkUrl: 'https://appqa02.flexiwan.com/ok.html',
-    SwRepositoryUrl: 'https://deb.flexiwan.com/info/flexiwan-router/latest-testing',
+    SwRepositoryUrl: 'https://deb.opensource-opennetworking.org/info/flexiwan-router/latest-testing',
     logLevel: 'debug',
     logUserName: true,
     corsWhiteList: ['https://appqa02.flexiwan.com:443', 'http://appqa02.flexiwan.com:80'],

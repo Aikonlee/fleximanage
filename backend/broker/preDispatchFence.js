@@ -259,6 +259,19 @@ async function claimForDispatch ({
   };
 }
 
+function isProvenPreSocketFailure (err, errMsg, { sendAttempted, sentTaskCount }) {
+  // Connections.js lines 1611-1616: when !isSocketAlive(info?.socket) and jobid !== '',
+  // deviceSendMessage rejects with Error('Socket Connection Error') without calling socket.send.
+  // Only proven pre-socket when no prior task was sent and the first send attempt itself failed
+  // with that exact non-timeout error.
+  return (
+    sendAttempted &&
+    sentTaskCount === 0 &&
+    errMsg === 'Socket Connection Error' &&
+    !(err && err.type === 'timeout')
+  );
+}
+
 function sendTaskViaDevUtils (devUtils, org, machineId, task, job, index, total) {
   return new Promise((resolve, reject) => {
     const step = devUtils.sendMsg(org, machineId, task, job, index, total);
@@ -360,6 +373,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
   let hydratedTasks = null;
   let sentTaskCount = 0;
   let totalTaskCount = 0;
+  let sendAttempted = false;
   try {
     hydratedTasks = await hydrator(record, fence);
     if (!Array.isArray(hydratedTasks) || hydratedTasks.length === 0) {
@@ -462,6 +476,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         throw midErr;
       }
 
+      sendAttempted = true;
       await sendTaskViaDevUtils(
         devUtils,
         org || record.org,
@@ -506,8 +521,9 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     const errMsg = err && err.message ? String(err.message) : String(err);
     const failedAt = new Date();
 
-    if (errMsg === 'Socket Connection Error' && sentTaskCount === 0) {
-      // Pre-socket error before any task was sent: safe to release claim back to queued.
+    if (isProvenPreSocketFailure(err, errMsg, { sendAttempted, sentTaskCount })) {
+      // Proven pre-socket error before any task reached socket.send (Connections.js 1611-1616):
+      // safe to release claim back to queued without raising a sync barrier.
       await outboxStore.updateOne(
         {
           opId: fence.opId,
@@ -525,9 +541,14 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
           }
         }
       );
-    } else if (sentTaskCount > 0) {
-      // Earlier tasks already reached the device: NEVER reset whole op to queued or replay
-      // partial list. Mark ambiguous and require a sync barrier before further mutations.
+    } else if (sendAttempted || sentTaskCount > 0) {
+      // A task may have reached socket.send (including first-task Send Timeout or any generic
+      // post-send/unknown ACK error, or partial multi-task failure): device state is uncertain.
+      // NEVER reset to queued or allow the next revision without reconciliation.
+      // Mark ambiguous and require a sync barrier before further mutations.
+      const ambiguityDetail = sentTaskCount > 0
+        ? `partial dispatch after ${sentTaskCount}/${totalTaskCount} tasks`
+        : `post-send or unknown ACK outcome on task 1/${totalTaskCount}`;
       await outboxStore.updateOne(
         {
           opId: fence.opId,
@@ -543,15 +564,14 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             totalTaskCount,
             dispatchToken: null,
             dispatchLeaseExpiresAt: null,
-            lastError:
-              `${errMsg} (partial dispatch after ${sentTaskCount}/${totalTaskCount} tasks; ` +
-              'sync barrier required)',
+            lastError: `${errMsg} (${ambiguityDetail}; sync barrier required)`,
             updatedAt: failedAt
           }
         }
       );
     } else {
-      // Single-task post-socket or hydration error: mark failed to block blind replay.
+      // Pre-send hydration or preparation error before any send was attempted:
+      // no bytes crossed the socket boundary, so mark failed without a sync barrier.
       await outboxStore.updateOne(
         {
           opId: fence.opId,
@@ -564,6 +584,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             status: 'failed',
             completedTaskCount: 0,
             totalTaskCount,
+            dispatchToken: null,
+            dispatchLeaseExpiresAt: null,
             lastError: errMsg,
             updatedAt: failedAt
           }

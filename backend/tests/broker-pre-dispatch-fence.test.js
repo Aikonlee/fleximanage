@@ -748,8 +748,10 @@ describe('Phase 1: Broker pre-dispatch fence, metadata-only Kue payload & outbox
     expect(completedDoc.status).toBe('completed');
   });
 
-  test('post-socket Send Timeout marks failed and blocks duplicate replay', async () => {
-    mockDeviceSendMessage.mockRejectedValueOnce(new Error('Send Timeout'));
+  test('first-task Send Timeout marks ambiguous with barrier and blocks next rev', async () => {
+    mockDeviceSendMessage
+      .mockRejectedValueOnce(new Error('Send Timeout'))
+      .mockResolvedValueOnce({ ok: 1, message: 'applied-after-reconcile' });
 
     await createDurableIntent({
       store: outboxStore,
@@ -774,9 +776,14 @@ describe('Phase 1: Broker pre-dispatch fence, metadata-only Kue payload & outbox
     expect(r1.state).toBe('failed');
     expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
 
-    const failedDoc = await outboxStore.findOne({ opId: 'op-timeout-1', machineId });
-    expect(failedDoc.status).toBe('failed');
-    expect(failedDoc.lastError).toContain('Send Timeout');
+    const ambiguousDoc = await outboxStore.findOne({ opId: 'op-timeout-1', machineId });
+    expect(ambiguousDoc.status).toBe('ambiguous');
+    expect(ambiguousDoc.requiresSyncBarrier).toBe(true);
+    expect(ambiguousDoc.completedTaskCount).toBe(0);
+    expect(ambiguousDoc.totalTaskCount).toBe(1);
+    expect(ambiguousDoc.dispatchToken).toBeNull();
+    expect(ambiguousDoc.dispatchLeaseExpiresAt).toBeNull();
+    expect(ambiguousDoc.lastError).toContain('Send Timeout');
 
     // Redelivery of the same opId must NOT blindly replay after post-socket timeout
     const replayJob = await deviceQueues.addJob(
@@ -797,12 +804,65 @@ describe('Phase 1: Broker pre-dispatch fence, metadata-only Kue payload & outbox
     const rReplay = await runWorkerJob(replayJob);
     expect(rReplay.state).toBe('complete');
     expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+    // Next revision must be blocked until reconciliation clears the sync barrier
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-timeout-2',
+      revision: 2,
+      action: 'rollback'
+    });
+    const job2 = await enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-timeout-2',
+      machineId,
+      org: orgId,
+      username: 'admin'
+    });
+
+    const blockedRev2 = await runWorkerJob(job2);
+    expect(blockedRev2.state).toBe('failed');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+    const rev2Queued = await outboxStore.findOne({ opId: 'op-timeout-2', machineId });
+    expect(rev2Queued.status).toBe('queued');
+
+    // Clearing sync barrier permits next revision to proceed
+    await clearSyncBarrier({
+      store: outboxStore,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId
+    });
+    const reconciledRev1 = await outboxStore.findOne({ opId: 'op-timeout-1', machineId });
+    expect(reconciledRev1.requiresSyncBarrier).toBe(false);
+    expect(reconciledRev1.syncBarrierClearedAt).toBeTruthy();
+
+    const allowedRev2 = await runWorkerJob(job2);
+    expect(allowedRev2.state).toBe('complete');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+    const rev2Completed = await outboxStore.findOne({ opId: 'op-timeout-2', machineId });
+    expect(rev2Completed.status).toBe('completed');
   });
 
-  test('pre-socket Socket Connection Error releases claim back to queued', async () => {
+  test('first-task generic post-send error marks ambiguous and blocks next rev', async () => {
+    preDispatchFence.configureRuntime({
+      outboxStore,
+      hydrators: {
+        tunnel: async (record) => [
+          { entity: 'agent', message: 'remove-tunnel', params: { tunnelId: record.entityId } },
+          { entity: 'agent', message: 'add-tunnel', params: { tunnelId: record.entityId } }
+        ]
+      }
+    });
+
     mockDeviceSendMessage
-      .mockRejectedValueOnce(new Error('Socket Connection Error'))
-      .mockResolvedValueOnce({ ok: 1, message: 'delivered-on-reconnect' });
+      .mockRejectedValueOnce(new Error('ECONNRESET waiting for device ACK'))
+      .mockResolvedValue({ ok: 1, message: 'applied-after-reconcile' });
 
     await createDurableIntent({
       store: outboxStore,
@@ -810,31 +870,116 @@ describe('Phase 1: Broker pre-dispatch fence, metadata-only Kue payload & outbox
       entityType: 'tunnel',
       entityId: tunnelId,
       machineId,
-      opId: 'op-sock-1',
+      opId: 'op-postsend-1',
       revision: 1,
       action: 'reprovision'
     });
-    const job = await enqueueFromOutbox({
+    const job1 = await enqueueFromOutbox({
       store: outboxStore,
       queue: deviceQueues,
-      opId: 'op-sock-1',
+      opId: 'op-postsend-1',
       machineId,
       org: orgId,
       username: 'admin'
     });
 
-    const firstAttempt = await runWorkerJob(job);
-    expect(firstAttempt.state).toBe('failed');
-    const releasedDoc = await outboxStore.findOne({ opId: 'op-sock-1', machineId });
-    expect(releasedDoc.status).toBe('queued');
-    expect(releasedDoc.dispatchToken).toBeNull();
+    const attempt1 = await runWorkerJob(job1);
+    expect(attempt1.state).toBe('failed');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
 
-    const retryAttempt = await runWorkerJob(job);
-    expect(retryAttempt.state).toBe('complete');
-    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
-    const finalDoc = await outboxStore.findOne({ opId: 'op-sock-1', machineId });
-    expect(finalDoc.status).toBe('completed');
+    const ambiguousDoc = await outboxStore.findOne({ opId: 'op-postsend-1', machineId });
+    expect(ambiguousDoc.status).toBe('ambiguous');
+    expect(ambiguousDoc.requiresSyncBarrier).toBe(true);
+    expect(ambiguousDoc.completedTaskCount).toBe(0);
+    expect(ambiguousDoc.totalTaskCount).toBe(2);
+    expect(ambiguousDoc.dispatchToken).toBeNull();
+    expect(ambiguousDoc.dispatchLeaseExpiresAt).toBeNull();
+    expect(ambiguousDoc.lastError).toContain('ECONNRESET waiting for device ACK');
+
+    // Replay of opId 1 must not resend
+    const replayRes = await runWorkerJob(job1);
+    expect(replayRes.state).toBe('complete');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+    // Next revision must remain blocked until sync barrier is cleared
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-postsend-2',
+      revision: 2,
+      action: 'reprovision'
+    });
+    const job2 = await enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-postsend-2',
+      machineId,
+      org: orgId,
+      username: 'admin'
+    });
+
+    const blockedRev2 = await runWorkerJob(job2);
+    expect(blockedRev2.state).toBe('failed');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+    const rev2StillQueued = await outboxStore.findOne({ opId: 'op-postsend-2', machineId });
+    expect(rev2StillQueued.status).toBe('queued');
+
+    // Reconciling via clearSyncBarrier unblocks rev 2
+    await clearSyncBarrier({
+      store: outboxStore,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId
+    });
+    const afterClear = await runWorkerJob(job2);
+    expect(afterClear.state).toBe('complete');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(3);
+    const rev2Done = await outboxStore.findOne({ opId: 'op-postsend-2', machineId });
+    expect(rev2Done.status).toBe('completed');
   });
+
+  test('pre-socket Socket Connection Error releases claim back to queued without barrier',
+    async () => {
+      mockDeviceSendMessage
+        .mockRejectedValueOnce(new Error('Socket Connection Error'))
+        .mockResolvedValueOnce({ ok: 1, message: 'delivered-on-reconnect' });
+
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        opId: 'op-sock-1',
+        revision: 1,
+        action: 'reprovision'
+      });
+      const job = await enqueueFromOutbox({
+        store: outboxStore,
+        queue: deviceQueues,
+        opId: 'op-sock-1',
+        machineId,
+        org: orgId,
+        username: 'admin'
+      });
+
+      const firstAttempt = await runWorkerJob(job);
+      expect(firstAttempt.state).toBe('failed');
+      const releasedDoc = await outboxStore.findOne({ opId: 'op-sock-1', machineId });
+      expect(releasedDoc.status).toBe('queued');
+      expect(releasedDoc.requiresSyncBarrier).toBe(false);
+      expect(releasedDoc.dispatchToken).toBeNull();
+      expect(releasedDoc.dispatchLeaseExpiresAt).toBeNull();
+
+      const retryAttempt = await runWorkerJob(job);
+      expect(retryAttempt.state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+      const finalDoc = await outboxStore.findOne({ opId: 'op-sock-1', machineId });
+      expect(finalDoc.status).toBe('completed');
+    });
 
   test('DeviceDispatchOutbox schema validates required fields and revision', () => {
     const valid = new DeviceDispatchOutbox({

@@ -281,7 +281,10 @@ const configEnv = {
     // GTM tag in the format of GTM-XXXXXXX
     gtmTag: '',
     // Config sent to client to save JWT token in SessionStorage (if true) or LocalStorage (if false)
-    jwtInSessionStorage: false
+    jwtInSessionStorage: false,
+    // Phase 1 broker pre-dispatch fence (Mongo authoritative opId/revision CAS + metadata-only Kue
+    // payloads). Strictly OFF by default until subsequent phases complete acceptance gates.
+    brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true'
   },
   // Override for development environment, default environment if not specified
   development: {

@@ -28,6 +28,7 @@ const dispatcher = require('../deviceLogic/dispatcher');
 const { updateSyncStatus, updateSyncStatusBasedOnJobResult } =
   require('../deviceLogic/sync');
 const connections = require('../websocket/Connections')();
+const preDispatchFence = require('./preDispatchFence');
 
 /**
  * A callback that is called when a device connects to the MGMT
@@ -70,6 +71,14 @@ exports.deviceConnectionClosed = async (deviceId) => {
 const deviceProcessor = async (job) => {
   // Job is passed twice - for event data and event header.
   logger.info('Processing job', { params: { job: job }, job: job });
+
+  if (preDispatchFence.isFencedJob(job)) {
+    return preDispatchFence.processFencedJob(job, {
+      configs,
+      devUtils,
+      logger
+    });
+  }
 
   // Get tasks
   const tasks = job.data.message.tasks;

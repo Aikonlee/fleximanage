@@ -1,6 +1,20 @@
 /** @jest-environment node */
 'use strict';
 
+// Requiring DeviceDispatchOutbox calls mongoConns(), which opens live connections.
+// Keep this mock aligned with tools/test-models-setup.cjs so default npm test stays offline.
+jest.mock('../mongoConns', () => {
+  const mongoose = require('mongoose');
+  const main = mongoose.createConnection();
+  const analytics = mongoose.createConnection();
+  const vpn = mongoose.createConnection();
+  return () => ({
+    getMainDB: () => main,
+    getAnalyticsDB: () => analytics,
+    getVpnDB: () => vpn
+  });
+});
+
 const CANARY_PSKS = {
   key1: 'aa11bb22cc33dd44ee55ff6677889900',
   key2: '11223344556677889900aabbccddeeff',
@@ -165,6 +179,7 @@ const DeviceDispatchOutbox = require('../models/deviceDispatchOutbox');
 const {
   assertMetadataOnlyPayload,
   buildMetadataOnlyJobPayload,
+  clearSyncBarrier,
   createDurableIntent,
   enqueueFromOutbox
 } = require('../broker/dispatchOutbox');
@@ -1029,5 +1044,433 @@ describe('Phase 1: Broker pre-dispatch fence, metadata-only Kue payload & outbox
     const doc = await outboxStore.findOne({ opId: 'op-fast-1', machineId });
     expect(doc.status).toBe('completed');
     expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  test('post-hydration fence aborts rev 1 if rev 2 lands during hydration', async () => {
+    mockDeviceSendMessage.mockResolvedValue({ ok: 1, message: 'applied' });
+
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-hydrate-race-1',
+      revision: 1,
+      action: 'reprovision'
+    });
+    const job1 = await enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-hydrate-race-1',
+      machineId,
+      org: orgId,
+      username: 'admin'
+    });
+
+    preDispatchFence.configureRuntime({
+      outboxStore,
+      hydrators: {
+        tunnel: async (record) => {
+          // Simulate rev 2 landing in Mongo while rev 1 is asynchronously hydrating
+          await outboxStore.create({
+            opId: 'op-hydrate-race-2',
+            org: orgId,
+            entityType: 'tunnel',
+            entityId: tunnelId,
+            machineId,
+            side: 'single',
+            revision: 2,
+            action: 'rollback',
+            status: 'pending_enqueue',
+            intent: {}
+          });
+          return [{
+            entity: 'agent',
+            message: 'add-tunnel',
+            params: { tunnelId: record.entityId }
+          }];
+        }
+      }
+    });
+
+    const res = await runWorkerJob(job1);
+    expect(res.state).toBe('complete');
+    expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+    const doc1 = await outboxStore.findOne({ opId: 'op-hydrate-race-1', machineId });
+    expect(doc1.status).toBe('stale_rejected');
+    expect(doc1.dispatchToken).toBeNull();
+  });
+
+  test('post-hydration fence aborts rev 1 if auth revision advances during hydration', async () => {
+    mockDeviceSendMessage.mockResolvedValue({ ok: 1, message: 'applied' });
+    let currentAuthRev = { revision: 1, opId: 'op-auth-hydrate-1' };
+
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-auth-hydrate-1',
+      revision: 1,
+      action: 'reprovision'
+    });
+    const job1 = await enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-auth-hydrate-1',
+      machineId,
+      org: orgId,
+      username: 'admin'
+    });
+
+    preDispatchFence.configureRuntime({
+      outboxStore,
+      authoritativeRevisionProvider: async () => currentAuthRev,
+      hydrators: {
+        tunnel: async () => {
+          currentAuthRev = { revision: 2, opId: 'op-auth-hydrate-2' };
+          return [{ entity: 'agent', message: 'add-tunnel', params: {} }];
+        }
+      }
+    });
+
+    const res = await runWorkerJob(job1);
+    expect(res.state).toBe('complete');
+    expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+    const doc1 = await outboxStore.findOne({ opId: 'op-auth-hydrate-1', machineId });
+    expect(doc1.status).toBe('stale_rejected');
+    expect(doc1.dispatchToken).toBeNull();
+  });
+
+  test('strict allowlist rejects PSK under innocent keys and nested payloads', async () => {
+    mockDeviceSendMessage.mockResolvedValue({ ok: 1, message: 'applied' });
+
+    // Outbox intent rejects PSK under innocent key
+    await expect(createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-innocent-intent-1',
+      revision: 1,
+      action: 'reprovision',
+      intent: { note: CANARY_PSKS.key1 }
+    })).rejects.toThrow();
+
+    // Outbox intent rejects nested arbitrary payload
+    await expect(createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-nested-intent-1',
+      revision: 1,
+      action: 'reprovision',
+      intent: { nested: { targetUsePrivateEndpoints: true } }
+    })).rejects.toThrow();
+
+    // Outbox intent rejects PSK stuffed into allowlisted boolean field
+    await expect(createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-badtype-intent-1',
+      revision: 1,
+      action: 'reprovision',
+      intent: { targetUsePrivateEndpoints: CANARY_PSKS.key1 }
+    })).rejects.toThrow();
+
+    // Schema also rejects non-allowlisted / nested intent
+    const badSchemaDoc = new DeviceDispatchOutbox({
+      opId: 'op-schema-bad-intent',
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      revision: 1,
+      action: 'reprovision',
+      intent: { note: CANARY_PSKS.key1 }
+    });
+    expect(badSchemaDoc.validateSync()).toBeDefined();
+
+    // Create valid intent for enqueue checks
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-strict-resp-1',
+      revision: 1,
+      action: 'reprovision',
+      intent: { targetUsePrivateEndpoints: true }
+    });
+
+    // Kue response rejects PSK under innocent key in response.data
+    await expect(enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-strict-resp-1',
+      machineId,
+      org: orgId,
+      username: 'admin',
+      response: { method: 'fencedOutbox', data: { memo: CANARY_PSKS.key1 } }
+    })).rejects.toThrow();
+
+    // Kue response rejects nested arbitrary payload in response.data
+    await expect(enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-strict-resp-1',
+      machineId,
+      org: orgId,
+      username: 'admin',
+      response: { method: 'fencedOutbox', data: { nested: { ok: true } } }
+    })).rejects.toThrow();
+
+    // Kue response rejects extra top-level innocent key
+    await expect(enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-strict-resp-1',
+      machineId,
+      org: orgId,
+      username: 'admin',
+      response: { method: 'fencedOutbox', label: CANARY_PSKS.key1, data: {} }
+    })).rejects.toThrow();
+
+    // Enqueue rejects PSK value in username metadata
+    await expect(enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-strict-resp-1',
+      machineId,
+      org: orgId,
+      username: CANARY_PSKS.key1
+    })).rejects.toThrow();
+
+    // Direct Kue payload validator rejects innocent keys and PSK in allowlisted scalar field
+    const validFence = {
+      version: 1,
+      opId: 'op-strict-resp-1',
+      revision: 1,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      side: 'single',
+      action: 'reprovision'
+    };
+    expect(() => assertMetadataOnlyPayload({
+      fence: validFence,
+      memo: CANARY_PSKS.key1
+    })).toThrow();
+    expect(() => assertMetadataOnlyPayload({
+      fence: { ...validFence, memo: CANARY_PSKS.key1 }
+    })).toThrow();
+    expect(() => assertMetadataOnlyPayload({
+      fence: { ...validFence, opId: CANARY_PSKS.key1 }
+    })).toThrow();
+
+    // Broker rejects Kue job carrying PSK under innocent key in response.data without sending
+    const sneakyJob = await deviceQueues.addJob(
+      machineId,
+      'admin',
+      orgId,
+      { fence: validFence },
+      { method: 'fencedOutbox', data: { label: CANARY_PSKS.key2 } }
+    );
+    const sneakyRes = await runWorkerJob(sneakyJob);
+    expect(sneakyRes.state).toBe('failed');
+    expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+    // Broker rejects Kue job carrying PSK under innocent key in message or metadata without sending
+    const sneakyMsgJob = await deviceQueues.addJob(
+      machineId,
+      'admin',
+      orgId,
+      { fence: validFence, note: CANARY_PSKS.key3 },
+      { method: 'fencedOutbox', data: {} }
+    );
+    const sneakyMsgRes = await runWorkerJob(sneakyMsgJob);
+    expect(sneakyMsgRes.state).toBe('failed');
+    expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+    const sneakyMetaJob = await deviceQueues.addJob(
+      machineId,
+      'admin',
+      orgId,
+      { fence: validFence },
+      { method: 'fencedOutbox', data: {} }
+    );
+    sneakyMetaJob.data.metadata.note = CANARY_PSKS.key4;
+    const sneakyMetaRes = await runWorkerJob(sneakyMetaJob);
+    expect(sneakyMetaRes.state).toBe('failed');
+    expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+  });
+
+  test('Socket Connection Error on later task marks ambiguous with sync barrier', async () => {
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-partial-1',
+      revision: 1,
+      action: 'reprovision'
+    });
+    const job1 = await enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-partial-1',
+      machineId,
+      org: orgId,
+      username: 'admin'
+    });
+
+    preDispatchFence.configureRuntime({
+      outboxStore,
+      hydrators: {
+        tunnel: async (record) => [
+          { entity: 'agent', message: 'remove-tunnel', params: { tunnelId: record.entityId } },
+          { entity: 'agent', message: 'add-tunnel', params: { tunnelId: record.entityId } }
+        ]
+      }
+    });
+
+    // Task 1 succeeds over wire; task 2 hits Socket Connection Error
+    mockDeviceSendMessage
+      .mockResolvedValueOnce({ ok: 1, message: 'removed' })
+      .mockRejectedValueOnce(new Error('Socket Connection Error'))
+      .mockResolvedValue({ ok: 1, message: 'applied' });
+
+    const attempt1 = await runWorkerJob(job1);
+    expect(attempt1.state).toBe('failed');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+
+    // Must NOT reset to queued; must mark ambiguous and require sync barrier
+    const ambiguousDoc = await outboxStore.findOne({ opId: 'op-partial-1', machineId });
+    expect(ambiguousDoc.status).toBe('ambiguous');
+    expect(ambiguousDoc.requiresSyncBarrier).toBe(true);
+    expect(ambiguousDoc.completedTaskCount).toBe(1);
+    expect(ambiguousDoc.totalTaskCount).toBe(2);
+    expect(ambiguousDoc.dispatchToken).toBeNull();
+
+    // Replaying the same job must NOT replay the partial task list
+    const replayAttempt = await runWorkerJob(job1);
+    expect(replayAttempt.state).toBe('complete');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+
+    // A newer op on the same entity+device is blocked until sync barrier is cleared
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-partial-2',
+      revision: 2,
+      action: 'reprovision'
+    });
+    const job2 = await enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-partial-2',
+      machineId,
+      org: orgId,
+      username: 'admin'
+    });
+
+    const blockedAttempt = await runWorkerJob(job2);
+    expect(blockedAttempt.state).toBe('failed');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+    const rev2StillQueued = await outboxStore.findOne({ opId: 'op-partial-2', machineId });
+    expect(rev2StillQueued.status).toBe('queued');
+
+    // Clearing the sync barrier allows rev 2 to proceed
+    await clearSyncBarrier({
+      store: outboxStore,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId
+    });
+    const clearedDoc = await outboxStore.findOne({ opId: 'op-partial-1', machineId });
+    expect(clearedDoc.requiresSyncBarrier).toBe(false);
+    expect(clearedDoc.syncBarrierClearedAt).toBeTruthy();
+
+    const afterBarrierAttempt = await runWorkerJob(job2);
+    expect(afterBarrierAttempt.state).toBe('complete');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(4);
+    const rev2Completed = await outboxStore.findOne({ opId: 'op-partial-2', machineId });
+    expect(rev2Completed.status).toBe('completed');
+    expect(rev2Completed.completedTaskCount).toBe(2);
+    expect(rev2Completed.totalTaskCount).toBe(2);
+  });
+
+  test('rev 2 landing mid-multi-task aborts task 2 and marks ambiguous', async () => {
+    await createDurableIntent({
+      store: outboxStore,
+      org: orgId,
+      entityType: 'tunnel',
+      entityId: tunnelId,
+      machineId,
+      opId: 'op-mid-race-1',
+      revision: 1,
+      action: 'reprovision'
+    });
+    const job1 = await enqueueFromOutbox({
+      store: outboxStore,
+      queue: deviceQueues,
+      opId: 'op-mid-race-1',
+      machineId,
+      org: orgId,
+      username: 'admin'
+    });
+
+    preDispatchFence.configureRuntime({
+      outboxStore,
+      hydrators: {
+        tunnel: async (record) => [
+          { entity: 'agent', message: 'remove-tunnel', params: { tunnelId: record.entityId } },
+          { entity: 'agent', message: 'add-tunnel', params: { tunnelId: record.entityId } }
+        ]
+      }
+    });
+
+    mockDeviceSendMessage.mockImplementationOnce(async () => {
+      // Simulate rev 2 landing after task 1 crossed the wire, before task 2
+      await outboxStore.create({
+        opId: 'op-mid-race-2',
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        side: 'single',
+        revision: 2,
+        action: 'rollback',
+        status: 'pending_enqueue',
+        intent: {}
+      });
+      return { ok: 1, message: 'removed' };
+    });
+
+    const res = await runWorkerJob(job1);
+    expect(res.state).toBe('failed');
+    expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+    const doc1 = await outboxStore.findOne({ opId: 'op-mid-race-1', machineId });
+    expect(doc1.status).toBe('ambiguous');
+    expect(doc1.requiresSyncBarrier).toBe(true);
+    expect(doc1.completedTaskCount).toBe(1);
+    expect(doc1.totalTaskCount).toBe(2);
+    expect(doc1.dispatchToken).toBeNull();
   });
 });

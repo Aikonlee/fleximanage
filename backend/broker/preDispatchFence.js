@@ -71,6 +71,17 @@ async function hasHigherRevision (outboxStore, fence) {
   return Boolean(newer);
 }
 
+async function hasUnresolvedSyncBarrier (outboxStore, fence) {
+  const barrier = await outboxStore.findOne({
+    entityType: fence.entityType,
+    entityId: fence.entityId,
+    machineId: fence.machineId,
+    status: 'ambiguous',
+    requiresSyncBarrier: true
+  });
+  return Boolean(barrier);
+}
+
 async function matchesAuthoritativeRevision (authoritativeRevisionProvider, fence) {
   if (typeof authoritativeRevisionProvider !== 'function') {
     return true;
@@ -82,6 +93,47 @@ async function matchesAuthoritativeRevision (authoritativeRevisionProvider, fenc
   return true;
 }
 
+async function verifyPreSendFence ({
+  outboxStore,
+  fence,
+  dispatchToken,
+  authoritativeRevisionProvider = null,
+  now = new Date()
+}) {
+  // Final backend authoritative fence run after async hydration and immediately before socket
+  // send. This closes the hydration race window, but no backend-only check can prevent post-send
+  // stale delivery if rev N+1 commits after this DB read or while frames are in flight; full
+  // post-send fencing requires device-side (flexiagent) monotonic revision enforcement.
+  if (await hasHigherRevision(outboxStore, fence)) {
+    return { allowed: false, reason: 'superseded_before_send' };
+  }
+  if (!(await matchesAuthoritativeRevision(authoritativeRevisionProvider, fence))) {
+    return { allowed: false, reason: 'authoritative_revision_mismatch_before_send' };
+  }
+  if (await hasUnresolvedSyncBarrier(outboxStore, fence)) {
+    return { allowed: false, reason: 'sync_barrier_required' };
+  }
+  const owned = await outboxStore.findOne({
+    opId: fence.opId,
+    machineId: fence.machineId,
+    entityType: fence.entityType,
+    entityId: fence.entityId,
+    revision: fence.revision,
+    status: 'dispatching',
+    dispatchToken
+  });
+  if (!owned) {
+    return { allowed: false, reason: 'dispatch_claim_lost_before_send' };
+  }
+  if (
+    owned.dispatchLeaseExpiresAt &&
+    new Date(owned.dispatchLeaseExpiresAt).getTime() <= now.getTime()
+  ) {
+    return { allowed: false, reason: 'dispatch_lease_expired_before_send' };
+  }
+  return { allowed: true };
+}
+
 async function claimForDispatch ({
   outboxStore,
   fence,
@@ -89,6 +141,19 @@ async function claimForDispatch ({
   dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS,
   now = new Date()
 }) {
+  // Step 0: Do not block replay of an already-terminal/ambiguous opId as a sync-barrier error;
+  // it must short-circuit as a duplicate/non-claimable fenced no-op without replaying tasks.
+  const existing = await outboxStore.findOne({
+    opId: fence.opId,
+    machineId: fence.machineId,
+    entityType: fence.entityType,
+    entityId: fence.entityId,
+    revision: fence.revision
+  });
+  if (!existing || !CLAIMABLE_STATUSES.includes(existing.status)) {
+    return { allowed: false, reason: 'duplicate_or_not_claimable' };
+  }
+
   // Step 1: Pre-claim authoritative & higher-revision check
   const staleBeforeClaim = (await hasHigherRevision(outboxStore, fence)) ||
     !(await matchesAuthoritativeRevision(authoritativeRevisionProvider, fence));
@@ -108,6 +173,11 @@ async function claimForDispatch ({
       }
     );
     return { allowed: false, reason: 'stale_revision' };
+  }
+
+  // Step 1b: Block new operations if an earlier partial dispatch requires a sync barrier.
+  if (await hasUnresolvedSyncBarrier(outboxStore, fence)) {
+    return { allowed: false, reason: 'sync_barrier_required' };
   }
 
   // Step 2: Single-document MongoDB CAS claim on (opId, machineId, entity, revision)
@@ -139,7 +209,7 @@ async function claimForDispatch ({
     return { allowed: false, reason: 'duplicate_or_not_claimable' };
   }
 
-  // Step 3: Post-claim re-verification to close concurrent rev N+1 insertion window
+  // Step 3: Post-claim re-verification to close concurrent rev N+1 or sync-barrier window
   const supersededDuringClaim = (await hasHigherRevision(outboxStore, fence)) ||
     !(await matchesAuthoritativeRevision(authoritativeRevisionProvider, fence));
   if (supersededDuringClaim) {
@@ -160,6 +230,26 @@ async function claimForDispatch ({
       }
     );
     return { allowed: false, reason: 'superseded_during_claim' };
+  }
+
+  if (await hasUnresolvedSyncBarrier(outboxStore, fence)) {
+    await outboxStore.updateOne(
+      {
+        opId: fence.opId,
+        machineId: fence.machineId,
+        status: 'dispatching',
+        dispatchToken
+      },
+      {
+        $set: {
+          status: 'queued',
+          dispatchToken: null,
+          dispatchLeaseExpiresAt: null,
+          updatedAt: new Date()
+        }
+      }
+    );
+    return { allowed: false, reason: 'sync_barrier_required' };
   }
 
   return {
@@ -189,14 +279,14 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     throw new Error('Broker pre-dispatch fence is disabled');
   }
 
-  // Validate metadata-only payload fail-closed before touching Mongo or deviceSendMessage
+  // Validate strict allowlisted metadata-only Kue job data fail-closed before Mongo or socket.
   assertMetadataOnlyPayload(job.data);
 
   const rawFence = job.data.message.fence;
   if (rawFence.version !== FENCE_ENVELOPE_VERSION) {
     throw new Error(`Unsupported fence envelope version: ${rawFence.version}`);
   }
-  const fence = validateFenceFields(rawFence);
+  const fence = validateFenceFields(rawFence, { requireVersion: true });
 
   const targetMachineId = job.data.metadata && job.data.metadata.target;
   const org = job.data.metadata && job.data.metadata.org;
@@ -215,6 +305,23 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
   });
 
   if (!claim.allowed) {
+    if (claim.reason === 'sync_barrier_required') {
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn('Pre-dispatch fence blocked job pending sync barrier', {
+          params: {
+            jobId: job.id,
+            opId: fence.opId,
+            revision: fence.revision,
+            entityType: fence.entityType,
+            entityId: fence.entityId
+          }
+        });
+      }
+      throw new Error(
+        `Sync barrier required before dispatching opId=${fence.opId} ` +
+        `for ${fence.entityType}:${fence.entityId}`
+      );
+    }
     if (logger && typeof logger.info === 'function') {
       logger.info('Pre-dispatch fence skipped stale or duplicate job', {
         params: {
@@ -251,13 +358,110 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
 
   // Hydrate secrets/tasks strictly in broker memory; NEVER attach to job.data or persist to Redis.
   let hydratedTasks = null;
+  let sentTaskCount = 0;
+  let totalTaskCount = 0;
   try {
     hydratedTasks = await hydrator(record, fence);
     if (!Array.isArray(hydratedTasks) || hydratedTasks.length === 0) {
       throw new Error(`Hydrator returned no tasks for opId=${fence.opId}`);
     }
+    totalTaskCount = hydratedTasks.length;
 
     for (let i = 0; i < hydratedTasks.length; i++) {
+      // Final authoritative pre-send fence after async hydration immediately before socket send.
+      // Closes the hydration window; note that post-send stale delivery still requires edge-side
+      // monotonic revision enforcement once bytes cross the socket boundary.
+      const preSend = await verifyPreSendFence({
+        outboxStore,
+        fence,
+        dispatchToken,
+        authoritativeRevisionProvider: runtime.authoritativeRevisionProvider
+      });
+
+      if (!preSend.allowed) {
+        const now = new Date();
+        if (sentTaskCount === 0) {
+          if (preSend.reason === 'sync_barrier_required') {
+            await outboxStore.updateOne(
+              {
+                opId: fence.opId,
+                machineId: fence.machineId,
+                status: 'dispatching',
+                dispatchToken
+              },
+              {
+                $set: {
+                  status: 'queued',
+                  dispatchToken: null,
+                  dispatchLeaseExpiresAt: null,
+                  updatedAt: now
+                }
+              }
+            );
+            const barrierErr = new Error(
+              `Sync barrier required before sending opId=${fence.opId}`
+            );
+            barrierErr.alreadyFinalized = true;
+            throw barrierErr;
+          }
+          await outboxStore.updateOne(
+            {
+              opId: fence.opId,
+              machineId: fence.machineId,
+              status: 'dispatching',
+              dispatchToken
+            },
+            {
+              $set: {
+                status: 'stale_rejected',
+                dispatchToken: null,
+                dispatchLeaseExpiresAt: null,
+                updatedAt: now
+              }
+            }
+          );
+          if (logger && typeof logger.info === 'function') {
+            logger.info('Post-hydration pre-send fence aborted stale job before socket send', {
+              params: {
+                jobId: job.id,
+                opId: fence.opId,
+                revision: fence.revision,
+                reason: preSend.reason
+              }
+            });
+          }
+          return true;
+        }
+
+        // Earlier tasks were already sent over the wire: mark ambiguous & require sync barrier.
+        const midErrMsg =
+          `Pre-send fence aborted mid-dispatch (${preSend.reason}) after ` +
+          `${sentTaskCount}/${totalTaskCount} tasks; sync barrier required`;
+        await outboxStore.updateOne(
+          {
+            opId: fence.opId,
+            machineId: fence.machineId,
+            status: 'dispatching',
+            dispatchToken
+          },
+          {
+            $set: {
+              status: 'ambiguous',
+              requiresSyncBarrier: true,
+              completedTaskCount: sentTaskCount,
+              totalTaskCount,
+              dispatchToken: null,
+              dispatchLeaseExpiresAt: null,
+              lastError: midErrMsg,
+              updatedAt: now
+            }
+          }
+        );
+        const midErr = new Error(midErrMsg);
+        midErr.alreadyFinalized = true;
+        throw midErr;
+      }
+
       await sendTaskViaDevUtils(
         devUtils,
         org || record.org,
@@ -267,6 +471,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         i + 1,
         hydratedTasks.length
       );
+      sentTaskCount += 1;
     }
 
     const completedAt = new Date();
@@ -281,6 +486,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         $set: {
           status: 'completed',
           completedAt,
+          completedTaskCount: sentTaskCount,
+          totalTaskCount,
           lastError: '',
           updatedAt: completedAt
         }
@@ -292,11 +499,15 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     }
     return true;
   } catch (err) {
+    if (err && err.alreadyFinalized) {
+      throw err;
+    }
+
     const errMsg = err && err.message ? String(err.message) : String(err);
     const failedAt = new Date();
 
-    if (errMsg === 'Socket Connection Error') {
-      // Pre-socket error: Connections.deviceSendMessage guaranteed nothing was written to wire.
+    if (errMsg === 'Socket Connection Error' && sentTaskCount === 0) {
+      // Pre-socket error before any task was sent: safe to release claim back to queued.
       await outboxStore.updateOne(
         {
           opId: fence.opId,
@@ -314,8 +525,33 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
           }
         }
       );
+    } else if (sentTaskCount > 0) {
+      // Earlier tasks already reached the device: NEVER reset whole op to queued or replay
+      // partial list. Mark ambiguous and require a sync barrier before further mutations.
+      await outboxStore.updateOne(
+        {
+          opId: fence.opId,
+          machineId: fence.machineId,
+          status: 'dispatching',
+          dispatchToken
+        },
+        {
+          $set: {
+            status: 'ambiguous',
+            requiresSyncBarrier: true,
+            completedTaskCount: sentTaskCount,
+            totalTaskCount,
+            dispatchToken: null,
+            dispatchLeaseExpiresAt: null,
+            lastError:
+              `${errMsg} (partial dispatch after ${sentTaskCount}/${totalTaskCount} tasks; ` +
+              'sync barrier required)',
+            updatedAt: failedAt
+          }
+        }
+      );
     } else {
-      // Post-socket or hydration error: mark failed to block blind replay.
+      // Single-task post-socket or hydration error: mark failed to block blind replay.
       await outboxStore.updateOne(
         {
           opId: fence.opId,
@@ -326,6 +562,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         {
           $set: {
             status: 'failed',
+            completedTaskCount: 0,
+            totalTaskCount,
             lastError: errMsg,
             updatedAt: failedAt
           }
@@ -351,6 +589,7 @@ module.exports = {
   resetRuntime,
   isFencedJob,
   isPreDispatchFenceEnabled,
+  verifyPreSendFence,
   claimForDispatch,
   processFencedJob
 };

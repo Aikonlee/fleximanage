@@ -7,6 +7,7 @@
 const mongoose = require('mongoose');
 const { Schema } = mongoose;
 const mainDB = require('../mongoConns.js')().getMainDB();
+const { validateOutboxIntent } = require('../broker/dispatchOutbox');
 
 const OUTBOX_STATUSES = [
   'pending_enqueue',
@@ -14,6 +15,7 @@ const OUTBOX_STATUSES = [
   'dispatching',
   'completed',
   'failed',
+  'ambiguous',
   'superseded',
   'stale_rejected'
 ];
@@ -71,10 +73,21 @@ const deviceDispatchOutboxSchema = new Schema({
     default: 'pending_enqueue',
     required: true
   },
-  // Non-secret structural intent metadata only; PSKs are never stored here.
+  // Strict allowlisted non-secret scalar intent metadata only; nested payloads & PSKs forbidden.
   intent: {
     type: Schema.Types.Mixed,
-    default: {}
+    default: () => ({}),
+    validate: {
+      validator: (v) => {
+        try {
+          validateOutboxIntent(v);
+          return true;
+        } catch (_err) {
+          return false;
+        }
+      },
+      message: 'intent must contain only allowlisted non-secret scalar metadata fields'
+    }
   },
   kueJobId: {
     type: String,
@@ -101,6 +114,24 @@ const deviceDispatchOutboxSchema = new Schema({
     default: null
   },
   completedAt: {
+    type: Date,
+    default: null
+  },
+  completedTaskCount: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
+  totalTaskCount: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
+  requiresSyncBarrier: {
+    type: Boolean,
+    default: false
+  },
+  syncBarrierClearedAt: {
     type: Date,
     default: null
   },

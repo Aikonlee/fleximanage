@@ -180,11 +180,30 @@ Phase 3 wires the production in-memory tunnel operation hydrator (`backend/broke
 - **Default-OFF legacy preservation**:
   - When either flag is `false` (default), the exact legacy task-preparation and `deviceQueues.addJob` path executes unchanged with zero outbox model loading or writes.
 
+### Phase 3b Completion Integration (Blocker #1 Fix): Broker Fenced Outcomes → `tunnelEndpointReprovision`
+
+`backend/broker/preDispatchFence.js` and `backend/deviceLogic/tunnelEndpointReprovision.js` now integrate durable, idempotent, token/revision/generation-scoped completion and failure/ambiguous outcome handling for fenced tunnel reprovision and rollback jobs:
+
+- **Strict Outbox-CAS-first ordering (no premature commit)**:
+  - `preDispatchFence.processFencedJob` ALWAYS executes the `dispatchToken`-guarded single-document outbox CAS (`{ opId, machineId, entityType, entityId, revision, status: 'dispatching', dispatchToken }`) **before** invoking the entity completion handler (`resolveCompletionHandler('tunnel')` → lazily loaded `tunnelEndpointReprovision.handleFencedDispatchOutcome`).
+  - Side success (`outcome: 'completed'`) is invoked **only** if the `dispatchToken` CAS modified the outbox document (`modifiedCount > 0`). If the CAS misses (e.g., expired lease already recovered as `'ambiguous'` by `recoverExpiredDispatchLeases`), side completion is **never** invoked and the job fails closed (`alreadyFinalized = true`), projecting `'ambiguous'` safely if needed.
+  - Pre-send non-stale failures (`'failed'`) and post-send / partial / lease-expiry ambiguity (`'ambiguous'`, `requiresSyncBarrier: true`) project sanitized side failures to `Tunnels` (`endpointReprovision.<side>.status = 'failed'`, `endpointReprovision.state = 'failed' | 'rollback_failed'`), keeping `pendingTunnelModification: true` and leaving `advancedOptions.usePrivateEndpoints` unchanged.
+- **Token, revision, generation, action, and machine scoping**:
+  - `handleFencedDispatchOutcome` requires authoritative proof (`dispatchToken` from winning outbox CAS or `outboxVerified: true` from verified durable outbox recovery/reconciliation) and strictly scopes `Tunnels` updates (`complete`, `markSideFailed`, and `tryCommitOperation`) by `operationId`, `dispatchRevision` + `endpointReprovision.revision`, `lifecycleGeneration` + `endpointReprovision.tunnelGeneration`, `action`, `side`, and `machineId`.
+  - Relay-created replacement Kue jobs with a different `jobId` still converge cleanly via authoritative fence identity rather than legacy `jobId`-only matching.
+  - Single-side completion and fast callbacks arriving during `'preparing'` / `'rollback_preparing'` update only that side without committing; `tryCommitOperation` commits `advancedOptions.usePrivateEndpoints` and clears `pendingTunnelModification: false` via single-document CAS only once both sides are satisfied and `state` is `'queued'` / `'rollback_queued'`.
+  - Zero secret persistence: Kue payloads remain strictly metadata-only (`{ method: 'fencedOutbox', data: {} }`), `scrubQueueJobSecrets` is skipped on fenced callbacks, and all persisted errors are sanitized against hex/PEM/JWT secrets.
+- **Duplicate Kue protection & non-2PC crash-recovery convergence**:
+  - Because `DeviceDispatchOutbox` and `Tunnels` are updated via sequential single-document MongoDB CAS operations (no cross-store 2PC), `DeviceDispatchOutbox` records additive metadata fields `completionAppliedAt` and `completionLastError`.
+  - Once projection succeeds, `completionAppliedAt` is set so subsequent duplicate Kue deliveries short-circuit with zero socket sends, zero hydration, and zero `Tunnels` writes.
+  - If a transient `Tunnels` DB error or broker crash occurs between winning the outbox CAS and updating `Tunnels`, `completionAppliedAt` remains `null` (with `pendingTunnelModification: true` and no premature commit); either a duplicate Kue delivery or `reconcileOperationFromQueue` idempotently projects the authoritative outbox terminal outcome (`'completed' | 'failed' | 'ambiguous'`) without re-sending any WebSocket commands.
+
 ---
 
-## Remaining Acceptance Gates (Post-Phase 3b Step 1)
+## Remaining Acceptance Gates (Phase 3 NOT Yet Accepted)
 
-1. **Real MongoDB replica-set integration run**: execute `backend/tests/broker-outbox-relay.mongo.test.js` (`MONGO_OUTBOX_TEST_URL=mongodb://127.0.0.1:<non-default-port>/flexi_outbox_test`) against an isolated local MongoDB instance (`mongod` was not installed on this local host) to verify live `E11000` unique index enforcement and concurrent CAS races on real MongoDB.
-2. **Remaining tunnel HTTP callers (Phase 3b step 2)**: migrate generic tunnel add/remove/modify callers (`tunnels.js` / `TunnelsService.js`) under the feature gate to persist durable `DeviceDispatchOutbox` intents and enqueue metadata-only Kue envelopes.
-3. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: coordinate fenced outbox completion callbacks with `tunnelEndpointReprovision` state convergence, `OutboxRelayWorker` lifecycle wiring in `expressserver.js`, and `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
-4. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window.
+1. **Legacy-queue cutover barrier (separate open reviewer blocker)**: prevent mixed legacy non-fenced and fenced outbox jobs in per-device Kue queues during flag cutover before Phase 3 can be accepted.
+2. **Real MongoDB replica-set integration run**: execute `backend/tests/broker-outbox-relay.mongo.test.js` (`MONGO_OUTBOX_TEST_URL=mongodb://127.0.0.1:<non-default-port>/flexi_outbox_test`) against an isolated local MongoDB instance (`mongod` was not installed on this local host) to verify live `E11000` unique index enforcement and concurrent CAS races on real MongoDB.
+3. **Remaining tunnel HTTP callers (Phase 3b step 2)**: migrate generic tunnel add/remove/modify callers (`tunnels.js` / `TunnelsService.js`) under the feature gate to persist durable `DeviceDispatchOutbox` intents and enqueue metadata-only Kue envelopes.
+4. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: wire `OutboxRelayWorker` lifecycle in `expressserver.js` and coordinate `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
+5. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window.

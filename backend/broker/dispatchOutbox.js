@@ -461,6 +461,8 @@ async function createDurableIntent ({
     totalTaskCount: 0,
     requiresSyncBarrier: false,
     syncBarrierClearedAt: null,
+    completionAppliedAt: null,
+    completionLastError: '',
     lastError: '',
     createdAt: now,
     updatedAt: now

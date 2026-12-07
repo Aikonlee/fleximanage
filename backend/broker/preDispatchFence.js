@@ -31,6 +31,7 @@ const runtime = {
   outboxStore: null,
   hydrators: {},
   preSendValidators: {},
+  completionHandlers: {},
   authoritativeRevisionProvider: null,
   dispatchLeaseMs: DEFAULT_DISPATCH_LEASE_MS
 };
@@ -39,12 +40,14 @@ function configureRuntime ({
   outboxStore = null,
   hydrators = {},
   preSendValidators = {},
+  completionHandlers = {},
   authoritativeRevisionProvider = null,
   dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS
 } = {}) {
   runtime.outboxStore = outboxStore;
   runtime.hydrators = { ...hydrators };
   runtime.preSendValidators = { ...preSendValidators };
+  runtime.completionHandlers = { ...completionHandlers };
   runtime.authoritativeRevisionProvider = authoritativeRevisionProvider;
   runtime.dispatchLeaseMs = dispatchLeaseMs;
 }
@@ -53,6 +56,7 @@ function resetRuntime () {
   runtime.outboxStore = null;
   runtime.hydrators = {};
   runtime.preSendValidators = {};
+  runtime.completionHandlers = {};
   runtime.authoritativeRevisionProvider = null;
   runtime.dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS;
 }
@@ -91,6 +95,193 @@ function resolvePreSendValidator (entityType, hydrator = null) {
     return revalidateTunnelOperation;
   }
   return null;
+}
+
+function resolveCompletionHandler (entityType, hydrator = null) {
+  if (Object.prototype.hasOwnProperty.call(runtime.completionHandlers, entityType)) {
+    return runtime.completionHandlers[entityType];
+  }
+  if (hydrator && typeof hydrator.onOutcome === 'function') {
+    return hydrator.onOutcome;
+  }
+  if (Object.prototype.hasOwnProperty.call(runtime.hydrators, entityType)) {
+    const registered = runtime.hydrators[entityType];
+    if (registered && typeof registered.onOutcome === 'function') {
+      return registered.onOutcome;
+    }
+    return null;
+  }
+  if (entityType === 'tunnel') {
+    const { handleFencedDispatchOutcome } = require('../deviceLogic/tunnelEndpointReprovision');
+    return handleFencedDispatchOutcome;
+  }
+  return null;
+}
+
+function didCasModify (res) {
+  if (!res || typeof res !== 'object') return false;
+  if (typeof res.modifiedCount === 'number') return res.modifiedCount > 0;
+  if (typeof res.nModified === 'number') return res.nModified > 0;
+  if (typeof res.matchedCount === 'number') return res.matchedCount > 0;
+  return false;
+}
+
+function buildDispatchCasFilter (fence, dispatchToken) {
+  return {
+    opId: fence.opId,
+    machineId: fence.machineId,
+    entityType: fence.entityType,
+    entityId: fence.entityId,
+    revision: fence.revision,
+    status: 'dispatching',
+    dispatchToken
+  };
+}
+
+async function notifyCompletionOutcome ({
+  completionHandler,
+  outboxStore,
+  record,
+  fence,
+  dispatchToken = null,
+  outboxVerified = false,
+  jobId = null,
+  outcome,
+  errorMessage = '',
+  requiresSyncBarrier = false,
+  logger = null
+}) {
+  if (typeof completionHandler !== 'function') {
+    return { invoked: false, applied: false };
+  }
+  const safeErrorMessage = sanitizeErrorMessage(errorMessage);
+  try {
+    await completionHandler({
+      outcome,
+      fence,
+      record,
+      dispatchToken,
+      outboxVerified: outboxVerified === true,
+      jobId: jobId != null ? String(jobId) : null,
+      errorMessage: safeErrorMessage,
+      requiresSyncBarrier: Boolean(requiresSyncBarrier)
+    });
+    const appliedAt = new Date();
+    if (outboxStore && typeof outboxStore.updateOne === 'function') {
+      try {
+        await outboxStore.updateOne(
+          {
+            opId: fence.opId,
+            machineId: fence.machineId,
+            entityType: fence.entityType,
+            entityId: fence.entityId,
+            revision: fence.revision,
+            status: outcome,
+            completionAppliedAt: null
+          },
+          {
+            $set: {
+              completionAppliedAt: appliedAt,
+              completionLastError: '',
+              updatedAt: appliedAt
+            }
+          }
+        );
+      } catch {
+        // Best-effort completion marker; target entity state is already projected.
+      }
+    }
+    return { invoked: true, applied: true };
+  } catch (cbErr) {
+    const safeCbErr = sanitizeErrorMessage(cbErr && cbErr.message ? cbErr.message : cbErr);
+    if (logger && typeof logger.error === 'function') {
+      logger.error('Fenced dispatch completion handler failed after outbox finalization', {
+        params: {
+          jobId: jobId != null ? String(jobId) : null,
+          opId: fence.opId,
+          revision: fence.revision,
+          entityType: fence.entityType,
+          entityId: fence.entityId,
+          side: fence.side,
+          outcome,
+          err: safeCbErr
+        }
+      });
+    }
+    if (outboxStore && typeof outboxStore.updateOne === 'function') {
+      try {
+        await outboxStore.updateOne(
+          {
+            opId: fence.opId,
+            machineId: fence.machineId,
+            entityType: fence.entityType,
+            entityId: fence.entityId,
+            revision: fence.revision,
+            status: outcome,
+            completionAppliedAt: null
+          },
+          {
+            $set: {
+              completionLastError: safeCbErr,
+              updatedAt: new Date()
+            }
+          }
+        );
+      } catch {
+        // Best-effort error recording; completionAppliedAt remains null for recovery.
+      }
+    }
+    return { invoked: true, applied: false, error: safeCbErr };
+  }
+}
+
+async function projectLostLeaseIfAmbiguous ({
+  completionHandler,
+  outboxStore,
+  fence,
+  jobId,
+  fallbackError,
+  logger
+}) {
+  if (typeof completionHandler !== 'function' || !outboxStore ||
+      typeof outboxStore.findOne !== 'function') {
+    return;
+  }
+  try {
+    const current = await outboxStore.findOne({
+      opId: fence.opId,
+      machineId: fence.machineId,
+      entityType: fence.entityType,
+      entityId: fence.entityId,
+      revision: fence.revision
+    });
+    if (current && current.status === 'ambiguous' && !current.completionAppliedAt) {
+      await notifyCompletionOutcome({
+        completionHandler,
+        outboxStore,
+        record: current,
+        fence,
+        dispatchToken: null,
+        outboxVerified: true,
+        jobId,
+        outcome: 'ambiguous',
+        errorMessage: current.lastError || fallbackError,
+        requiresSyncBarrier: current.requiresSyncBarrier === true,
+        logger
+      });
+    }
+  } catch (err) {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn('Failed to inspect lost-lease outbox record for ambiguous projection', {
+        params: {
+          jobId: jobId != null ? String(jobId) : null,
+          opId: fence.opId,
+          revision: fence.revision,
+          err: sanitizeErrorMessage(err && err.message ? err.message : err)
+        }
+      });
+    }
+  }
 }
 
 function isFencedJob (job) {
@@ -289,7 +480,11 @@ async function claimForDispatch ({
     revision: fence.revision
   });
   if (!existing || !CLAIMABLE_STATUSES.includes(existing.status)) {
-    return { allowed: false, reason: 'duplicate_or_not_claimable' };
+    return {
+      allowed: false,
+      reason: 'duplicate_or_not_claimable',
+      existingRecord: existing || null
+    };
   }
 
   // Step 1: Pre-claim authoritative & higher-revision check
@@ -508,6 +703,35 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         `on ${fence.entityType}:${fence.entityId}`
       );
     }
+
+    // Idempotent crash-recovery projection: if a previous worker won Outbox CAS into a terminal
+    // outcome ('completed' | 'failed' | 'ambiguous') and crashed/failed before projecting to the
+    // authoritative entity (completionAppliedAt === null), a duplicate Kue delivery recovers ONLY
+    // the entity projection with ZERO socket sends and ZERO hydration.
+    if (
+      claim.reason === 'duplicate_or_not_claimable' &&
+      claim.existingRecord &&
+      ['completed', 'failed', 'ambiguous'].includes(claim.existingRecord.status) &&
+      !claim.existingRecord.completionAppliedAt
+    ) {
+      const recoveryHandler = resolveCompletionHandler(fence.entityType);
+      if (typeof recoveryHandler === 'function') {
+        await notifyCompletionOutcome({
+          completionHandler: recoveryHandler,
+          outboxStore,
+          record: claim.existingRecord,
+          fence,
+          dispatchToken: null,
+          outboxVerified: true,
+          jobId: job.id,
+          outcome: claim.existingRecord.status,
+          errorMessage: claim.existingRecord.lastError || '',
+          requiresSyncBarrier: claim.existingRecord.requiresSyncBarrier === true,
+          logger
+        });
+      }
+    }
+
     if (logger && typeof logger.info === 'function') {
       logger.info('Pre-dispatch fence skipped stale or duplicate job', {
         params: {
@@ -522,26 +746,38 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
   }
 
   const { record, dispatchToken } = claim;
+  const jobIdStr = job && job.id != null ? String(job.id) : null;
   const hydrator = resolveHydrator(fence.entityType);
+  const completionHandler = resolveCompletionHandler(fence.entityType, hydrator);
   if (typeof hydrator !== 'function') {
-    await outboxStore.updateOne(
-      {
-        opId: fence.opId,
-        machineId: fence.machineId,
-        status: 'dispatching',
-        dispatchToken
-      },
+    const noHydratorMsg = `No in-memory hydrator registered for entityType=${fence.entityType}`;
+    const noHydratorRes = await outboxStore.updateOne(
+      buildDispatchCasFilter(fence, dispatchToken),
       {
         $set: {
           status: 'failed',
           dispatchToken: null,
           dispatchLeaseExpiresAt: null,
-          lastError: `No in-memory hydrator registered for entityType=${fence.entityType}`,
+          lastError: noHydratorMsg,
           updatedAt: new Date()
         }
       }
     );
-    throw new Error(`No in-memory hydrator registered for entityType=${fence.entityType}`);
+    if (didCasModify(noHydratorRes)) {
+      await notifyCompletionOutcome({
+        completionHandler,
+        outboxStore,
+        record,
+        fence,
+        dispatchToken,
+        jobId: jobIdStr,
+        outcome: 'failed',
+        errorMessage: noHydratorMsg,
+        requiresSyncBarrier: false,
+        logger
+      });
+    }
+    throw new Error(noHydratorMsg);
   }
 
   // Hydrate secrets/tasks strictly in broker memory; NEVER attach to job.data or persist to Redis.
@@ -616,13 +852,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             const leaseErrMsg =
               `Pre-send fence aborted before task 1 (${preSend.reason}); ` +
               'marked ambiguous, sync barrier required';
-            await outboxStore.updateOne(
-              {
-                opId: fence.opId,
-                machineId: fence.machineId,
-                status: 'dispatching',
-                dispatchToken
-              },
+            const leaseRes = await outboxStore.updateOne(
+              buildDispatchCasFilter(fence, dispatchToken),
               {
                 $set: {
                   status: 'ambiguous',
@@ -636,6 +867,29 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
                 }
               }
             );
+            if (didCasModify(leaseRes)) {
+              await notifyCompletionOutcome({
+                completionHandler,
+                outboxStore,
+                record,
+                fence,
+                dispatchToken,
+                jobId: jobIdStr,
+                outcome: 'ambiguous',
+                errorMessage: leaseErrMsg,
+                requiresSyncBarrier: true,
+                logger
+              });
+            } else {
+              await projectLostLeaseIfAmbiguous({
+                completionHandler,
+                outboxStore,
+                fence,
+                jobId: jobIdStr,
+                fallbackError: leaseErrMsg,
+                logger
+              });
+            }
             const leaseErr = new Error(leaseErrMsg);
             leaseErr.alreadyFinalized = true;
             throw leaseErr;
@@ -644,13 +898,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             const failErrMsg = preSend.errorMessage ||
               `Pre-send authoritative entity fence failed (${preSend.reason}) before sending ` +
               `opId=${fence.opId}`;
-            await outboxStore.updateOne(
-              {
-                opId: fence.opId,
-                machineId: fence.machineId,
-                status: 'dispatching',
-                dispatchToken
-              },
+            const failRes = await outboxStore.updateOne(
+              buildDispatchCasFilter(fence, dispatchToken),
               {
                 $set: {
                   status: 'failed',
@@ -663,6 +912,20 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
                 }
               }
             );
+            if (didCasModify(failRes)) {
+              await notifyCompletionOutcome({
+                completionHandler,
+                outboxStore,
+                record,
+                fence,
+                dispatchToken,
+                jobId: jobIdStr,
+                outcome: 'failed',
+                errorMessage: failErrMsg,
+                requiresSyncBarrier: false,
+                logger
+              });
+            }
             if (logger && typeof logger.warn === 'function') {
               logger.warn('Pre-send authoritative entity fence failed closed before socket send', {
                 params: {
@@ -680,12 +943,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             throw failErr;
           }
           await outboxStore.updateOne(
-            {
-              opId: fence.opId,
-              machineId: fence.machineId,
-              status: 'dispatching',
-              dispatchToken
-            },
+            buildDispatchCasFilter(fence, dispatchToken),
             {
               $set: {
                 status: 'stale_rejected',
@@ -716,13 +974,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         const midErrMsg =
           `Pre-send fence aborted mid-dispatch (${preSend.reason}) after ` +
           `${sentTaskCount}/${totalTaskCount} tasks; sync barrier required`;
-        await outboxStore.updateOne(
-          {
-            opId: fence.opId,
-            machineId: fence.machineId,
-            status: 'dispatching',
-            dispatchToken
-          },
+        const midRes = await outboxStore.updateOne(
+          buildDispatchCasFilter(fence, dispatchToken),
           {
             $set: {
               status: 'ambiguous',
@@ -736,6 +989,29 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             }
           }
         );
+        if (didCasModify(midRes)) {
+          await notifyCompletionOutcome({
+            completionHandler,
+            outboxStore,
+            record,
+            fence,
+            dispatchToken,
+            jobId: jobIdStr,
+            outcome: 'ambiguous',
+            errorMessage: midErrMsg,
+            requiresSyncBarrier: true,
+            logger
+          });
+        } else {
+          await projectLostLeaseIfAmbiguous({
+            completionHandler,
+            outboxStore,
+            fence,
+            jobId: jobIdStr,
+            fallbackError: midErrMsg,
+            logger
+          });
+        }
         const midErr = new Error(midErrMsg);
         midErr.alreadyFinalized = true;
         throw midErr;
@@ -756,12 +1032,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
 
     const completedAt = new Date();
     const finalizeRes = await outboxStore.updateOne(
-      {
-        opId: fence.opId,
-        machineId: fence.machineId,
-        status: 'dispatching',
-        dispatchToken
-      },
+      buildDispatchCasFilter(fence, dispatchToken),
       {
         $set: {
           status: 'completed',
@@ -775,16 +1046,46 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         }
       }
     );
-    if (finalizeRes && finalizeRes.modifiedCount === 0 &&
-        logger && typeof logger.warn === 'function') {
-      logger.warn('Broker completion CAS missed; dispatch lease already recovered or lost', {
-        params: {
-          jobId: job.id,
-          opId: fence.opId,
-          revision: fence.revision
-        }
+    if (!didCasModify(finalizeRes)) {
+      const casLostMsg =
+        'Broker completion CAS missed; dispatch lease already recovered or lost ' +
+        `for opId=${fence.opId}`;
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn('Broker completion CAS missed; dispatch lease already recovered or lost', {
+          params: {
+            jobId: job.id,
+            opId: fence.opId,
+            revision: fence.revision
+          }
+        });
+      }
+      // NEVER invoke side completion on a lost/expired lease CAS miss; if reaper already
+      // recovered the outbox to ambiguous, project ambiguous safely to the authoritative entity.
+      await projectLostLeaseIfAmbiguous({
+        completionHandler,
+        outboxStore,
+        fence,
+        jobId: jobIdStr,
+        fallbackError: casLostMsg,
+        logger
       });
+      const casLostErr = new Error(casLostMsg);
+      casLostErr.alreadyFinalized = true;
+      throw casLostErr;
     }
+
+    await notifyCompletionOutcome({
+      completionHandler,
+      outboxStore,
+      record,
+      fence,
+      dispatchToken,
+      jobId: jobIdStr,
+      outcome: 'completed',
+      errorMessage: '',
+      requiresSyncBarrier: false,
+      logger
+    });
 
     if (typeof job.error === 'function') {
       job.error('');
@@ -803,12 +1104,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
       // Hydrator proved operation revision/generation was superseded before any socket send:
       // mark stale_rejected via dispatchToken CAS and resolve cleanly as a fenced no-op.
       await outboxStore.updateOne(
-        {
-          opId: fence.opId,
-          machineId: fence.machineId,
-          status: 'dispatching',
-          dispatchToken
-        },
+        buildDispatchCasFilter(fence, dispatchToken),
         {
           $set: {
             status: 'stale_rejected',
@@ -838,12 +1134,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
       // Proven pre-socket error before any task reached socket.send (Connections.js 1611-1616):
       // safe to release claim back to queued without raising a sync barrier.
       await outboxStore.updateOne(
-        {
-          opId: fence.opId,
-          machineId: fence.machineId,
-          status: 'dispatching',
-          dispatchToken
-        },
+        buildDispatchCasFilter(fence, dispatchToken),
         {
           $set: {
             status: 'queued',
@@ -862,13 +1153,9 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
       const ambiguityDetail = sentTaskCount > 0
         ? `partial dispatch after ${sentTaskCount}/${totalTaskCount} tasks`
         : `post-send or unknown ACK outcome on task 1/${totalTaskCount}`;
-      await outboxStore.updateOne(
-        {
-          opId: fence.opId,
-          machineId: fence.machineId,
-          status: 'dispatching',
-          dispatchToken
-        },
+      const ambiguousErrMsg = `${errMsg} (${ambiguityDetail}; sync barrier required)`;
+      const ambRes = await outboxStore.updateOne(
+        buildDispatchCasFilter(fence, dispatchToken),
         {
           $set: {
             status: 'ambiguous',
@@ -877,21 +1164,39 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             totalTaskCount,
             dispatchToken: null,
             dispatchLeaseExpiresAt: null,
-            lastError: `${errMsg} (${ambiguityDetail}; sync barrier required)`,
+            lastError: ambiguousErrMsg,
             updatedAt: failedAt
           }
         }
       );
+      if (didCasModify(ambRes)) {
+        await notifyCompletionOutcome({
+          completionHandler,
+          outboxStore,
+          record,
+          fence,
+          dispatchToken,
+          jobId: jobIdStr,
+          outcome: 'ambiguous',
+          errorMessage: ambiguousErrMsg,
+          requiresSyncBarrier: true,
+          logger
+        });
+      } else {
+        await projectLostLeaseIfAmbiguous({
+          completionHandler,
+          outboxStore,
+          fence,
+          jobId: jobIdStr,
+          fallbackError: ambiguousErrMsg,
+          logger
+        });
+      }
     } else {
       // Pre-send hydration or preparation error before any send was attempted:
       // no bytes crossed the socket boundary, so mark failed without a sync barrier.
-      await outboxStore.updateOne(
-        {
-          opId: fence.opId,
-          machineId: fence.machineId,
-          status: 'dispatching',
-          dispatchToken
-        },
+      const preFailRes = await outboxStore.updateOne(
+        buildDispatchCasFilter(fence, dispatchToken),
         {
           $set: {
             status: 'failed',
@@ -904,6 +1209,20 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
           }
         }
       );
+      if (didCasModify(preFailRes)) {
+        await notifyCompletionOutcome({
+          completionHandler,
+          outboxStore,
+          record,
+          fence,
+          dispatchToken,
+          jobId: jobIdStr,
+          outcome: 'failed',
+          errorMessage: errMsg,
+          requiresSyncBarrier: false,
+          logger
+        });
+      }
     }
 
     if (errMsg === 'Send Timeout' && typeof job.error === 'function' &&

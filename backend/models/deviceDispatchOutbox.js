@@ -155,6 +155,14 @@ const deviceDispatchOutboxSchema = new Schema({
     type: Date,
     default: null
   },
+  completionAppliedAt: {
+    type: Date,
+    default: null
+  },
+  completionLastError: {
+    type: String,
+    default: ''
+  },
   lastError: {
     type: String,
     default: ''

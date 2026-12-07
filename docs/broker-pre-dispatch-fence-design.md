@@ -102,12 +102,36 @@ Until device-side revision support exists, post-socket stale/uncertain deliverie
 
 ---
 
-## Remaining Acceptance Gates (Post-Phase 1)
+## Phase 2: Durable Outbox Relay, Lease Recovery & Startup DB Target Guards
 
-Phase 1 intentionally stops at the isolated, feature-gated contract and broker pre-dispatch fence. Subsequent phases require:
+Phase 2 builds directly on Phase 1 without wiring tunnel HTTP endpoints, `expressserver.js`, or live `deviceLogic/sync.js` yet:
 
-1. **Outbox relay / reaper worker**: durable background poller for `'pending_enqueue'` retry and expired `'dispatching'` lease reconciliation.
-2. **Real MongoDB replica-set integration tests**: exercising unique index enforcement and concurrent CAS races against an isolated MongoDB instance (not only the in-memory CAS harness).
-3. **Production hydrator & caller migration**: wiring tunnel reprovision/tunnel mutations to emit durable outbox intents and hydrate PSKs via `prepareTunnelAddJob` / `prepareTunnelRemoveJob` under the feature gate.
-4. **Sync & status reconciliation integration**: coordinating fenced outbox completion and `'ambiguous'` sync barriers with `deviceLogic/sync.js` and dispatcher callbacks without regressing legacy sync.
-5. **Device-side revision fencing (`flexiagent`)**: protocol extension, capability negotiation, and staged rollout with live edge verification.
+- **Feature gates (both OFF by default)**:
+  - `brokerPreDispatchFenceEnabled` (`BROKER_PRE_DISPATCH_FENCE_ENABLED`, default `false`)
+  - `brokerOutboxRelayEnabled` (`BROKER_OUTBOX_RELAY_ENABLED`, default `false`)
+  - `isOutboxRelayEnabled` requires **both** flags to be `true`; otherwise `OutboxRelayWorker.start()` returns `false` and `runOnce()` skips without touching MongoDB, Redis, or Kue.
+- **Startup explicit DB target guards (`assertExplicitMongoTarget` / `assertExplicitRedisTarget`)**:
+  - `OutboxRelayWorker.start()` and `runOnce()` refuse to run unless `mongoUrl` uses `mongodb://` or `mongodb+srv://` with a valid explicit database name.
+  - Isolated test mode (`requireIsolatedLoopback: true`) additionally rejects non-loopback hosts, `mongodb+srv://`, default MongoDB ports (`27017`/`27018`/`27019`), default Redis port (`6379`), and protected database names (`flexiwan`, `flexiwanAnalytics`, `flexibilling`, `flexivpn`, `admin`, `local`, `config`).
+- **Durable outbox relay (`backend/broker/outboxRelay.js` — `relayPendingEnqueues`)**:
+  - Scans eligible `status: 'pending_enqueue'` records (`nextEnqueueAt` null or `<= now`, `relayLeaseExpiresAt` null or `<= now`) using a single-document atomic MongoDB CAS lease (`relayToken`, `relayLeaseExpiresAt`).
+  - Concurrent duplicate relay workers race on the CAS; at most one acquires the relay lease and enqueues a metadata-only Kue job.
+  - Supersedes stale lower-revision `pending_enqueue` intents (`status: 'superseded'`) without touching Redis, defers intents when an unresolved sync barrier or in-flight `dispatching` op exists on `(entityType, entityId, machineId)`, and applies bounded exponential backoff (`nextEnqueueAt`) on Redis/Kue enqueue failures.
+  - If a relay worker crashes after `queue.addJob` and before MongoDB updates to `'queued'`, lease expiry allows another worker to re-enqueue safely because the broker pre-dispatch CAS on `(opId, machineId, revision)` guarantees at-most-once dispatch.
+- **Replay-safe expired `dispatching` lease recovery (`recoverExpiredDispatchLeases`)**:
+  - Always runs **before** `relayPendingEnqueues` in `runOutboxRelayCycle`.
+  - Any `status: 'dispatching'` record whose `dispatchLeaseExpiresAt <= now` (or missing lease timestamp past fallback lease duration) is transitioned via token-guarded single-document CAS (`{ opId, machineId, status: 'dispatching', dispatchToken }`) to **`status: 'ambiguous'`, `requiresSyncBarrier: true`, `dispatchToken: null`, `dispatchLeaseExpiresAt: null`, `leaseRecoveredAt: now`**.
+  - **Never** resets an expired `dispatching` record back to `'pending_enqueue'` or `'queued'` and **never** re-enqueues a Kue job for it, because bytes may have crossed the WebSocket boundary before broker crash/stall.
+  - Both broker `claimForDispatch` and `verifyPreSendFence` also block newer revisions on `(entityType, entityId, machineId)` while another op is still in `status: 'dispatching'` (`in_flight_dispatch_active`), closing the pre-reaper race window.
+  - Slow hydration hitting an expired lease before task 1 converges to the same `'ambiguous'` + `requiresSyncBarrier: true` state without calling `deviceSendMessage`.
+- **Optional proven-pre-socket queued orphan recovery (`recoverOrphanedQueuedJobs`)**:
+  - When a caller supplies `queuedJobStateResolver`, ONLY `status: 'queued'` records (which mathematically never attempted a socket send) whose Kue job is proven `'failed'` or `'missing'` are transitioned back to `'pending_enqueue'` via CAS on `{ opId, machineId, status: 'queued', kueJobId }`.
+
+---
+
+## Remaining Acceptance Gates (Post-Phase 2)
+
+1. **Real MongoDB replica-set integration run**: execute `backend/tests/broker-outbox-relay.mongo.test.js` (`MONGO_OUTBOX_TEST_URL=mongodb://127.0.0.1:<non-default-port>/flexi_outbox_test`) against an isolated local MongoDB instance (`mongod` was not installed on this local host) to verify live `E11000` unique index enforcement and concurrent CAS races on real MongoDB.
+2. **Production hydrator & caller migration (Phase 3)**: wire tunnel reprovision/tunnel mutations to emit durable outbox intents and hydrate PSKs in broker memory via `prepareTunnelAddJob` / `prepareTunnelRemoveJob` under the feature gate.
+3. **Sync & status reconciliation integration (Phase 4)**: coordinate fenced outbox completion, `OutboxRelayWorker` lifecycle wiring, and `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
+4. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window.

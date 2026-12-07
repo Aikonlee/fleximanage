@@ -1,0 +1,1160 @@
+// flexiWAN SD-WAN software - flexiEdge, flexiManage.
+// For more information go to https://flexiwan.com
+// Copyright (C) 2026  flexiWAN Ltd.
+
+'use strict';
+
+const os = require('os');
+const crypto = require('crypto');
+
+const SCOPED_REPROVISION_SCOPE = 'tunnelEndpointReprovision';
+const CUTOVER_GUARD_VERSION = 1;
+const CUTOVER_MODES = Object.freeze({
+  LEGACY: 'legacy',
+  DRAINING: 'draining',
+  FENCED_ONLY: 'fenced_only'
+});
+const CUTOVER_MODE_RANK = Object.freeze({
+  legacy: 0,
+  draining: 1,
+  fenced_only: 2
+});
+const ALLOWED_SCOPES = new Set([SCOPED_REPROVISION_SCOPE]);
+const ALLOWED_WORKER_ROLES = new Set(['all', 'producer', 'broker']);
+const ALLOWED_WORKER_STATUSES = new Set(['active', 'draining', 'stopped']);
+
+const PEM_BLOCK_PATTERN =
+  /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/gi;
+const JWT_PATTERN = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const HEX_SECRET_PATTERN = /[0-9a-f]{32,}/gi;
+
+function sanitizeMessage (message) {
+  return String(message || '')
+    .replace(PEM_BLOCK_PATTERN, '[REDACTED_PEM]')
+    .replace(JWT_PATTERN, '[REDACTED_JWT]')
+    .replace(HEX_SECRET_PATTERN, '[REDACTED_HEX]');
+}
+
+function assertSafeOperatorString (value, fieldName, maxLength = 128) {
+  if (typeof value !== 'string') {
+    throw new CutoverTransitionError(`${fieldName} must be a non-empty string`, {
+      code: 'INVALID_OPERATOR_FIELD',
+      status: 400
+    });
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength) {
+    throw new CutoverTransitionError(
+      `${fieldName} must be a non-empty string up to ${maxLength} characters`,
+      { code: 'INVALID_OPERATOR_FIELD', status: 400 }
+    );
+  }
+  if (
+    PEM_BLOCK_PATTERN.test(trimmed) ||
+    JWT_PATTERN.test(trimmed) ||
+    HEX_SECRET_PATTERN.test(trimmed)
+  ) {
+    PEM_BLOCK_PATTERN.lastIndex = 0;
+    JWT_PATTERN.lastIndex = 0;
+    HEX_SECRET_PATTERN.lastIndex = 0;
+    throw new CutoverTransitionError(`${fieldName} must not contain secret-like values`, {
+      code: 'SECRET_LIKE_VALUE_REJECTED',
+      status: 400
+    });
+  }
+  PEM_BLOCK_PATTERN.lastIndex = 0;
+  JWT_PATTERN.lastIndex = 0;
+  HEX_SECRET_PATTERN.lastIndex = 0;
+  return trimmed;
+}
+
+class CutoverAdmissionError extends Error {
+  constructor (message, {
+    code = 'CUTOVER_ADMISSION_BLOCKED',
+    status = 409,
+    cutoverMode = null,
+    cutoverEpoch = null,
+    phase = null,
+    sentTaskCount = 0
+  } = {}) {
+    super(sanitizeMessage(message));
+    this.name = 'CutoverAdmissionError';
+    this.code = code;
+    this.status = status;
+    this.cutoverBlocked = true;
+    this.cutoverMode = cutoverMode;
+    this.cutoverEpoch = cutoverEpoch;
+    this.phase = phase;
+    this.sentTaskCount = sentTaskCount;
+    this.intentPersisted = false;
+    this.job = null;
+  }
+}
+
+class CutoverTransitionError extends Error {
+  constructor (message, {
+    code = 'CUTOVER_TRANSITION_REJECTED',
+    status = 409
+  } = {}) {
+    super(sanitizeMessage(message));
+    this.name = 'CutoverTransitionError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+class CutoverCompatibilityError extends Error {
+  constructor (message, {
+    code = 'CUTOVER_COMPATIBILITY_FAILED',
+    status = 503,
+    details = null
+  } = {}) {
+    super(sanitizeMessage(message));
+    this.name = 'CutoverCompatibilityError';
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+}
+
+const DEFAULT_WORKER_ID =
+  `${os.hostname()}:${process.pid}:${crypto.randomBytes(6).toString('hex')}`;
+
+const runtime = {
+  cutoverStore: null,
+  workerStore: null,
+  configs: null,
+  workerId: DEFAULT_WORKER_ID,
+  workerRole: 'all',
+  supportsCutoverGuard: true,
+  guardVersion: CUTOVER_GUARD_VERSION
+};
+
+// Monotonic per-process high-water mark: once a process observes epoch >= 1 (draining/fenced_only),
+// flipping BROKER_CUTOVER_GUARD_ENABLED back OFF in-process can NEVER revert to legacy dispatch.
+const highWaterByScope = new Map();
+
+function configureRuntime ({
+  cutoverStore = null,
+  workerStore = null,
+  configs = null,
+  workerId = DEFAULT_WORKER_ID,
+  workerRole = 'all',
+  supportsCutoverGuard = true,
+  guardVersion = CUTOVER_GUARD_VERSION
+} = {}) {
+  runtime.cutoverStore = cutoverStore;
+  runtime.workerStore = workerStore;
+  runtime.configs = configs;
+  runtime.workerId = workerId || DEFAULT_WORKER_ID;
+  runtime.workerRole = workerRole || 'all';
+  runtime.supportsCutoverGuard = supportsCutoverGuard !== false;
+  runtime.guardVersion = Number.isInteger(guardVersion) ? guardVersion : CUTOVER_GUARD_VERSION;
+}
+
+function resetRuntime () {
+  runtime.cutoverStore = null;
+  runtime.workerStore = null;
+  runtime.configs = null;
+  runtime.workerId = DEFAULT_WORKER_ID;
+  runtime.workerRole = 'all';
+  runtime.supportsCutoverGuard = true;
+  runtime.guardVersion = CUTOVER_GUARD_VERSION;
+  highWaterByScope.clear();
+}
+
+function resolveConfigs (configsObj) {
+  if (configsObj && typeof configsObj.get === 'function') return configsObj;
+  if (runtime.configs && typeof runtime.configs.get === 'function') return runtime.configs;
+  return require('../configs')();
+}
+
+function getCutoverStore (override = null) {
+  if (override) return override;
+  if (runtime.cutoverStore) return runtime.cutoverStore;
+  return require('../models/dispatchCutoverState').DispatchCutoverState;
+}
+
+function getWorkerStore (override = null) {
+  if (override) return override;
+  if (runtime.workerStore) return runtime.workerStore;
+  return require('../models/dispatchCutoverState').DispatchWorkerCapability;
+}
+
+function assertValidScope (scope) {
+  if (!ALLOWED_SCOPES.has(scope)) {
+    throw new CutoverAdmissionError(`Unsupported cutover scope: ${scope}`, {
+      code: 'INVALID_CUTOVER_SCOPE',
+      status: 400
+    });
+  }
+}
+
+function isCutoverGuardFlagEnabled (configsObj = null) {
+  const cfg = resolveConfigs(configsObj);
+  if (!cfg || typeof cfg.get !== 'function') return false;
+  return cfg.get('brokerCutoverGuardEnabled', 'boolean') === true;
+}
+
+function isFencedOutboxFlagsEnabled (configsObj = null) {
+  const cfg = resolveConfigs(configsObj);
+  if (!cfg || typeof cfg.get !== 'function') return false;
+  return (
+    cfg.get('brokerPreDispatchFenceEnabled', 'boolean') === true &&
+    cfg.get('brokerOutboxRelayEnabled', 'boolean') === true
+  );
+}
+
+function getObservedHighWater (scope = SCOPED_REPROVISION_SCOPE) {
+  const entry = highWaterByScope.get(scope);
+  return entry ? { ...entry } : null;
+}
+
+function isCutoverGuardEngaged (configsObj = null, scope = SCOPED_REPROVISION_SCOPE) {
+  if (isCutoverGuardFlagEnabled(configsObj)) return true;
+  const hw = highWaterByScope.get(scope);
+  return Boolean(hw && (hw.epoch > 0 || hw.rank > 0));
+}
+
+function hasMalformedOrFencedIndicator (job) {
+  if (!job || typeof job !== 'object') return false;
+  const data = job.data;
+  if (!data || typeof data !== 'object') return false;
+  const msg = data.message;
+  const resp = data.response;
+  if (msg && typeof msg === 'object' && Object.prototype.hasOwnProperty.call(msg, 'fence')) {
+    return true;
+  }
+  if (resp && typeof resp === 'object') {
+    if (resp.method === 'fencedOutbox') return true;
+    if (resp.data && typeof resp.data === 'object' && resp.data.fencedOutbox === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isScopedLegacyReprovisionJob (job) {
+  if (!job || typeof job !== 'object') return false;
+  if (hasMalformedOrFencedIndicator(job)) return false;
+  return Boolean(
+    job.data &&
+    typeof job.data === 'object' &&
+    job.data.response &&
+    typeof job.data.response === 'object' &&
+    job.data.response.method === SCOPED_REPROVISION_SCOPE
+  );
+}
+
+function isScopedFencedReprovisionFence (fence) {
+  return Boolean(
+    fence &&
+    typeof fence === 'object' &&
+    fence.entityType === 'tunnel' &&
+    (fence.action === 'reprovision' || fence.action === 'rollback')
+  );
+}
+
+function isValidQuiescenceGate (gate, currentEpoch) {
+  if (!gate || typeof gate !== 'object') return false;
+  if (gate.attested !== true) return false;
+  if (gate.oldWorkersTerminatedConfirmed !== true) return false;
+  if (gate.kueDrainVerifiedConfirmed !== true) return false;
+  if (typeof gate.attestedBy !== 'string' || !gate.attestedBy.trim()) return false;
+  if (typeof gate.attestationTicket !== 'string' || !gate.attestationTicket.trim()) return false;
+  if (!Number.isInteger(gate.drainingEpoch) || gate.drainingEpoch < 1) return false;
+  if (!Number.isInteger(currentEpoch) || gate.drainingEpoch >= currentEpoch) return false;
+  const attestedDate = gate.attestedAt ? new Date(gate.attestedAt) : null;
+  if (!attestedDate || Number.isNaN(attestedDate.getTime())) return false;
+  return true;
+}
+
+function validateCutoverRecord (doc, scope = SCOPED_REPROVISION_SCOPE, {
+  updateHighWater = true
+} = {}) {
+  assertValidScope(scope);
+  if (!doc || typeof doc !== 'object') {
+    throw new CutoverAdmissionError(
+      `Cutover state for scope "${scope}" is missing or invalid; failing closed`,
+      { code: 'CUTOVER_STATE_INVALID', status: 503 }
+    );
+  }
+  if (doc.scope !== scope) {
+    throw new CutoverAdmissionError(
+      `Cutover state scope mismatch: expected "${scope}", found "${doc.scope}"`,
+      { code: 'CUTOVER_STATE_INVALID', status: 503 }
+    );
+  }
+  if (!Object.prototype.hasOwnProperty.call(CUTOVER_MODE_RANK, doc.mode)) {
+    throw new CutoverAdmissionError(
+      `Cutover state has unknown mode "${doc.mode}"; failing closed`,
+      { code: 'CUTOVER_STATE_INVALID', status: 503 }
+    );
+  }
+  if (!Number.isInteger(doc.epoch) || doc.epoch < 0) {
+    throw new CutoverAdmissionError(
+      `Cutover state has invalid epoch "${doc.epoch}"; failing closed`,
+      { code: 'CUTOVER_STATE_INVALID', status: 503 }
+    );
+  }
+  const minGuardVersion = doc.minGuardVersion == null ? CUTOVER_GUARD_VERSION : doc.minGuardVersion;
+  if (!Number.isInteger(minGuardVersion) || minGuardVersion < 1) {
+    throw new CutoverAdmissionError(
+      `Cutover state has invalid minGuardVersion "${minGuardVersion}"; failing closed`,
+      { code: 'CUTOVER_STATE_INVALID', status: 503 }
+    );
+  }
+  if (doc.mode === CUTOVER_MODES.LEGACY && doc.epoch !== 0) {
+    throw new CutoverAdmissionError(
+      `Cutover state mode "legacy" requires epoch=0, found epoch=${doc.epoch}`,
+      { code: 'CUTOVER_STATE_INVALID', status: 503 }
+    );
+  }
+  if (doc.mode === CUTOVER_MODES.DRAINING && doc.epoch < 1) {
+    throw new CutoverAdmissionError(
+      `Cutover state mode "draining" requires epoch>=1, found epoch=${doc.epoch}`,
+      { code: 'CUTOVER_STATE_INVALID', status: 503 }
+    );
+  }
+  if (doc.mode === CUTOVER_MODES.FENCED_ONLY) {
+    if (doc.epoch < 2) {
+      throw new CutoverAdmissionError(
+        `Cutover state mode "fenced_only" requires epoch>=2, found epoch=${doc.epoch}`,
+        { code: 'CUTOVER_STATE_INVALID', status: 503 }
+      );
+    }
+    if (!isValidQuiescenceGate(doc.quiescenceGate, doc.epoch)) {
+      throw new CutoverAdmissionError(
+        'Cutover state "fenced_only" is missing a valid quiescence/drain attestation gate',
+        {
+          code: 'CUTOVER_QUIESCENCE_GATE_INVALID',
+          status: 503,
+          cutoverMode: doc.mode,
+          cutoverEpoch: doc.epoch
+        }
+      );
+    }
+  }
+
+  const rank = CUTOVER_MODE_RANK[doc.mode];
+  const prev = highWaterByScope.get(scope);
+  if (prev && (doc.epoch < prev.epoch || rank < prev.rank)) {
+    throw new CutoverAdmissionError(
+      `Monotonic cutover violation for "${scope}": durable state ` +
+      `(${doc.mode}, epoch=${doc.epoch}) regressed below observed ` +
+      `(${prev.mode}, epoch=${prev.epoch})`,
+      {
+        code: 'CUTOVER_MONOTONICITY_VIOLATION',
+        status: 503,
+        cutoverMode: prev.mode,
+        cutoverEpoch: prev.epoch
+      }
+    );
+  }
+
+  if (updateHighWater) {
+    if (!prev || doc.epoch > prev.epoch || rank > prev.rank) {
+      highWaterByScope.set(scope, { mode: doc.mode, epoch: doc.epoch, rank });
+    }
+  }
+
+  return {
+    scope: doc.scope,
+    mode: doc.mode,
+    epoch: doc.epoch,
+    rank,
+    minGuardVersion,
+    quiescenceGate: doc.quiescenceGate ? { ...doc.quiescenceGate } : null
+  };
+}
+
+async function readCutoverState ({
+  cutoverStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  allowMissing = false,
+  updateHighWater = true
+} = {}) {
+  assertValidScope(scope);
+  const store = getCutoverStore(cutoverStore);
+  if (!store || typeof store.findOne !== 'function') {
+    throw new CutoverAdmissionError('Durable cutover store with findOne() is required', {
+      code: 'CUTOVER_STORE_UNAVAILABLE',
+      status: 503
+    });
+  }
+
+  let doc;
+  try {
+    doc = await store.findOne({ scope });
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : err;
+    throw new CutoverAdmissionError(
+      `Failed to read durable cutover state for "${scope}": ${errMsg}`,
+      { code: 'CUTOVER_STATE_READ_ERROR', status: 503 }
+    );
+  }
+
+  if (!doc) {
+    const prev = highWaterByScope.get(scope);
+    if (prev && (prev.epoch > 0 || prev.rank > 0)) {
+      throw new CutoverAdmissionError(
+        `Durable cutover state for "${scope}" disappeared after advancing to ` +
+        `${prev.mode} (epoch=${prev.epoch}); failing closed`,
+        {
+          code: 'CUTOVER_STATE_MISSING_AFTER_ADVANCE',
+          status: 503,
+          cutoverMode: prev.mode,
+          cutoverEpoch: prev.epoch
+        }
+      );
+    }
+    if (allowMissing) return null;
+    throw new CutoverAdmissionError(
+      `Durable cutover state for "${scope}" is not initialized; failing closed`,
+      { code: 'CUTOVER_STATE_NOT_INITIALIZED', status: 503 }
+    );
+  }
+
+  return validateCutoverRecord(doc, scope, { updateHighWater });
+}
+
+async function queryWorkers (workerStore, filter) {
+  if (!workerStore || typeof workerStore.find !== 'function') {
+    throw new CutoverCompatibilityError('Durable worker capability store with find() is required', {
+      code: 'WORKER_STORE_UNAVAILABLE'
+    });
+  }
+  const result = workerStore.find(filter);
+  if (result && typeof result.lean === 'function') {
+    return result.lean();
+  }
+  return result;
+}
+
+/**
+ * Verifies ALL non-stopped worker records for `scope` support the cutover guard.
+ * IMPORTANT: NEVER filters out stale/expired heartbeats as "safe" — a paused old process
+ * may still resume and send over WebSocket, so only explicitly `status === 'stopped'` workers
+ * are excluded, and empty worker fleets are refused (no vacuous truth).
+ */
+async function assertAllWorkersSupportGuard ({
+  workerStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  minGuardVersion = CUTOVER_GUARD_VERSION,
+  requireFencedFlags = true,
+  expectedWorkerIds = null
+} = {}) {
+  assertValidScope(scope);
+  const store = getWorkerStore(workerStore);
+  let workers;
+  try {
+    workers = await queryWorkers(store, { scope, status: { $ne: 'stopped' } });
+  } catch (err) {
+    throw new CutoverCompatibilityError(
+      `Failed to read worker capability registry: ${err && err.message ? err.message : err}`,
+      { code: 'WORKER_REGISTRY_READ_ERROR' }
+    );
+  }
+
+  if (!Array.isArray(workers) || workers.length === 0) {
+    throw new CutoverCompatibilityError(
+      `Refusing fenced_only for "${scope}": zero active guard-capable workers registered`,
+      { code: 'NO_VERIFIED_GUARD_WORKERS', details: { scope, workerCount: 0 } }
+    );
+  }
+
+  const incompatible = [];
+  const seenIds = new Set();
+
+  for (const w of workers) {
+    const id = w && typeof w.workerId === 'string' && w.workerId.trim()
+      ? w.workerId.trim()
+      : '<unknown-worker>';
+    seenIds.add(id);
+
+    const reasons = [];
+    if (w.supportsCutoverGuard !== true) reasons.push('supportsCutoverGuard!=true');
+    if (!Number.isInteger(w.guardVersion) || w.guardVersion < minGuardVersion) {
+      reasons.push(`guardVersion(${w.guardVersion})<${minGuardVersion}`);
+    }
+    if (w.cutoverGuardEnabled !== true) reasons.push('cutoverGuardEnabled!=true');
+    if (requireFencedFlags) {
+      if (w.preDispatchFenceEnabled !== true) reasons.push('preDispatchFenceEnabled!=true');
+      if (w.outboxRelayEnabled !== true) reasons.push('outboxRelayEnabled!=true');
+    }
+    if (reasons.length > 0) {
+      incompatible.push({ workerId: id, status: w.status || 'unknown', reasons });
+    }
+  }
+
+  if (incompatible.length > 0) {
+    const summary = incompatible
+      .map((item) => `${item.workerId}[${item.reasons.join(',')}]`)
+      .join('; ');
+    throw new CutoverCompatibilityError(
+      `Refusing fenced_only for "${scope}": incompatible non-stopped workers present (${summary})`,
+      {
+        code: 'INCOMPATIBLE_WORKERS_PRESENT',
+        details: { scope, incompatible }
+      }
+    );
+  }
+
+  if (Array.isArray(expectedWorkerIds) && expectedWorkerIds.length > 0) {
+    const missingExpected = expectedWorkerIds.filter((id) => !seenIds.has(id));
+    if (missingExpected.length > 0) {
+      throw new CutoverCompatibilityError(
+        `Refusing fenced_only for "${scope}": expected workers missing from capability registry ` +
+        `(${missingExpected.join(', ')})`,
+        {
+          code: 'MISSING_EXPECTED_WORKERS',
+          details: { scope, missingExpected }
+        }
+      );
+    }
+  }
+
+  return {
+    verifiedCount: workers.length,
+    workerIds: Array.from(seenIds)
+  };
+}
+
+async function initializeCutoverState ({
+  cutoverStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  minGuardVersion = CUTOVER_GUARD_VERSION,
+  updatedBy = '',
+  reason = 'Initialize legacy cutover baseline',
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  const actor = assertSafeOperatorString(updatedBy, 'updatedBy');
+  const safeReason = assertSafeOperatorString(reason, 'reason', 256);
+  if (!Number.isInteger(minGuardVersion) || minGuardVersion < 1) {
+    throw new CutoverTransitionError('minGuardVersion must be a positive integer', {
+      code: 'INVALID_GUARD_VERSION',
+      status: 400
+    });
+  }
+
+  const store = getCutoverStore(cutoverStore);
+  const existing = await store.findOne({ scope });
+  if (existing) {
+    return validateCutoverRecord(existing, scope);
+  }
+
+  try {
+    const created = await store.create({
+      scope,
+      mode: CUTOVER_MODES.LEGACY,
+      epoch: 0,
+      minGuardVersion,
+      drainingStartedAt: null,
+      fencedOnlyActivatedAt: null,
+      quiescenceGate: {
+        attested: false,
+        attestedBy: '',
+        attestedAt: null,
+        drainingEpoch: null,
+        oldWorkersTerminatedConfirmed: false,
+        kueDrainVerifiedConfirmed: false,
+        attestationTicket: '',
+        notes: ''
+      },
+      updatedBy: actor,
+      lastTransitionReason: safeReason,
+      createdAt: now,
+      updatedAt: now
+    });
+    return validateCutoverRecord(created, scope);
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const concurrent = await store.findOne({ scope });
+      if (concurrent) return validateCutoverRecord(concurrent, scope);
+    }
+    throw err;
+  }
+}
+
+async function transitionToDraining ({
+  cutoverStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  expectedEpoch = 0,
+  updatedBy = '',
+  reason = '',
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  if (expectedEpoch !== 0) {
+    throw new CutoverTransitionError(
+      `Monotonic transition legacy -> draining requires expectedEpoch=0 (got ${expectedEpoch})`,
+      { code: 'NON_MONOTONIC_TRANSITION', status: 409 }
+    );
+  }
+  const actor = assertSafeOperatorString(updatedBy, 'updatedBy');
+  const safeReason = assertSafeOperatorString(reason, 'reason', 256);
+
+  const store = getCutoverStore(cutoverStore);
+  if (!store || typeof store.findOneAndUpdate !== 'function') {
+    throw new CutoverTransitionError('Durable cutover store with findOneAndUpdate() is required', {
+      code: 'CUTOVER_STORE_UNAVAILABLE',
+      status: 503
+    });
+  }
+
+  const nextEpoch = expectedEpoch + 1;
+  const updated = await store.findOneAndUpdate(
+    { scope, mode: CUTOVER_MODES.LEGACY, epoch: expectedEpoch },
+    {
+      $set: {
+        mode: CUTOVER_MODES.DRAINING,
+        epoch: nextEpoch,
+        drainingStartedAt: now,
+        updatedBy: actor,
+        lastTransitionReason: safeReason,
+        updatedAt: now
+      }
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    const current = await store.findOne({ scope });
+    if (!current) {
+      throw new CutoverTransitionError(
+        `Cannot transition "${scope}" to draining: cutover state is not initialized`,
+        { code: 'CUTOVER_STATE_NOT_INITIALIZED', status: 409 }
+      );
+    }
+    throw new CutoverTransitionError(
+      `Monotonic transition to draining rejected for "${scope}": current state is ` +
+      `${current.mode} (epoch=${current.epoch}); legacy (epoch=0) required`,
+      { code: 'NON_MONOTONIC_TRANSITION', status: 409 }
+    );
+  }
+
+  return validateCutoverRecord(updated, scope);
+}
+
+/**
+ * Explicit, operator-attested monotonic transition `draining -> fenced_only`.
+ * NEVER called automatically. Refuses empty-Kue / expired-permit shortcuts and refuses
+ * transition unless ALL non-stopped workers support the cutover guard and fenced flags.
+ */
+async function transitionToFencedOnly ({
+  cutoverStore = null,
+  workerStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  expectedEpoch,
+  attestation = null,
+  updatedBy = '',
+  reason = '',
+  expectedWorkerIds = null,
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  if (!Number.isInteger(expectedEpoch) || expectedEpoch < 1) {
+    throw new CutoverTransitionError(
+      `Transition to fenced_only requires draining expectedEpoch>=1 (got ${expectedEpoch})`,
+      { code: 'DRAINING_REQUIRED_BEFORE_FENCED_ONLY', status: 409 }
+    );
+  }
+  const actor = assertSafeOperatorString(updatedBy, 'updatedBy');
+  const safeReason = assertSafeOperatorString(reason, 'reason', 256);
+
+  if (!attestation || typeof attestation !== 'object') {
+    throw new CutoverTransitionError(
+      'Explicit quiescence/drain attestation is required before transitioning to fenced_only',
+      { code: 'QUIESCENCE_ATTESTATION_REQUIRED', status: 400 }
+    );
+  }
+  if (
+    attestation.inferredFromEmptyKue === true ||
+    attestation.inferredFromExpiredPermit === true
+  ) {
+    throw new CutoverTransitionError(
+      'Refusing fenced_only: safety must never be inferred from an empty Kue list ' +
+      'or expired permit',
+      { code: 'UNSAFE_QUIESCENCE_INFERENCE_REJECTED', status: 400 }
+    );
+  }
+  if (attestation.oldWorkersTerminatedConfirmed !== true) {
+    throw new CutoverTransitionError(
+      'Refusing fenced_only: explicit oldWorkersTerminatedConfirmed=true quiescence attestation ' +
+      'is required (paused pre-guard processes may still send)',
+      { code: 'OLD_WORKER_QUIESCENCE_UNPROVEN', status: 409 }
+    );
+  }
+  if (attestation.kueDrainVerifiedConfirmed !== true) {
+    throw new CutoverTransitionError(
+      'Refusing fenced_only: explicit kueDrainVerifiedConfirmed=true drain attestation is required',
+      { code: 'KUE_DRAIN_NOT_ATTESTED', status: 409 }
+    );
+  }
+  if (attestation.drainingEpoch !== expectedEpoch) {
+    throw new CutoverTransitionError(
+      `Attestation drainingEpoch (${attestation.drainingEpoch}) must match ` +
+      `expectedEpoch (${expectedEpoch})`,
+      { code: 'ATTESTATION_EPOCH_MISMATCH', status: 409 }
+    );
+  }
+
+  const attestedBy = assertSafeOperatorString(attestation.attestedBy, 'attestation.attestedBy');
+  const attestationTicket = assertSafeOperatorString(
+    attestation.attestationTicket,
+    'attestation.attestationTicket'
+  );
+  const notes = typeof attestation.notes === 'string' && attestation.notes.trim()
+    ? assertSafeOperatorString(attestation.notes, 'attestation.notes', 256)
+    : '';
+
+  const store = getCutoverStore(cutoverStore);
+  const current = await readCutoverState({ cutoverStore: store, scope });
+  if (current.mode !== CUTOVER_MODES.DRAINING || current.epoch !== expectedEpoch) {
+    throw new CutoverTransitionError(
+      `Transition to fenced_only requires durable state draining (epoch=${expectedEpoch}), ` +
+      `found ${current.mode} (epoch=${current.epoch})`,
+      { code: 'DRAINING_REQUIRED_BEFORE_FENCED_ONLY', status: 409 }
+    );
+  }
+
+  await assertAllWorkersSupportGuard({
+    workerStore,
+    scope,
+    minGuardVersion: current.minGuardVersion,
+    requireFencedFlags: true,
+    expectedWorkerIds
+  });
+
+  const nextEpoch = expectedEpoch + 1;
+  const updated = await store.findOneAndUpdate(
+    { scope, mode: CUTOVER_MODES.DRAINING, epoch: expectedEpoch },
+    {
+      $set: {
+        mode: CUTOVER_MODES.FENCED_ONLY,
+        epoch: nextEpoch,
+        fencedOnlyActivatedAt: now,
+        quiescenceGate: {
+          attested: true,
+          attestedBy,
+          attestedAt: now,
+          drainingEpoch: expectedEpoch,
+          oldWorkersTerminatedConfirmed: true,
+          kueDrainVerifiedConfirmed: true,
+          attestationTicket,
+          notes
+        },
+        updatedBy: actor,
+        lastTransitionReason: safeReason,
+        updatedAt: now
+      }
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    throw new CutoverTransitionError(
+      `CAS conflict transitioning "${scope}" from draining (epoch=${expectedEpoch}) to fenced_only`,
+      { code: 'CUTOVER_TRANSITION_CONFLICT', status: 409 }
+    );
+  }
+
+  return validateCutoverRecord(updated, scope);
+}
+
+async function registerWorkerCapability ({
+  workerStore = null,
+  workerId = runtime.workerId,
+  scope = SCOPED_REPROVISION_SCOPE,
+  role = runtime.workerRole,
+  configs = null,
+  supportsCutoverGuard = runtime.supportsCutoverGuard,
+  guardVersion = runtime.guardVersion,
+  status = 'active',
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  if (!ALLOWED_WORKER_ROLES.has(role)) {
+    throw new CutoverCompatibilityError(`Invalid worker role "${role}"`, {
+      code: 'INVALID_WORKER_ROLE',
+      status: 400
+    });
+  }
+  if (!ALLOWED_WORKER_STATUSES.has(status)) {
+    throw new CutoverCompatibilityError(`Invalid worker status "${status}"`, {
+      code: 'INVALID_WORKER_STATUS',
+      status: 400
+    });
+  }
+  const safeWorkerId = assertSafeOperatorString(workerId, 'workerId');
+  const cfg = resolveConfigs(configs);
+  const store = getWorkerStore(workerStore);
+  if (!store || typeof store.findOneAndUpdate !== 'function') {
+    throw new CutoverCompatibilityError(
+      'Durable worker capability store with findOneAndUpdate() is required',
+      { code: 'WORKER_STORE_UNAVAILABLE' }
+    );
+  }
+
+  return store.findOneAndUpdate(
+    { workerId: safeWorkerId },
+    {
+      $setOnInsert: {
+        workerId: safeWorkerId,
+        processStartedAt: now
+      },
+      $set: {
+        scope,
+        role,
+        supportsCutoverGuard: supportsCutoverGuard === true,
+        guardVersion: Number.isInteger(guardVersion) && guardVersion >= 0 ? guardVersion : 0,
+        cutoverGuardEnabled: isCutoverGuardFlagEnabled(cfg),
+        preDispatchFenceEnabled: Boolean(cfg.get('brokerPreDispatchFenceEnabled', 'boolean')),
+        outboxRelayEnabled: Boolean(cfg.get('brokerOutboxRelayEnabled', 'boolean')),
+        lastHeartbeatAt: now,
+        status,
+        updatedAt: now
+      }
+    },
+    { upsert: true, new: true }
+  );
+}
+
+async function validateStartupCompatibility ({
+  cutoverStore = null,
+  workerStore = null,
+  configs = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  localWorker = null,
+  expectedWorkerIds = null
+} = {}) {
+  assertValidScope(scope);
+  const cfg = resolveConfigs(configs);
+  const guardEnabled = isCutoverGuardFlagEnabled(cfg);
+  const supportsGuard = localWorker && typeof localWorker.supportsCutoverGuard === 'boolean'
+    ? localWorker.supportsCutoverGuard
+    : runtime.supportsCutoverGuard;
+  const localGuardVersion = localWorker && Number.isInteger(localWorker.guardVersion)
+    ? localWorker.guardVersion
+    : runtime.guardVersion;
+
+  if (!guardEnabled) {
+    const existing = await readCutoverState({
+      cutoverStore,
+      scope,
+      allowMissing: true,
+      updateHighWater: true
+    });
+    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+      throw new CutoverCompatibilityError(
+        `Refusing startup for "${scope}": durable cutover state is already ` +
+        `${existing.mode} (epoch=${existing.epoch}), but brokerCutoverGuardEnabled is false`,
+        {
+          code: 'CUTOVER_GUARD_DISABLED_AFTER_CUTOVER',
+          details: { scope, mode: existing.mode, epoch: existing.epoch }
+        }
+      );
+    }
+    return {
+      compatible: true,
+      guardActive: false,
+      mode: existing ? existing.mode : CUTOVER_MODES.LEGACY,
+      epoch: existing ? existing.epoch : 0
+    };
+  }
+
+  let state;
+  try {
+    state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  } catch (err) {
+    throw new CutoverCompatibilityError(err.message, {
+      code: err.code || 'CUTOVER_STATE_INVALID'
+    });
+  }
+
+  if (supportsGuard !== true || localGuardVersion < state.minGuardVersion) {
+    throw new CutoverCompatibilityError(
+      `Refusing startup for "${scope}": worker does not satisfy required cutover guard ` +
+      `version (supports=${supportsGuard}, version=${localGuardVersion}, ` +
+      `required=${state.minGuardVersion})`,
+      {
+        code: 'LOCAL_WORKER_GUARD_INCOMPATIBLE',
+        details: { scope, supportsGuard, localGuardVersion, required: state.minGuardVersion }
+      }
+    );
+  }
+
+  if (state.mode === CUTOVER_MODES.FENCED_ONLY) {
+    if (!isFencedOutboxFlagsEnabled(cfg)) {
+      throw new CutoverCompatibilityError(
+        `Refusing startup for "${scope}" in fenced_only (epoch=${state.epoch}): ` +
+        'both brokerPreDispatchFenceEnabled and brokerOutboxRelayEnabled must be true',
+        {
+          code: 'FENCED_FLAGS_REVERSED_IN_FENCED_ONLY',
+          details: {
+            scope,
+            mode: state.mode,
+            epoch: state.epoch,
+            brokerPreDispatchFenceEnabled: Boolean(
+              cfg.get('brokerPreDispatchFenceEnabled', 'boolean')
+            ),
+            brokerOutboxRelayEnabled: Boolean(cfg.get('brokerOutboxRelayEnabled', 'boolean'))
+          }
+        }
+      );
+    }
+
+    const fleet = await assertAllWorkersSupportGuard({
+      workerStore,
+      scope,
+      minGuardVersion: state.minGuardVersion,
+      requireFencedFlags: true,
+      expectedWorkerIds
+    });
+
+    return {
+      compatible: true,
+      guardActive: true,
+      mode: state.mode,
+      epoch: state.epoch,
+      verifiedWorkers: fleet.verifiedCount
+    };
+  }
+
+  return {
+    compatible: true,
+    guardActive: true,
+    mode: state.mode,
+    epoch: state.epoch
+  };
+}
+
+async function assertProducerAdmission ({
+  mode = 'legacy',
+  configs = null,
+  cutoverStore = null,
+  scope = SCOPED_REPROVISION_SCOPE
+} = {}) {
+  assertValidScope(scope);
+  const cfg = resolveConfigs(configs);
+  if (!isCutoverGuardEngaged(cfg, scope)) {
+    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  }
+
+  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+
+  if (mode === 'legacy') {
+    if (state.mode !== CUTOVER_MODES.LEGACY || state.epoch !== 0) {
+      throw new CutoverAdmissionError(
+        `Legacy ${scope} producer blocked by monotonic cutover barrier ` +
+        `(mode=${state.mode}, epoch=${state.epoch})`,
+        {
+          code: 'CUTOVER_LEGACY_PRODUCER_BLOCKED',
+          status: 409,
+          cutoverMode: state.mode,
+          cutoverEpoch: state.epoch,
+          phase: 'producer_start'
+        }
+      );
+    }
+    return { allowed: true, guardActive: true, cutoverMode: state.mode, epoch: state.epoch };
+  }
+
+  if (mode === 'fenced') {
+    if (state.mode !== CUTOVER_MODES.FENCED_ONLY) {
+      throw new CutoverAdmissionError(
+        `Fenced ${scope} producer blocked until cutover completes draining/quiescence gate ` +
+        `(current mode=${state.mode}, epoch=${state.epoch})`,
+        {
+          code: 'CUTOVER_FENCED_PRODUCER_BLOCKED',
+          status: 409,
+          cutoverMode: state.mode,
+          cutoverEpoch: state.epoch,
+          phase: 'producer_start'
+        }
+      );
+    }
+    if (!isFencedOutboxFlagsEnabled(cfg)) {
+      throw new CutoverAdmissionError(
+        `Fenced ${scope} producer blocked: fence/relay flags disabled during fenced_only ` +
+        `(epoch=${state.epoch})`,
+        {
+          code: 'CUTOVER_FLAGS_REVERSED',
+          status: 409,
+          cutoverMode: state.mode,
+          cutoverEpoch: state.epoch,
+          phase: 'producer_start'
+        }
+      );
+    }
+    return { allowed: true, guardActive: true, cutoverMode: state.mode, epoch: state.epoch };
+  }
+
+  throw new CutoverAdmissionError(`Unknown producer mode "${mode}"`, {
+    code: 'INVALID_PRODUCER_MODE',
+    status: 400
+  });
+}
+
+async function assertLegacyProducerPreEnqueue ({
+  configs = null,
+  cutoverStore = null,
+  expectedEpoch = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  tunnelId = null,
+  operationId = null,
+  side = null
+} = {}) {
+  assertValidScope(scope);
+  const cfg = resolveConfigs(configs);
+  if (!isCutoverGuardEngaged(cfg, scope)) {
+    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  }
+
+  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  if (
+    state.mode !== CUTOVER_MODES.LEGACY ||
+    state.epoch !== 0 ||
+    (expectedEpoch !== null && state.epoch !== expectedEpoch)
+  ) {
+    throw new CutoverAdmissionError(
+      `Legacy ${scope} queue save blocked by monotonic cutover barrier ` +
+      `(mode=${state.mode}, epoch=${state.epoch}, tunnelId=${tunnelId || 'n/a'}, ` +
+      `opId=${operationId || 'n/a'}, side=${side || 'n/a'})`,
+      {
+        code: 'CUTOVER_LEGACY_PRE_ENQUEUE_BLOCKED',
+        status: 409,
+        cutoverMode: state.mode,
+        cutoverEpoch: state.epoch,
+        phase: 'pre_queue_save'
+      }
+    );
+  }
+  return { allowed: true, guardActive: true, cutoverMode: state.mode, epoch: state.epoch };
+}
+
+async function assertLegacyConsumerAdmission ({
+  configs = null,
+  cutoverStore = null,
+  job = null,
+  phase = 'pre_dispatch',
+  taskIndex = 0,
+  sentTaskCount = 0,
+  expectedEpoch = null,
+  scope = SCOPED_REPROVISION_SCOPE
+} = {}) {
+  assertValidScope(scope);
+  const cfg = resolveConfigs(configs);
+  if (!isCutoverGuardEngaged(cfg, scope)) {
+    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  }
+
+  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  if (
+    state.mode !== CUTOVER_MODES.LEGACY ||
+    state.epoch !== 0 ||
+    (expectedEpoch !== null && state.epoch !== expectedEpoch)
+  ) {
+    const jobId = job && job.id != null ? String(job.id) : 'n/a';
+    throw new CutoverAdmissionError(
+      `Legacy ${scope} broker dispatch blocked by monotonic cutover barrier ` +
+      `(phase=${phase}, mode=${state.mode}, epoch=${state.epoch}, ` +
+      `jobId=${jobId}, taskIndex=${taskIndex}, sentTaskCount=${sentTaskCount})`,
+      {
+        code: 'CUTOVER_LEGACY_CONSUMER_BLOCKED',
+        status: 409,
+        cutoverMode: state.mode,
+        cutoverEpoch: state.epoch,
+        phase,
+        sentTaskCount
+      }
+    );
+  }
+
+  return { allowed: true, guardActive: true, cutoverMode: state.mode, epoch: state.epoch };
+}
+
+async function assertFencedConsumerAdmission ({
+  configs = null,
+  cutoverStore = null,
+  fence = null,
+  phase = 'pre_dispatch',
+  taskIndex = 0,
+  sentTaskCount = 0,
+  scope = SCOPED_REPROVISION_SCOPE
+} = {}) {
+  assertValidScope(scope);
+  if (fence && !isScopedFencedReprovisionFence(fence)) {
+    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  }
+  const cfg = resolveConfigs(configs);
+  if (!isCutoverGuardEngaged(cfg, scope)) {
+    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  }
+
+  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  if (state.mode !== CUTOVER_MODES.FENCED_ONLY) {
+    throw new CutoverAdmissionError(
+      `Fenced ${scope} broker dispatch blocked until cutover reaches fenced_only ` +
+      `(phase=${phase}, mode=${state.mode}, epoch=${state.epoch}, taskIndex=${taskIndex})`,
+      {
+        code: 'CUTOVER_FENCED_CONSUMER_BLOCKED',
+        status: 409,
+        cutoverMode: state.mode,
+        cutoverEpoch: state.epoch,
+        phase,
+        sentTaskCount
+      }
+    );
+  }
+  if (!isFencedOutboxFlagsEnabled(cfg)) {
+    throw new CutoverAdmissionError(
+      `Fenced ${scope} broker dispatch blocked: fence/relay flags reversed OFF ` +
+      `(phase=${phase}, epoch=${state.epoch}, taskIndex=${taskIndex})`,
+      {
+        code: 'CUTOVER_FLAGS_REVERSED',
+        status: 409,
+        cutoverMode: state.mode,
+        cutoverEpoch: state.epoch,
+        phase,
+        sentTaskCount
+      }
+    );
+  }
+
+  return { allowed: true, guardActive: true, cutoverMode: state.mode, epoch: state.epoch };
+}
+
+module.exports = {
+  SCOPED_REPROVISION_SCOPE,
+  CUTOVER_GUARD_VERSION,
+  CUTOVER_MODES,
+  CUTOVER_MODE_RANK,
+  CutoverAdmissionError,
+  CutoverTransitionError,
+  CutoverCompatibilityError,
+  configureRuntime,
+  resetRuntime,
+  getCutoverStore,
+  getWorkerStore,
+  isCutoverGuardFlagEnabled,
+  isFencedOutboxFlagsEnabled,
+  getObservedHighWater,
+  isCutoverGuardEngaged,
+  hasMalformedOrFencedIndicator,
+  isScopedLegacyReprovisionJob,
+  isScopedFencedReprovisionFence,
+  validateCutoverRecord,
+  readCutoverState,
+  assertAllWorkersSupportGuard,
+  initializeCutoverState,
+  transitionToDraining,
+  transitionToFencedOnly,
+  registerWorkerCapability,
+  validateStartupCompatibility,
+  assertProducerAdmission,
+  assertLegacyProducerPreEnqueue,
+  assertLegacyConsumerAdmission,
+  assertFencedConsumerAdmission
+};

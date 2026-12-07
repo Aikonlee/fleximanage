@@ -1,0 +1,1317 @@
+/** @jest-environment node */
+'use strict';
+
+const mongoose = require('mongoose');
+
+// Mutable runtime config stub so tests can simulate default-OFF, enabled, and flag reversal
+const mockConfigState = {
+  kuePrefix: 'testq',
+  redisUrl: 'redis://127.0.0.1:6379',
+  brokerPreDispatchFenceEnabled: false,
+  brokerOutboxRelayEnabled: false,
+  brokerCutoverGuardEnabled: false
+};
+
+const mockConfigs = {
+  get: jest.fn((key, type) => {
+    const value = mockConfigState[key];
+    if (type === 'boolean') return Boolean(value);
+    return value;
+  })
+};
+
+jest.mock('../configs', () => () => mockConfigs);
+
+const mockLogger = {
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+  debug: jest.fn()
+};
+jest.mock('../logging/logging', () => () => mockLogger);
+
+const queueProcessors = {};
+const mockStartQueue = jest.fn(async (deviceId, processor) => {
+  queueProcessors[deviceId] = processor;
+});
+const mockPauseQueue = jest.fn(async () => {});
+const mockQueueAddJob = jest.fn();
+const mockGetJobById = jest.fn(async () => null);
+const mockDeviceQueues = {
+  startQueue: mockStartQueue,
+  pauseQueue: mockPauseQueue,
+  addJob: mockQueueAddJob,
+  getJobById: mockGetJobById,
+  registerJobRemoveCallback: jest.fn(),
+  registerJobErrorCallback: jest.fn()
+};
+jest.mock('../utils/deviceQueue', () => () => mockDeviceQueues);
+
+const mockDeviceSendMessage = jest.fn();
+const mockIsConnected = jest.fn(() => true);
+const mockIsSocketAlive = jest.fn(() => true);
+const mockGetDeviceInfo = jest.fn((mId) => ({
+  socket: { readyState: 1 },
+  deviceObj: { _id: new mongoose.Types.ObjectId(), machineId: mId }
+}));
+const mockDeviceDisconnect = jest.fn();
+const mockConnections = {
+  deviceSendMessage: mockDeviceSendMessage,
+  isConnected: mockIsConnected,
+  isSocketAlive: mockIsSocketAlive,
+  getDeviceInfo: mockGetDeviceInfo,
+  deviceDisconnect: mockDeviceDisconnect
+};
+jest.mock('../websocket/Connections', () => () => mockConnections);
+
+const mockUpdateSyncStatus = jest.fn(async () => {});
+const mockUpdateSyncStatusBasedOnJobResult = jest.fn(async () => {});
+jest.mock('../deviceLogic/sync', () => ({
+  updateSyncStatus: mockUpdateSyncStatus,
+  updateSyncStatusBasedOnJobResult: mockUpdateSyncStatusBasedOnJobResult
+}));
+
+const mockDispatcherComplete = jest.fn(async () => {});
+const mockDispatcherError = jest.fn(async () => {});
+jest.mock('../deviceLogic/dispatcher', () => ({
+  complete: mockDispatcherComplete,
+  error: mockDispatcherError
+}));
+
+jest.mock('../models/deviceDispatchOutbox', () => ({
+  findOne: jest.fn(),
+  find: jest.fn(),
+  create: jest.fn(),
+  updateOne: jest.fn(),
+  updateMany: jest.fn(),
+  findOneAndUpdate: jest.fn()
+}));
+
+const mockPrepareTunnelAddJob = jest.fn();
+const mockPrepareTunnelRemoveJob = jest.fn();
+jest.mock('../deviceLogic/tunnels', () => ({
+  ACTIVE_REPROVISION_STATES: ['preparing', 'queued', 'rollback_preparing', 'rollback_queued'],
+  prepareTunnelAddJob: mockPrepareTunnelAddJob,
+  prepareTunnelRemoveJob: mockPrepareTunnelRemoveJob
+}));
+
+const mockTunnelFindOne = jest.fn();
+const mockTunnelFindOneAndUpdate = jest.fn();
+const mockTunnelUpdateOne = jest.fn();
+jest.mock('../models/tunnels', () => ({
+  findOne: mockTunnelFindOne,
+  findOneAndUpdate: mockTunnelFindOneAndUpdate,
+  updateOne: mockTunnelUpdateOne
+}));
+
+const broker = require('../broker/broker');
+const preDispatchFence = require('../broker/preDispatchFence');
+const tunnelEndpointReprovision = require('../deviceLogic/tunnelEndpointReprovision');
+const cutoverGuard = require('../broker/cutoverGuard');
+
+// Faithful in-memory Mongo CAS store for DispatchCutoverState
+function createInMemoryCutoverStore () {
+  const docs = [];
+
+  const matches = (doc, filter = {}) => {
+    for (const [k, cond] of Object.entries(filter)) {
+      const actual = doc[k];
+      if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+        if ('$ne' in cond && actual === cond.$ne) return false;
+        if ('$in' in cond && !cond.$in.includes(actual)) return false;
+        if ('$gt' in cond && !(actual > cond.$gt)) return false;
+        if ('$gte' in cond && !(actual >= cond.$gte)) return false;
+        if ('$lt' in cond && !(actual < cond.$lt)) return false;
+        if ('$lte' in cond && !(actual <= cond.$lte)) return false;
+      } else if (actual !== cond) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const applySet = (doc, setObj = {}) => {
+    for (const [k, v] of Object.entries(setObj)) {
+      doc[k] = v && typeof v === 'object' && !(v instanceof Date)
+        ? JSON.parse(JSON.stringify(v))
+        : v;
+    }
+  };
+
+  const clone = (doc) => {
+    if (!doc) return null;
+    return {
+      ...doc,
+      quiescenceGate: doc.quiescenceGate ? { ...doc.quiescenceGate } : null
+    };
+  };
+
+  return {
+    _docs: docs,
+    async findOne (filter) {
+      const found = docs.find((d) => matches(d, filter));
+      return clone(found);
+    },
+    async create (doc) {
+      if (docs.some((d) => d.scope === doc.scope)) {
+        const err = new Error('E11000 duplicate key error: scope');
+        err.code = 11000;
+        throw err;
+      }
+      const defaultGate = {
+        attested: false,
+        attestedBy: '',
+        attestedAt: null,
+        drainingEpoch: null,
+        oldWorkersTerminatedConfirmed: false,
+        kueDrainVerifiedConfirmed: false,
+        attestationTicket: '',
+        notes: ''
+      };
+      const stored = {
+        _id: new mongoose.Types.ObjectId(),
+        ...doc,
+        quiescenceGate: doc.quiescenceGate ? { ...doc.quiescenceGate } : defaultGate
+      };
+      docs.push(stored);
+      return clone(stored);
+    },
+    async findOneAndUpdate (filter, update, options = {}) {
+      const idx = docs.findIndex((d) => matches(d, filter));
+      if (idx === -1) return null;
+      const before = clone(docs[idx]);
+      if (update.$set) applySet(docs[idx], update.$set);
+      return options.new ? clone(docs[idx]) : before;
+    }
+  };
+}
+
+// Faithful in-memory Mongo store for DispatchWorkerCapability
+function createInMemoryWorkerStore () {
+  const docs = [];
+
+  const matches = (doc, filter = {}) => {
+    for (const [k, cond] of Object.entries(filter)) {
+      const actual = doc[k];
+      if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+        if ('$ne' in cond && actual === cond.$ne) return false;
+        if ('$in' in cond && !cond.$in.includes(actual)) return false;
+      } else if (actual !== cond) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return {
+    _docs: docs,
+    async find (filter = {}) {
+      return docs.filter((d) => matches(d, filter)).map((d) => ({ ...d }));
+    },
+    async findOneAndUpdate (filter, update, options = {}) {
+      const idx = docs.findIndex((d) => matches(d, filter));
+      if (idx === -1) {
+        if (!options.upsert) return null;
+        const created = {
+          _id: new mongoose.Types.ObjectId(),
+          ...filter,
+          ...(update.$setOnInsert || {}),
+          ...(update.$set || {})
+        };
+        docs.push(created);
+        return { ...created };
+      }
+      Object.assign(docs[idx], update.$set || {});
+      return { ...docs[idx] };
+    }
+  };
+}
+
+function makeLegacyJob ({
+  id = 'legacy-job-1',
+  machineId = 'dev-a-machine',
+  org = '507f1f77bcf86cd799439011',
+  method = 'tunnelEndpointReprovision',
+  tasks = [
+    { entity: 'agent', message: 'remove-tunnel' },
+    { entity: 'agent', message: 'add-tunnel' }
+  ],
+  sendAttempts = 0,
+  remainingAttempts = 1,
+  maxAttempts = 1,
+  responseData = null
+} = {}) {
+  const stateCalls = [];
+  const saveCalls = [];
+  const progressCalls = [];
+  const errorCalls = [];
+  const failedCalls = [];
+  const job = {
+    id,
+    data: {
+      message: {
+        title: 'Reprovision tunnel #1 endpoints',
+        tasks
+      },
+      response: {
+        method,
+        data: responseData || {
+          tunnelId: '507f1f77bcf86cd799439022',
+          org,
+          num: 1,
+          operationId: 'op-legacy-1',
+          tunnelGeneration: 1,
+          action: 'reprovision',
+          side: 'deviceA',
+          deviceId: '507f1f77bcf86cd799439033',
+          machineId
+        }
+      },
+      metadata: {
+        target: machineId,
+        username: 'admin',
+        org,
+        init: false,
+        jobUpdated: false,
+        sendAttempts
+      }
+    },
+    toJSON: () => ({
+      attempts: {
+        max: maxAttempts,
+        made: maxAttempts - remainingAttempts,
+        remaining: remainingAttempts
+      }
+    }),
+    progress: jest.fn((cur, total) => progressCalls.push({ cur, total })),
+    state: jest.fn((st) => stateCalls.push(st)),
+    save: jest.fn(() => saveCalls.push(true)),
+    error: jest.fn((e) => errorCalls.push(e)),
+    failed: jest.fn(() => failedCalls.push(true)),
+    _calls: { stateCalls, saveCalls, progressCalls, errorCalls, failedCalls }
+  };
+  return job;
+}
+
+function makeTunnelFixture () {
+  const orgId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439011');
+  const tunnelId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439022');
+  const devAId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439031');
+  const devBId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439032');
+  const ifcAId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439041');
+  const ifcBId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439042');
+
+  const tunnel = {
+    _id: tunnelId,
+    org: { _id: orgId, name: 'TestOrg' },
+    num: 1,
+    isActive: true,
+    isPending: false,
+    peer: null,
+    lifecycleGeneration: 1,
+    dispatchRevision: 0,
+    pendingTunnelModification: false,
+    encryptionMethod: 'psk',
+    tunnelKeys: {
+      key1: '11111111111111111111111111111111',
+      key2: '22222222222222222222222222222222',
+      key3: '33333333333333333333333333333333',
+      key4: '44444444444444444444444444444444'
+    },
+    advancedOptions: { usePrivateEndpoints: false },
+    endpointReprovision: null,
+    interfaceA: ifcAId,
+    interfaceB: ifcBId,
+    deviceA: {
+      _id: devAId,
+      machineId: 'dev-a-machine',
+      hostname: 'edge-a',
+      interfaces: [{
+        _id: ifcAId,
+        name: 'eth0',
+        type: 'WAN',
+        IPv4: '10.10.0.1',
+        IPv4Mask: '24',
+        gateway: '10.10.0.254',
+        PublicIP: '198.51.100.1'
+      }]
+    },
+    deviceB: {
+      _id: devBId,
+      machineId: 'dev-b-machine',
+      hostname: 'edge-b',
+      interfaces: [{
+        _id: ifcBId,
+        name: 'eth0',
+        type: 'WAN',
+        IPv4: '10.10.0.2',
+        IPv4Mask: '24',
+        gateway: '10.10.0.254',
+        PublicIP: '198.51.100.2'
+      }]
+    }
+  };
+
+  const target = {
+    num: 1,
+    deviceA: devAId.toString(),
+    deviceB: devBId.toString(),
+    interfaceA: ifcAId.toString(),
+    interfaceB: ifcBId.toString()
+  };
+
+  return { orgId: orgId.toString(), tunnelId: tunnelId.toString(), tunnel, target };
+}
+
+function makeQueryChain (doc) {
+  const chain = {
+    populate: jest.fn(() => chain),
+    then: (resolve, reject) => Promise.resolve(doc).then(resolve, reject)
+  };
+  return chain;
+}
+
+describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed admission', () => {
+  let cutoverStore;
+  let workerStore;
+
+  beforeEach(async () => {
+    jest.clearAllMocks();
+    mockConfigState.brokerPreDispatchFenceEnabled = false;
+    mockConfigState.brokerOutboxRelayEnabled = false;
+    mockConfigState.brokerCutoverGuardEnabled = false;
+
+    cutoverStore = createInMemoryCutoverStore();
+    workerStore = createInMemoryWorkerStore();
+
+    preDispatchFence.resetRuntime();
+    tunnelEndpointReprovision.resetOutboxRuntime();
+    cutoverGuard.resetRuntime();
+
+    cutoverGuard.configureRuntime({
+      cutoverStore,
+      workerStore,
+      configs: mockConfigs
+    });
+
+    mockIsConnected.mockReturnValue(true);
+    const buildValidAddTuple = () => ([
+      [{
+        entity: 'agent',
+        message: 'add-tunnel',
+        params: {
+          num: 1,
+          ipsec: {
+            'local-sa': {
+              'crypto-key': '11111111111111111111111111111111',
+              'integr-key': '22222222222222222222222222222222'
+            },
+            'remote-sa': {
+              'crypto-key': '33333333333333333333333333333333',
+              'integr-key': '44444444444444444444444444444444'
+            }
+          }
+        }
+      }],
+      [{
+        entity: 'agent',
+        message: 'add-tunnel',
+        params: {
+          num: 1,
+          ipsec: {
+            'local-sa': {
+              'crypto-key': '33333333333333333333333333333333',
+              'integr-key': '44444444444444444444444444444444'
+            },
+            'remote-sa': {
+              'crypto-key': '11111111111111111111111111111111',
+              'integr-key': '22222222222222222222222222222222'
+            }
+          }
+        }
+      }]
+    ]);
+
+    mockPrepareTunnelRemoveJob.mockResolvedValue([
+      [{ entity: 'agent', message: 'remove-tunnel', params: { num: 1 } }],
+      [{ entity: 'agent', message: 'remove-tunnel', params: { num: 1 } }]
+    ]);
+    mockPrepareTunnelAddJob.mockImplementation(async () => buildValidAddTuple());
+    mockDeviceSendMessage.mockResolvedValue({ ok: 1, message: 'done', 'router-cfg-hash': 'abc' });
+  });
+
+  afterEach(() => {
+    preDispatchFence.resetRuntime();
+    tunnelEndpointReprovision.resetOutboxRuntime();
+    cutoverGuard.resetRuntime();
+  });
+
+  describe('Default-OFF legacy preservation', () => {
+    test(
+      'flag OFF executes legacy reprovision broker path with zero cutover store queries',
+      async () => {
+        const findSpy = jest.spyOn(cutoverStore, 'findOne');
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        const job = makeLegacyJob();
+        const result = await processor(job);
+
+        expect(result).toBe(true);
+        expect(findSpy).not.toHaveBeenCalled();
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+        expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
+      });
+  });
+
+  describe('Durable monotonic cutover state/epoch & explicit quiescence gate', () => {
+    test(
+      'enforces monotonic legacy -> draining -> fenced_only and refuses unsafe shortcuts',
+      async () => {
+        const initDoc = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops-admin',
+          reason: 'Stage 0 baseline'
+        });
+        expect(initDoc.mode).toBe('legacy');
+        expect(initDoc.epoch).toBe(0);
+
+        // Cannot skip draining directly to fenced_only
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops-admin',
+          reason: 'skip attempt',
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-100',
+            drainingEpoch: 0
+          }
+        })).rejects.toThrow(/draining/i);
+
+        // Transition legacy (0) -> draining (1)
+        const drainingDoc = await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops-admin',
+          reason: 'Begin drain barrier'
+        });
+        expect(drainingDoc.mode).toBe('draining');
+        expect(drainingDoc.epoch).toBe(1);
+
+        // Register compatible active worker
+        await cutoverGuard.registerWorkerCapability({
+          workerStore,
+          workerId: 'worker-new-1',
+          configs: {
+            get: (k) => ({
+              brokerCutoverGuardEnabled: true,
+              brokerPreDispatchFenceEnabled: true,
+              brokerOutboxRelayEnabled: true
+            }[k])
+          },
+          supportsCutoverGuard: true,
+          guardVersion: 1
+        });
+
+        // Refuse transition when oldWorkersTerminatedConfirmed is false despite Kue drain check
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'Kue list looks empty',
+          attestation: {
+            kueDrainVerifiedConfirmed: true,
+            oldWorkersTerminatedConfirmed: false,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-101',
+            drainingEpoch: 1
+          }
+        })).rejects.toThrow(/oldWorkersTerminatedConfirmed|quiescence/i);
+
+        // Refuse even if oldWorkersTerminatedConfirmed=true when unsafe inference flags are true
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'Expired permit shortcut',
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            inferredFromEmptyKue: true,
+            inferredFromExpiredPermit: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-102',
+            drainingEpoch: 1
+          }
+        })).rejects.toThrow(/infer|expired|empty/i);
+
+        // Explicit quiescence attestation + all workers compatible -> fenced_only (epoch 2)
+        const fencedDoc = await cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'All pre-guard processes confirmed stopped and drained',
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-103',
+            drainingEpoch: 1
+          }
+        });
+        expect(fencedDoc.mode).toBe('fenced_only');
+        expect(fencedDoc.epoch).toBe(2);
+        expect(fencedDoc.quiescenceGate.attested).toBe(true);
+
+        // Reverse transitions are permanently forbidden
+        await expect(cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 2,
+          updatedBy: 'ops-admin',
+          reason: 'Attempt revert to draining'
+        })).rejects.toThrow(/monotonic|legacy|draining/i);
+      });
+  });
+
+  describe('Startup compatibility checks', () => {
+    test(
+      'refuses fenced_only unless all non-stopped workers support guard (even expired)',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = true;
+        mockConfigState.brokerOutboxRelayEnabled = true;
+
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'drain'
+        });
+
+        // Empty worker fleet -> MUST refuse (no vacuous truth)
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops',
+          reason: 'no workers registered',
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops',
+            attestationTicket: 'CHG-200',
+            drainingEpoch: 1
+          }
+        })).rejects.toThrow(/worker/i);
+
+        // Register 1 compatible worker and 1 old worker with a stale/expired heartbeat (24h old)
+        await cutoverGuard.registerWorkerCapability({
+          workerStore,
+          workerId: 'worker-new-1',
+          configs: mockConfigs,
+          supportsCutoverGuard: true,
+          guardVersion: 1
+        });
+        await cutoverGuard.registerWorkerCapability({
+          workerStore,
+          workerId: 'worker-old-paused',
+          configs: { get: () => false },
+          supportsCutoverGuard: false,
+          guardVersion: 0,
+          now: new Date(Date.now() - 24 * 60 * 60 * 1000)
+        });
+
+        // Must refuse transitioning to fenced_only because paused old worker is not stopped
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops',
+          reason: 'stale worker present',
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops',
+            attestationTicket: 'CHG-201',
+            drainingEpoch: 1
+          }
+        })).rejects.toThrow(/worker-old-paused|incompatible/i);
+
+        // Force durable fenced_only state and verify startup refuses with non-stopped old worker
+        cutoverStore._docs[0].mode = 'fenced_only';
+        cutoverStore._docs[0].epoch = 2;
+        cutoverStore._docs[0].quiescenceGate = {
+          attested: true,
+          attestedBy: 'ops',
+          attestedAt: new Date(),
+          drainingEpoch: 1,
+          oldWorkersTerminatedConfirmed: true,
+          kueDrainVerifiedConfirmed: true,
+          attestationTicket: 'CHG-201',
+          notes: ''
+        };
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toThrow(/worker-old-paused|incompatible/i);
+
+        // Once old worker is explicitly marked stopped, startup compatibility succeeds
+        workerStore._docs.find((w) => w.workerId === 'worker-old-paused').status = 'stopped';
+        const check = await cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          workerStore,
+          configs: mockConfigs
+        });
+        expect(check.compatible).toBe(true);
+        expect(check.mode).toBe('fenced_only');
+        expect(check.epoch).toBe(2);
+      });
+  });
+
+  describe('Scenario 1: Paused producer before queue save', () => {
+    test(
+      'aborts fail-closed BEFORE addJob when cutover advances while producer is paused',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = false;
+        mockConfigState.brokerOutboxRelayEnabled = false;
+
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        let lockDoc = null;
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(lockDoc || tunnel));
+        mockTunnelFindOneAndUpdate.mockImplementation((filter, update) => {
+          if (update.$set && update.$set.endpointReprovision) {
+            lockDoc = {
+              ...tunnel,
+              ...update.$set
+            };
+            return makeQueryChain(lockDoc);
+          }
+          return makeQueryChain(lockDoc);
+        });
+        mockTunnelUpdateOne.mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
+
+        // Simulate producer pausing after lock + task prep, right before queue save:
+        // during prepareTunnelAddJob (before enqueueSideJob), cutover enters draining!
+        let transitioned = false;
+        mockPrepareTunnelAddJob.mockImplementation(async () => {
+          if (!transitioned) {
+            transitioned = true;
+            await cutoverGuard.transitionToDraining({
+              cutoverStore,
+              expectedEpoch: 0,
+              updatedBy: 'ops',
+              reason: 'Cutover started while legacy producer paused before queue save'
+            });
+          }
+          return [
+            [{
+              entity: 'agent',
+              message: 'add-tunnel',
+              params: {
+                num: 1,
+                ipsec: {
+                  'local-sa': {
+                    'crypto-key': '11111111111111111111111111111111',
+                    'integr-key': '22222222222222222222222222222222'
+                  },
+                  'remote-sa': {
+                    'crypto-key': '33333333333333333333333333333333',
+                    'integr-key': '44444444444444444444444444444444'
+                  }
+                }
+              }
+            }],
+            [{
+              entity: 'agent',
+              message: 'add-tunnel',
+              params: {
+                num: 1,
+                ipsec: {
+                  'local-sa': {
+                    'crypto-key': '33333333333333333333333333333333',
+                    'integr-key': '44444444444444444444444444444444'
+                  },
+                  'remote-sa': {
+                    'crypto-key': '11111111111111111111111111111111',
+                    'integr-key': '22222222222222222222222222222222'
+                  }
+                }
+              }
+            }]
+          ];
+        });
+
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/cutover|draining|blocked/i);
+
+        // CRITICAL: zero legacy jobs saved to Redis/Kue!
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+        // Prior lock restored cleanly because zero jobs were saved
+        expect(mockTunnelUpdateOne).toHaveBeenCalled();
+      });
+
+    test(
+      'aborts fail-closed BEFORE deviceB queue save when producer pauses between sides',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = false;
+        mockConfigState.brokerOutboxRelayEnabled = false;
+
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        let lockDoc = null;
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(lockDoc || tunnel));
+        mockTunnelFindOneAndUpdate.mockImplementation((filter, update) => {
+          if (update.$set && update.$set.endpointReprovision) {
+            lockDoc = { ...tunnel, ...update.$set };
+          } else if (lockDoc && update.$set) {
+            for (const [k, v] of Object.entries(update.$set)) {
+              if (k === 'endpointReprovision.state') lockDoc.endpointReprovision.state = v;
+              if (k === 'endpointReprovision.deviceA.jobId') {
+                lockDoc.endpointReprovision.deviceA.jobId = v;
+              }
+              if (k === 'endpointReprovision.deviceA.status') {
+                lockDoc.endpointReprovision.deviceA.status = v;
+              }
+              if (k === 'endpointReprovision.deviceB.status') {
+                lockDoc.endpointReprovision.deviceB.status = v;
+              }
+            }
+          }
+          return makeQueryChain(lockDoc);
+        });
+        mockTunnelUpdateOne.mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
+
+        // Device A saves while legacy, then cutover transitions legacy -> draining before Device B
+        mockQueueAddJob.mockImplementationOnce(async () => {
+          await cutoverGuard.transitionToDraining({
+            cutoverStore,
+            expectedEpoch: 0,
+            updatedBy: 'ops',
+            reason: 'Drain barrier activated between deviceA and deviceB enqueue'
+          });
+          return { id: 'job-a-before-cutover' };
+        });
+
+        const res = await tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        });
+
+        // Device A was saved before cutover; Device B MUST NEVER be saved!
+        expect(mockQueueAddJob).toHaveBeenCalledTimes(1);
+        expect(res.code).toBe(502);
+        expect(res.body.status).toBe('partial_queue_failed');
+        expect(res.body.rollbackRequired).toBe(true);
+        expect(res.body.ids).toEqual(['job-a-before-cutover']);
+      });
+
+    test(
+      'startRollback aborts fail-closed BEFORE queue save when cutover advances while paused',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = false;
+        mockConfigState.brokerOutboxRelayEnabled = false;
+
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        tunnel.advancedOptions = { usePrivateEndpoints: true };
+        let lockDoc = null;
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(lockDoc || tunnel));
+        mockTunnelFindOneAndUpdate.mockImplementation((filter, update) => {
+          if (update.$set && update.$set.endpointReprovision) {
+            lockDoc = { ...tunnel, ...update.$set };
+          }
+          return makeQueryChain(lockDoc);
+        });
+        mockTunnelUpdateOne.mockResolvedValue({ matchedCount: 1, modifiedCount: 1 });
+
+        mockPrepareTunnelRemoveJob.mockImplementationOnce(async () => {
+          await cutoverGuard.transitionToDraining({
+            cutoverStore,
+            expectedEpoch: 0,
+            updatedBy: 'ops',
+            reason: 'Drain barrier activated while rollback producer paused before queue save'
+          });
+          return [
+            [{ entity: 'agent', message: 'remove-tunnel', params: { num: 1 } }],
+            [{ entity: 'agent', message: 'remove-tunnel', params: { num: 1 } }]
+          ];
+        });
+
+        await expect(tunnelEndpointReprovision.startRollback({
+          tunnelId,
+          orgList: [orgId],
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/cutover|draining|blocked/i);
+
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+        expect(mockTunnelUpdateOne).toHaveBeenCalled();
+      });
+  });
+
+  describe('Scenario 2: Delayed or retried old job', () => {
+    test(
+      'broker rejects delayed/retried legacy reprovision job before first send without requeue',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'drain'
+        });
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        // Old job that previously hit Socket Connection Error and was re-queued (sendAttempts=1)
+        const retriedOldJob = makeLegacyJob({
+          id: 'old-retried-job-99',
+          sendAttempts: 1,
+          remainingAttempts: 2,
+          maxAttempts: 3
+        });
+
+        await expect(processor(retriedOldJob)).rejects.toThrow(/cutover|draining|blocked/i);
+
+        // ZERO socket sends
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+        // NEVER bounced back to inactive
+        expect(retriedOldJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(retriedOldJob.save).not.toHaveBeenCalled();
+        // Error callback notified so tunnel state / secrets can clean up
+        expect(mockDispatcherError).toHaveBeenCalledTimes(1);
+      });
+
+    test(
+      'out-of-scope legacy jobs (e.g. modify) are NOT blocked by reprovision cutover',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'drain'
+        });
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        const nonScopedJob = makeLegacyJob({
+          id: 'modify-job-1',
+          method: 'modify',
+          tasks: [{ entity: 'agent', message: 'modify-device' }]
+        });
+
+        const res = await processor(nonScopedJob);
+        expect(res).toBe(true);
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+      });
+  });
+
+  describe('Scenario 3: Malformed fence', () => {
+    const baseMeta = {
+      target: 'dev-a-machine',
+      org: '507f1f77bcf86cd799439011',
+      username: 'u',
+      init: false,
+      jobUpdated: false
+    };
+    const malformedCases = [
+      {
+        name: 'fence: null with smuggled legacy tasks',
+        job: {
+          id: 'malformed-1',
+          data: {
+            message: { fence: null, tasks: [{ entity: 'agent', message: 'add-tunnel' }] },
+            response: { method: 'tunnelEndpointReprovision', data: {} },
+            metadata: { ...baseMeta }
+          }
+        }
+      },
+      {
+        name: 'fence: undefined own property with smuggled legacy tasks',
+        job: {
+          id: 'malformed-2',
+          data: {
+            message: { fence: undefined, tasks: [{ entity: 'agent', message: 'add-tunnel' }] },
+            response: { method: 'tunnelEndpointReprovision', data: {} },
+            metadata: { ...baseMeta }
+          }
+        }
+      },
+      {
+        name: 'response.method=fencedOutbox without message.fence and with smuggled tasks',
+        job: {
+          id: 'malformed-3',
+          data: {
+            message: { tasks: [{ entity: 'agent', message: 'add-tunnel' }] },
+            response: { method: 'fencedOutbox', data: {} },
+            metadata: { ...baseMeta }
+          }
+        }
+      },
+      {
+        name: 'hybrid fence object + legacy tasks array',
+        job: {
+          id: 'malformed-4',
+          data: {
+            message: {
+              fence: {
+                version: 1,
+                opId: 'op-1',
+                revision: 1,
+                entityType: 'tunnel',
+                entityId: '507f1f77bcf86cd799439022',
+                machineId: 'dev-a-machine',
+                side: 'deviceA',
+                action: 'reprovision'
+              },
+              tasks: [{ entity: 'agent', message: 'add-tunnel' }]
+            },
+            response: { method: 'fencedOutbox', data: {} },
+            metadata: { ...baseMeta }
+          }
+        }
+      },
+      {
+        name: 'primitive fence value',
+        job: {
+          id: 'malformed-5',
+          data: {
+            message: { fence: 'corrupt-string' },
+            response: { method: 'fencedOutbox', data: {} },
+            metadata: { ...baseMeta }
+          }
+        }
+      }
+    ];
+
+    test.each(malformedCases)(
+      'fails closed with zero socket sends for $name (both fence ON and OFF)',
+      async ({ job }) => {
+        for (const fenceEnabled of [false, true]) {
+          mockDeviceSendMessage.mockClear();
+          mockConfigState.brokerPreDispatchFenceEnabled = fenceEnabled;
+          mockConfigState.brokerCutoverGuardEnabled = false;
+
+          await broker.deviceConnectionOpened('dev-a-machine');
+          const processor = queueProcessors['dev-a-machine'];
+
+          expect(preDispatchFence.isFencedJob(job)).toBe(true);
+          await expect(processor(job)).rejects.toThrow();
+          expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+        }
+      }
+    );
+  });
+
+  describe('Scenario 4: Flag reversal after monotonic cutover', () => {
+    test(
+      'blocks legacy producer, consumer, and startup when flags flip OFF post-cutover',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = true;
+        mockConfigState.brokerOutboxRelayEnabled = true;
+
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'drain'
+        });
+        await cutoverGuard.registerWorkerCapability({
+          workerStore,
+          workerId: 'worker-1',
+          configs: mockConfigs,
+          supportsCutoverGuard: true,
+          guardVersion: 1
+        });
+        await cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops',
+          reason: 'cutover complete',
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops',
+            attestationTicket: 'CHG-400',
+            drainingEpoch: 1
+          }
+        });
+
+        // Open device connection while still valid in fenced_only so processor is registered
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+        expect(typeof processor).toBe('function');
+
+        // Step A: Operator reverses brokerPreDispatchFenceEnabled + brokerOutboxRelayEnabled OFF
+        mockConfigState.brokerPreDispatchFenceEnabled = false;
+        mockConfigState.brokerOutboxRelayEnabled = false;
+
+        // Startup compatibility MUST refuse
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toThrow(/fence|relay|flag|fenced_only/i);
+
+        // New connection after flag reversal MUST disconnect fail-closed without starting queue
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-b-machine');
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-b-machine');
+
+        // Producer MUST fail closed (refuse fallback to legacy Kue)
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(tunnel));
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/cutover|fenced_only|blocked/i);
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+
+        // Broker consumer MUST fail closed before first socket send
+        const legacyJob = makeLegacyJob({ id: 'legacy-after-reversal-1' });
+        await expect(processor(legacyJob)).rejects.toThrow(/cutover|fenced_only|blocked/i);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        // Step B: Operator also flips brokerCutoverGuardEnabled OFF after observing epoch >= 1
+        mockConfigState.brokerCutoverGuardEnabled = false;
+
+        // In-process monotonic high-water mark STILL refuses legacy producer & consumer
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/cutover|fenced_only|blocked/i);
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+
+        await expect(processor(makeLegacyJob({ id: 'legacy-after-guard-off-2' })))
+          .rejects.toThrow(/cutover|fenced_only|blocked/i);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        // Fresh process starting with guard OFF against durable fenced_only MUST refuse startup!
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toThrow(/disabled|cutover|fenced_only/i);
+      });
+  });
+
+  describe('Scenario 5: Paused worker between tasks', () => {
+    test(
+      'aborts fail-closed BEFORE Task 2 when worker pauses after Task 1 during draining',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        const twoTaskJob = makeLegacyJob({
+          id: 'two-task-paused-worker-job',
+          tasks: [
+            { entity: 'agent', message: 'remove-tunnel', params: { num: 1 } },
+            { entity: 'agent', message: 'add-tunnel', params: { num: 1 } }
+          ]
+        });
+
+        let resolveTask1;
+        mockDeviceSendMessage.mockImplementationOnce(() => new Promise((resolve) => {
+          resolveTask1 = resolve;
+        }));
+
+        const processingPromise = processor(twoTaskJob);
+
+        // Wait until Task 1 has been sent over WebSocket
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+        expect(mockDeviceSendMessage.mock.calls[0][2].message).toBe('remove-tunnel');
+
+        // While worker pauses on Task 1 before Task 2, cutover advances legacy -> draining
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'Drain barrier activated while worker paused between tasks'
+        });
+
+        // Now Task 1 returns ok=1 and worker attempts to advance to Task 2
+        resolveTask1({ ok: 1, message: 'removed', 'router-cfg-hash': 'h1' });
+
+        await expect(processingPromise).rejects.toThrow(/cutover|draining|blocked/i);
+
+        // Task 2 MUST NEVER be sent!
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+        expect(twoTaskJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(mockDispatcherError).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherComplete).not.toHaveBeenCalled();
+      });
+  });
+
+  describe('Barrier staging & fail-closed missing/corrupt cutover state', () => {
+    test(
+      'blocks fenced reprovision producer and consumer while in legacy or draining',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = true;
+        mockConfigState.brokerOutboxRelayEnabled = true;
+
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(tunnel));
+
+        // In legacy mode, fenced producer is blocked (prevents mixed legacy+fenced queues)
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/draining|quiescence|blocked/i);
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+
+        // In draining mode, fenced producer AND fenced broker consumer are still blocked
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'drain'
+        });
+
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/draining|quiescence|blocked/i);
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+        const fencedJob = {
+          id: 'fenced-during-draining',
+          data: {
+            message: {
+              fence: {
+                version: 1,
+                opId: 'op-fenced-1',
+                revision: 1,
+                entityType: 'tunnel',
+                entityId: tunnelId,
+                machineId: 'dev-a-machine',
+                side: 'deviceA',
+                action: 'reprovision'
+              }
+            },
+            response: { method: 'fencedOutbox', data: {} },
+            metadata: {
+              target: 'dev-a-machine',
+              username: 'admin',
+              org: orgId,
+              init: false,
+              jobUpdated: false
+            }
+          }
+        };
+
+        await expect(processor(fencedJob)).rejects.toThrow(/fenced_only|draining|blocked/i);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+      });
+
+    test(
+      'fails closed when durable cutover state is missing or deleted while guard is enabled',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+
+        // Uninitialized cutover store fails closed for producer & startup
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toThrow(/not initialized/i);
+
+        await expect(cutoverGuard.assertLegacyConsumerAdmission({
+          configs: mockConfigs,
+          job: makeLegacyJob()
+        })).rejects.toThrow(/not initialized/i);
+      });
+  });
+});

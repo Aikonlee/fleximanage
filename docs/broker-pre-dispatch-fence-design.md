@@ -203,10 +203,39 @@ Phase 3 wires the production in-memory tunnel operation hydrator (`backend/broke
 
 ---
 
-## Remaining Acceptance Gates (Phase 3 NOT Yet Accepted)
+## Cutover Protocol Step 1 (Barrier Staging Only — NOT Release-Ready)
 
-1. **Legacy-queue cutover barrier (separate open reviewer blocker)**: prevent mixed legacy non-fenced and fenced outbox jobs in per-device Kue queues during flag cutover before Phase 3 can be accepted.
-2. **Real MongoDB replica-set integration run**: execute `backend/tests/broker-outbox-relay.mongo.test.js` (`MONGO_OUTBOX_TEST_URL=mongodb://127.0.0.1:<non-default-port>/flexi_outbox_test`) against an isolated local MongoDB instance (`mongod` was not installed on this local host) to verify live `E11000` unique index enforcement and concurrent CAS races on real MongoDB.
-3. **Remaining tunnel HTTP callers (Phase 3b step 2)**: migrate generic tunnel add/remove/modify callers (`tunnels.js` / `TunnelsService.js`) under the feature gate to persist durable `DeviceDispatchOutbox` intents and enqueue metadata-only Kue envelopes.
-4. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: wire `OutboxRelayWorker` lifecycle in `expressserver.js` and coordinate `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
-5. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window.
+To address the remaining critical barrier where legacy unfenced Kue `tunnelEndpointReprovision` jobs could be delivered after a fenced rollback, Step 1 implements a **default-OFF** durable monotonic cutover barrier (`backend/models/dispatchCutoverState.js`, `backend/broker/cutoverGuard.js`) covering the exact scoped `tunnelEndpointReprovision` surface:
+
+### Exact Coverage Inventory (Scoped vs Out-of-Scope)
+
+1. **Scoped legacy producers (covered)**:
+   - `backend/services/TunnelsService.js`: `tunnelsIdEndpointReprovisionPOST` → `tunnelEndpointReprovision.startReprovision`, `tunnelsIdEndpointReprovisionRollbackPOST` → `tunnelEndpointReprovision.startRollback`.
+   - `backend/deviceLogic/tunnelEndpointReprovision.js`: `startReprovision` & `startRollback` (pre-lock admission check), `enqueueSideJob` (fail-closed pre-queue-save admission check immediately before `deviceQueues.addJob` for both `deviceA` and `deviceB`), `persistAndEnqueueSideOutbox` (fenced producer cutover admission check before outbox creation and queue handoff).
+2. **Scoped broker consumers & malformed-fence guards (covered)**:
+   - `backend/broker/broker.js`: `validateStartupCompatibility`, `deviceConnectionOpened` (startup/connection compatibility check when guard engaged), `deviceProcessor` (fail-closed legacy `tunnelEndpointReprovision` admission check BEFORE first socket send AND re-checked BEFORE every subsequent task in `tasks` to catch paused workers between tasks; permanent cutover rejections never re-queue to `inactive`).
+   - `backend/broker/preDispatchFence.js`: hardened `isFencedJob` via `cutoverGuard.hasMalformedOrFencedIndicator` so malformed fences (`message.fence: null` / `undefined` own-property, `response.method === 'fencedOutbox'` missing `fence`, hybrid `fence` + `tasks`, primitive `fence`) ALWAYS route fail-closed into `processFencedJob` and never fall through to the legacy `tasks` loop; `processFencedJob` and `verifyPreSendFence` also enforce `assertFencedConsumerAdmission` for scoped `tunnel` `reprovision`/`rollback` ops when guard is engaged.
+   - `backend/expressserver.js`: default-OFF startup hook calling `broker.validateStartupCompatibility()` before binding listeners when `brokerCutoverGuardEnabled === true`.
+3. **Scoped callbacks & reconciliation (existing non-fenced guards verified)**:
+   - `backend/deviceLogic/dispatcher.js` (`methods.tunnelEndpointReprovision`: `complete`, `error`, `remove`) and `backend/deviceLogic/tunnelEndpointReprovision.js` (`complete`, `error`, `remove`, `markSideFailed`, `tryCommitOperation`, `reconcileOperationFromQueue`): all legacy callbacks already enforce `withLegacyNonFencedFilter` (refusing to mutate tunnels with fenced `endpointReprovision.revision`) and reject `fencedOutbox: true` payloads; fenced outcomes go strictly through `handleFencedDispatchOutcome` with authoritative outbox receipt binding.
+4. **Out-of-scope paths (explicitly NOT gated in Step 1)**:
+   - Generic tunnel add/delete/modify (`backend/deviceLogic/tunnels.js`, `backend/services/TunnelsService.js`, `backend/services/PeersService.js`) and all other non-`tunnelEndpointReprovision` device job methods (`modify`, `sync`, `start`, `stop`, `vrrp`, etc.) remain unchanged.
+
+### Durable Monotonic State Machine & Hard Operational Quiescence Gate
+
+- **Feature gate**: `brokerCutoverGuardEnabled` (`BROKER_CUTOVER_GUARD_ENABLED`, **default `false`**). When `false` and the process has not observed a monotonic cutover epoch (`> 0`), legacy behavior is 100% unchanged with zero cutover DB queries.
+- **Monotonic states & epoch (`DispatchCutoverState`)**: strictly forward-only `legacy (epoch 0)` → `draining (epoch >= 1)` → `fenced_only (epoch >= 2)`. Reverse transitions, skipping `draining`, decreasing `epoch`, or deleting the cutover document after advance all fail closed. An in-process monotonic high-water mark also prevents runtime flag reversal (`BROKER_PRE_DISPATCH_FENCE_ENABLED=false`, `BROKER_OUTBOX_RELAY_ENABLED=false`, or `BROKER_CUTOVER_GUARD_ENABLED=false`) from falling back to legacy dispatch, and `validateStartupCompatibility` refuses startup on flag reversal or incompatible workers.
+- **No automatic transition & hard operational gate (cannot prove old-worker quiescence in local code)**:
+  - There is **NO automatic transition** to `draining` or `fenced_only`.
+  - `transitionToFencedOnly` and `validateStartupCompatibility` NEVER infer safety from an empty Kue list or an expired heartbeat/permit: any non-stopped worker in `DispatchWorkerCapability` (even with an expired/stale heartbeat) lacking `supportsCutoverGuard: true`, `guardVersion >= minGuardVersion`, or required flags refuses `fenced_only`, and an empty worker registry is refused (no vacuous truth).
+  - **Hard operational gate**: Local backend code **cannot** mechanically prove that no unregistered or SIGSTOP-paused pre-guard OS process still exists on an arbitrary host with an open Redis/WebSocket handle. Step 1 therefore provides **barrier staging only** (`draining` stop-the-world quarantine + explicit operator quiescence attestation `oldWorkersTerminatedConfirmed: true` + `kueDrainVerifiedConfirmed: true` + `attestationTicket` bound to `drainingEpoch`). Operators MUST verify out-of-band (process/host inventory, PM2/systemd/container termination across all hosts, and Kue queue drain) before explicitly invoking `transitionToFencedOnly`. **Cutover Step 1 is NOT release-ready.**
+
+---
+
+## Remaining Acceptance Gates (Phase 3 & Cutover NOT Yet Release-Ready)
+
+1. **Hard operational old-worker quiescence gate & Step 2 live rollout runbook**: local code cannot prove absence of unregistered/paused pre-guard processes; requires out-of-band fleet termination verification, worker capability registration wiring (`registerWorkerCapability` lifecycle + explicit decommission to `status: 'stopped'`), and an audited admin CLI/runbook for `initializeCutoverState` → `transitionToDraining` → `transitionToFencedOnly`.
+2. **Real MongoDB replica-set & Redis integration run**: execute `backend/tests/broker-outbox-relay.mongo.test.js` and add real MongoDB unique-index/CAS tests for `DispatchCutoverState` / `DispatchWorkerCapability` against an isolated local MongoDB + Redis instance.
+3. **Remaining tunnel HTTP callers (Phase 3b step 2)**: migrate generic tunnel add/remove/modify callers (`tunnels.js` / `TunnelsService.js` / `PeersService.js`) under the feature gate and extend cutover scopes before full tunnel cutover.
+4. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: wire `OutboxRelayWorker` lifecycle and `DispatchWorkerCapability` registration in `expressserver.js` and coordinate `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
+5. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window (including paused workers after `socket.send` handoff).

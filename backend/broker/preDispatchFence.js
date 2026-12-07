@@ -7,6 +7,7 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const DeviceDispatchOutbox = require('../models/deviceDispatchOutbox');
+const cutoverGuard = require('./cutoverGuard');
 const {
   CLAIMABLE_STATUSES,
   FENCE_ENVELOPE_VERSION,
@@ -1430,14 +1431,7 @@ async function projectLostLeaseIfAmbiguous ({
 }
 
 function isFencedJob (job) {
-  return Boolean(
-    job &&
-    job.data &&
-    job.data.message &&
-    typeof job.data.message === 'object' &&
-    job.data.message.fence !== undefined &&
-    job.data.message.fence !== null
-  );
+  return cutoverGuard.hasMalformedOrFencedIndicator(job);
 }
 
 function isPreDispatchFenceEnabled (configsObj) {
@@ -1496,6 +1490,9 @@ async function verifyPreSendFence ({
   authoritativeRevisionProvider = null,
   preSendValidator = undefined,
   materializedSnapshot = null,
+  configs = null,
+  taskIndex = 0,
+  sentTaskCount = 0,
   now
 }) {
   // Final backend authoritative fence run after async hydration and immediately before socket
@@ -1544,6 +1541,30 @@ async function verifyPreSendFence ({
   }
   if (await hasInFlightDispatch(outboxStore, fence)) {
     return { allowed: false, reason: 'in_flight_dispatch_active' };
+  }
+
+  if (
+    cutoverGuard.isScopedFencedReprovisionFence(fence) &&
+    cutoverGuard.isCutoverGuardEngaged(configs)
+  ) {
+    try {
+      await cutoverGuard.assertFencedConsumerAdmission({
+        configs,
+        fence,
+        phase: taskIndex <= 1 ? 'pre_first_task' : 'between_tasks',
+        taskIndex,
+        sentTaskCount
+      });
+    } catch (err) {
+      return {
+        allowed: false,
+        reason: 'cutover_barrier_blocked',
+        staleRevision: false,
+        failClosed: true,
+        code: (err && err.code) || 'CUTOVER_FENCED_CONSUMER_BLOCKED',
+        errorMessage: sanitizeErrorMessage(err && err.message ? err.message : err)
+      };
+    }
   }
 
   const validator = preSendValidator !== undefined
@@ -1818,6 +1839,16 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     );
   }
 
+  if (cutoverGuard.isScopedFencedReprovisionFence(fence)) {
+    await cutoverGuard.assertFencedConsumerAdmission({
+      configs,
+      fence,
+      phase: 'pre_dispatch',
+      taskIndex: 0,
+      sentTaskCount: 0
+    });
+  }
+
   const outboxStore = getOutboxStore();
   const claim = await claimForDispatch({
     outboxStore,
@@ -1957,7 +1988,10 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
         dispatchToken,
         authoritativeRevisionProvider: runtime.authoritativeRevisionProvider,
         preSendValidator,
-        materializedSnapshot
+        materializedSnapshot,
+        configs,
+        taskIndex: i + 1,
+        sentTaskCount
       });
 
       if (!preSend.allowed) {

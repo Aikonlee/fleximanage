@@ -29,6 +29,21 @@ const { updateSyncStatus, updateSyncStatusBasedOnJobResult } =
   require('../deviceLogic/sync');
 const connections = require('../websocket/Connections')();
 const preDispatchFence = require('./preDispatchFence');
+const cutoverGuard = require('./cutoverGuard');
+
+/**
+ * Validates broker startup compatibility with durable monotonic cutover state.
+ * Refuses fenced_only unless all non-stopped workers support the cutover guard.
+ * @async
+ * @param  {Object} [options] Optional store/config overrides
+ * @return {Promise<Object>}  Compatibility check result
+ */
+exports.validateStartupCompatibility = async (options = {}) => {
+  return cutoverGuard.validateStartupCompatibility({
+    configs,
+    ...options
+  });
+};
 
 /**
  * A callback that is called when a device connects to the MGMT
@@ -39,6 +54,9 @@ const preDispatchFence = require('./preDispatchFence');
 exports.deviceConnectionOpened = async (deviceId) => {
   logger.debug('Broker: device connection opened', { params: { deviceID: deviceId } });
   try {
+    if (cutoverGuard.isCutoverGuardEngaged(configs)) {
+      await cutoverGuard.validateStartupCompatibility({ configs });
+    }
     await deviceQueues.startQueue(deviceId, deviceProcessor);
   } catch (err) {
     logger.error('Broker starting queue error', { params: { err: err.message } });
@@ -80,10 +98,51 @@ const deviceProcessor = async (job) => {
     });
   }
 
+  const isScopedLegacy = cutoverGuard.isScopedLegacyReprovisionJob(job);
+  const enforceCutover = isScopedLegacy && cutoverGuard.isCutoverGuardEngaged(configs);
+  let preDispatchEpoch = null;
+  if (enforceCutover) {
+    try {
+      const admission = await cutoverGuard.assertLegacyConsumerAdmission({
+        configs,
+        job,
+        phase: 'pre_dispatch',
+        taskIndex: 0,
+        sentTaskCount: 0
+      });
+      preDispatchEpoch = admission.epoch;
+    } catch (cutoverErr) {
+      logger.error('Cutover guard blocked legacy tunnel reprovision job before first socket send', {
+        params: {
+          jobId: job && job.id,
+          code: cutoverErr.code || 'CUTOVER_LEGACY_CONSUMER_BLOCKED',
+          err: cutoverErr.message
+        },
+        job
+      });
+      try {
+        const resp = job && job.data && job.data.response ? job.data.response : {};
+        await dispatcher.error(job.id, {
+          ...resp,
+          data: {
+            ...(resp.data && typeof resp.data === 'object' ? resp.data : {}),
+            error: cutoverErr.message
+          }
+        });
+      } catch (cbErr) {
+        logger.error('Dispatcher error callback failed after cutover rejection', {
+          params: { jobId: job && job.id, err: cbErr.message }
+        });
+      }
+      throw cutoverErr;
+    }
+  }
+
   // Get tasks
   const tasks = job.data.message.tasks;
   const tasksLength = tasks.length;
   let curTask = 0;
+  let sentTaskCount = 0;
   // Build operations from tasks
   const operations = [];
   const mId = job.data.metadata.target;
@@ -91,7 +150,33 @@ const deviceProcessor = async (job) => {
   return new Promise((resolve, reject) => {
     operations.push((callback) => { callback(null, 'Start Job Tasks, job ID=' + job.id); });
     tasks.forEach((task) => {
-      operations.push(devUtils.sendMsg(org, mId, task, job, ++curTask, tasksLength));
+      const taskIndex = ++curTask;
+      if (enforceCutover) {
+        operations.push((inp, done) => {
+          cutoverGuard.assertLegacyConsumerAdmission({
+            configs,
+            job,
+            phase: taskIndex === 1 ? 'pre_first_task' : 'between_tasks',
+            taskIndex,
+            sentTaskCount,
+            expectedEpoch: preDispatchEpoch
+          })
+            .then(() => {
+              const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
+              step(inp, (err, res) => {
+                if (!err) sentTaskCount += 1;
+                done(err, res);
+              });
+            })
+            .catch((cutoverErr) => {
+              cutoverErr.cutoverBlocked = true;
+              cutoverErr.sentTaskCount = sentTaskCount;
+              done(cutoverErr, false);
+            });
+        });
+      } else {
+        operations.push(devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength));
+      }
     });
     // Execute all tasks
     // 1. Loop on all job transaction messages
@@ -105,7 +190,22 @@ const deviceProcessor = async (job) => {
         // since this code runs before the number of attempts is decreased.
         const { remaining } = job.toJSON().attempts;
         const sendAttempts = job.data.metadata.sendAttempts ?? 0;
-        if (error.message === 'Socket Connection Error' && sendAttempts < 3) {
+        if (error.cutoverBlocked === true) {
+          try {
+            const resp = job && job.data && job.data.response ? job.data.response : {};
+            await dispatcher.error(job.id, {
+              ...resp,
+              data: {
+                ...(resp.data && typeof resp.data === 'object' ? resp.data : {}),
+                error: error.message
+              }
+            });
+          } catch (cbErr) {
+            logger.error('Dispatcher error callback failed after mid-job cutover rejection', {
+              params: { jobId: job.id, err: cbErr.message }
+            });
+          }
+        } else if (error.message === 'Socket Connection Error' && sendAttempts < 3) {
           // the device message is not sent, set the job state as pending
           // it will be processed on the next connection
           job.data.metadata.sendAttempts = sendAttempts + 1;
@@ -145,7 +245,7 @@ const deviceProcessor = async (job) => {
             params: { err: err.message, machineId: mId }
           });
         }
-        reject(error.message);
+        reject(error.cutoverBlocked === true ? error : error.message);
       } else {
         logger.info('Job completed', {
           params: {

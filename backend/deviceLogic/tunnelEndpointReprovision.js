@@ -21,6 +21,7 @@ const {
   getSameReachableLanSubnet,
   shouldUsePrivateTunnelIps
 } = require('./tunnelEndpointSelection');
+const cutoverGuard = require('../broker/cutoverGuard');
 
 const DISPATCHER_METHOD = 'tunnelEndpointReprovision';
 
@@ -2355,12 +2356,21 @@ async function enqueueSideJob ({
   tunnelGeneration,
   action,
   side,
-  deviceId
+  deviceId,
+  cutoverEpoch = null
 }) {
   if (!isValidGeneration(tunnelGeneration)) {
     throw new Error(`Invalid tunnel generation for ${side}`);
   }
-  const job = await deviceQueues.addJob(
+  const activeConfigs = outboxRuntime.configs || configs;
+  await cutoverGuard.assertLegacyProducerPreEnqueue({
+    configs: activeConfigs,
+    expectedEpoch: cutoverEpoch,
+    tunnelId,
+    operationId,
+    side
+  });
+  const job = await getActiveQueue().addJob(
     machineId,
     username,
     orgId,
@@ -2483,6 +2493,11 @@ function buildSideOutboxIntent ({ tunnel, side }) {
 }
 
 async function persistAndEnqueueSideOutbox ({ outboxStore, queue, intentSpec, username }) {
+  const activeConfigs = outboxRuntime.configs || configs;
+  await cutoverGuard.assertProducerAdmission({
+    mode: 'fenced',
+    configs: activeConfigs
+  });
   const { createDurableIntent, enqueueFromOutbox } = getDispatchOutbox();
   try {
     await createDurableIntent({
@@ -2519,6 +2534,10 @@ async function persistAndEnqueueSideOutbox ({ outboxStore, queue, intentSpec, us
 
   let job;
   try {
+    await cutoverGuard.assertProducerAdmission({
+      mode: 'fenced',
+      configs: activeConfigs
+    });
     job = await enqueueFromOutbox({
       store: outboxStore,
       queue,
@@ -2702,7 +2721,8 @@ async function executeSideQueueSequence ({
   partialFailState,
   priorPendingFlag,
   priorEndpointReprovision,
-  useDurableOutbox = false
+  useDurableOutbox = false,
+  cutoverEpoch = null
 }) {
   const tunnelId = toIdString(tunnel._id);
   const deviceA = tunnel.deviceA;
@@ -2765,7 +2785,8 @@ async function executeSideQueueSequence ({
       partialFailState,
       priorPendingFlag,
       priorEndpointReprovision,
-      useDurableOutbox
+      useDurableOutbox,
+      cutoverEpoch
     });
   } finally {
     clearInterval(leaseHeartbeat);
@@ -2793,7 +2814,8 @@ async function executeSideQueueSequenceInner ({
   partialFailState,
   priorPendingFlag,
   priorEndpointReprovision,
-  useDurableOutbox = false
+  useDurableOutbox = false,
+  cutoverEpoch = null
 }) {
   const restorePriorLockBeforeAnyJob = async () => {
     try {
@@ -2918,7 +2940,8 @@ async function executeSideQueueSequenceInner ({
           tunnelGeneration,
           action,
           side: 'deviceA',
-          deviceId: toIdString(deviceA._id)
+          deviceId: toIdString(deviceA._id),
+          cutoverEpoch
         });
       }
       jobIds.push(jobAId);
@@ -2930,7 +2953,10 @@ async function executeSideQueueSequenceInner ({
       if (!uncertainJobId && !intentPersistedA) {
         // Zero outbox intents persisted and zero jobs saved to queue: release lock cleanly
         await restorePriorLockBeforeAnyJob();
-        throw createHttpError(502, `Failed to queue ${action} job for deviceA: ${errA.message}`);
+        throw createHttpError(
+          errA.status || 502,
+          `Failed to queue ${action} job for deviceA: ${errA.message}`
+        );
       }
 
       if (uncertainJobId) jobIds.push(uncertainJobId);
@@ -3242,7 +3268,8 @@ async function executeSideQueueSequenceInner ({
           tunnelGeneration,
           action,
           side: 'deviceB',
-          deviceId: toIdString(deviceB._id)
+          deviceId: toIdString(deviceB._id),
+          cutoverEpoch
         });
       }
       jobIds.push(jobBId);
@@ -3559,7 +3586,12 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     }
   });
 
-  const useDurableOutbox = isDurableOutboxEnabled();
+  const activeConfigs = outboxRuntime.configs || configs;
+  const useDurableOutbox = isDurableOutboxEnabled(activeConfigs);
+  const producerCutover = await cutoverGuard.assertProducerAdmission({
+    mode: useDurableOutbox ? 'fenced' : 'legacy',
+    configs: activeConfigs
+  });
   const orgId = toIdString(tunnel.org);
   const tunnelGeneration = useDurableOutbox
     ? getAuthoritativeTunnelGeneration(tunnel)
@@ -3708,7 +3740,8 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     partialFailState: 'partial_queue_failed',
     priorPendingFlag: false,
     priorEndpointReprovision,
-    useDurableOutbox
+    useDurableOutbox,
+    cutoverEpoch: producerCutover.epoch
   });
 }
 
@@ -3781,7 +3814,12 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     );
   }
 
-  const useDurableOutbox = isDurableOutboxEnabled();
+  const activeConfigs = outboxRuntime.configs || configs;
+  const useDurableOutbox = isDurableOutboxEnabled(activeConfigs);
+  const producerCutover = await cutoverGuard.assertProducerAdmission({
+    mode: useDurableOutbox ? 'fenced' : 'legacy',
+    configs: activeConfigs
+  });
   const orgId = toIdString(tunnel.org);
   const tunnelGeneration = useDurableOutbox
     ? getAuthoritativeTunnelGeneration(tunnel)
@@ -3973,7 +4011,8 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     partialFailState: 'rollback_failed',
     priorPendingFlag,
     priorEndpointReprovision,
-    useDurableOutbox
+    useDurableOutbox,
+    cutoverEpoch: producerCutover.epoch
   });
 }
 

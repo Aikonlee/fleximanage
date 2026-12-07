@@ -290,7 +290,10 @@ const configEnv = {
     brokerOutboxRelayEnabled: process.env.BROKER_OUTBOX_RELAY_ENABLED === 'true',
     brokerOutboxRelayIntervalMs: parseInt(process.env.BROKER_OUTBOX_RELAY_INTERVAL_MS || '5000', 10),
     brokerOutboxRelayLeaseMs: parseInt(process.env.BROKER_OUTBOX_RELAY_LEASE_MS || '30000', 10),
-    brokerOutboxRelayBatchSize: parseInt(process.env.BROKER_OUTBOX_RELAY_BATCH_SIZE || '50', 10)
+    brokerOutboxRelayBatchSize: parseInt(process.env.BROKER_OUTBOX_RELAY_BATCH_SIZE || '50', 10),
+    // Cutover protocol Step 1 durable monotonic barrier guard for scoped tunnel endpoint
+    // reprovision. Strictly OFF by default so legacy behavior remains unchanged until staged.
+    brokerCutoverGuardEnabled: process.env.BROKER_CUTOVER_GUARD_ENABLED === 'true'
   },
   // Override for development environment, default environment if not specified
   development: {

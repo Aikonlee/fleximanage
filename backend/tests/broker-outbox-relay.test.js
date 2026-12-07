@@ -433,6 +433,7 @@ describe('Phase 2: Durable outbox relay, lease recovery, CAS & DB target guards'
     saveHook = null;
     mockFenceEnabled = true;
     mockRelayEnabled = true;
+    deviceQueues.registerUpdateSyncMethod(async () => {});
     mockDeviceSendMessage.mockReset();
     mockUpdateSyncStatus.mockClear();
     mockUpdateSyncStatusBasedOnJobResult.mockClear();
@@ -484,6 +485,7 @@ describe('Phase 2: Durable outbox relay, lease recovery, CAS & DB target guards'
   });
 
   afterEach(() => {
+    deviceQueues.registerUpdateSyncMethod(async () => {});
     preDispatchFence.resetRuntime();
   });
 
@@ -705,35 +707,37 @@ describe('Phase 2: Durable outbox relay, lease recovery, CAS & DB target guards'
     expect(finalDoc.dispatchToken).toBeNull();
   });
 
-  test('duplicate concurrent relay workers use CAS so only one enqueues', async () => {
-    const t0 = new Date('2026-12-07T12:05:00.000Z');
-    await createDurableIntent({
-      store: outboxStore,
-      org: orgId,
-      entityType: 'tunnel',
-      entityId: tunnelId,
-      machineId,
-      opId: 'op-dup-relay-1',
-      revision: 1,
-      action: 'reprovision',
-      now: t0
+  test(
+    'duplicate concurrent relay workers use CAS so only one holds an active lease before expiry',
+    async () => {
+      const t0 = new Date('2026-12-07T12:05:00.000Z');
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        opId: 'op-dup-relay-1',
+        revision: 1,
+        action: 'reprovision',
+        now: t0
+      });
+
+      // Delay addJob slightly so both relay workers overlap in flight
+      saveHook = () => new Promise((resolve) => setTimeout(resolve, 15));
+      const addJobSpy = jest.spyOn(deviceQueues, 'addJob');
+
+      const [w1, w2] = await Promise.all([
+        relayPendingEnqueues({ store: outboxStore, queue: deviceQueues, now: t0 }),
+        relayPendingEnqueues({ store: outboxStore, queue: deviceQueues, now: t0 })
+      ]);
+
+      expect(w1.enqueued + w2.enqueued).toBe(1);
+      expect(w1.casMissed + w2.casMissed).toBe(1);
+      expect(addJobSpy).toHaveBeenCalledTimes(1);
+      expect(mockFakeRedisJobs.size).toBe(1);
+      addJobSpy.mockRestore();
     });
-
-    // Delay addJob slightly so both relay workers overlap in flight
-    saveHook = () => new Promise((resolve) => setTimeout(resolve, 15));
-    const addJobSpy = jest.spyOn(deviceQueues, 'addJob');
-
-    const [w1, w2] = await Promise.all([
-      relayPendingEnqueues({ store: outboxStore, queue: deviceQueues, now: t0 }),
-      relayPendingEnqueues({ store: outboxStore, queue: deviceQueues, now: t0 })
-    ]);
-
-    expect(w1.enqueued + w2.enqueued).toBe(1);
-    expect(w1.casMissed + w2.casMissed).toBe(1);
-    expect(addJobSpy).toHaveBeenCalledTimes(1);
-    expect(mockFakeRedisJobs.size).toBe(1);
-    addJobSpy.mockRestore();
-  });
 
   test('worker crash/restart after Redis enqueue before Mongo update stays replay-safe',
     async () => {
@@ -809,7 +813,7 @@ describe('Phase 2: Durable outbox relay, lease recovery, CAS & DB target guards'
       job2.id = storedJob2.id;
 
       // Both Job #1 (from crashed worker) and Job #2 (from restarted worker) reach broker;
-      // pre-dispatch CAS guarantees deviceSendMessage executes EXACTLY ONCE.
+      // pre-dispatch CAS guarantees deviceSendMessage executes at most once (once here).
       const [r1, r2] = await Promise.all([runWorkerJob(job1), runWorkerJob(job2)]);
       expect(r1.state).toBe('complete');
       expect(r2.state).toBe('complete');
@@ -1323,5 +1327,539 @@ describe('Phase 2: Durable outbox relay, lease recovery, CAS & DB target guards'
       const firstResult = await firstRun;
       expect(firstResult.relay.enqueued).toBe(1);
       worker.stop();
+    });
+
+  test('lost enqueue ACK creates 2 Kue jobs in Redis but broker claim CAS allows <=1 device send',
+    async () => {
+      const t0 = new Date('2026-12-07T13:00:00.000Z');
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        side: 'deviceA',
+        opId: 'op-lost-ack-1',
+        revision: 1,
+        action: 'reprovision',
+        intent: { targetUsePrivateEndpoints: true },
+        now: t0
+      });
+
+      // Simulate Redis persisting Job #1 while the enqueue ACK is lost before reaching caller.
+      let persistedJob1Id = null;
+      saveHook = (job) => {
+        persistedJob1Id = String(job.id);
+        mockFakeRedisJobs.set(persistedJob1Id, JSON.parse(JSON.stringify({
+          id: job.id,
+          type: job.type,
+          data: job.data
+        })));
+        return Promise.reject(new Error('ETIMEDOUT lost Redis enqueue ACK'));
+      };
+
+      const r1 = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: t0,
+        baseBackoffMs: 2000,
+        maxBackoffMs: 30000
+      });
+      expect(r1.enqueued).toBe(0);
+      expect(r1.enqueueFailed).toBe(1);
+      expect(mockFakeRedisJobs.size).toBe(1);
+
+      const docAfterLostAck = await outboxStore.findOne({ opId: 'op-lost-ack-1', machineId });
+      expect(docAfterLostAck.status).toBe('pending_enqueue');
+      expect(docAfterLostAck.enqueueAttempts).toBe(1);
+      expect(docAfterLostAck.kueJobId).toBeNull();
+      expect(docAfterLostAck.relayToken).toBeNull();
+      expect(docAfterLostAck.nextEnqueueAt.getTime()).toBeGreaterThan(t0.getTime());
+
+      // After backoff elapses, retry enqueues Job #2 -> Redis now holds 2 duplicate Kue jobs.
+      saveHook = null;
+      const tRetry = new Date(docAfterLostAck.nextEnqueueAt.getTime() + 50);
+      const r2 = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: tRetry
+      });
+      expect(r2.enqueued).toBe(1);
+      expect(r2.enqueueFailed).toBe(0);
+      expect(mockFakeRedisJobs.size).toBe(2);
+
+      const docQueued = await outboxStore.findOne({ opId: 'op-lost-ack-1', machineId });
+      expect(docQueued.status).toBe('queued');
+      expect(docQueued.kueJobId).toBeTruthy();
+      expect(docQueued.kueJobId).not.toBe(persistedJob1Id);
+
+      const storedJob1 = mockFakeRedisJobs.get(persistedJob1Id);
+      const storedJob2 = mockFakeRedisJobs.get(String(docQueued.kueJobId));
+      expect(storedJob1).toBeDefined();
+      expect(storedJob2).toBeDefined();
+      assertNoCanaryPskInSerialized(storedJob1);
+      assertNoCanaryPskInSerialized(storedJob2);
+
+      const job1 = makeKueJob(machineId, storedJob1.data);
+      job1.id = storedJob1.id;
+      const job2 = makeKueJob(machineId, storedJob2.data);
+      job2.id = storedJob2.id;
+
+      // Deterministically pause Job #1 mid-send so Job #2 overlaps while Job #1 holds dispatching.
+      let releaseDeviceSend;
+      let markSendEntered;
+      const sendEntered = new Promise((resolve) => { markSendEntered = resolve; });
+      mockDeviceSendMessage.mockImplementationOnce(() => {
+        markSendEntered();
+        return new Promise((resolve) => { releaseDeviceSend = resolve; });
+      });
+
+      const run1 = runWorkerJob(job1);
+      await sendEntered;
+
+      const res2 = await runWorkerJob(job2);
+      expect(res2.state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      releaseDeviceSend({ ok: 1, message: 'applied' });
+      const res1 = await run1;
+      expect(res1.state).toBe('complete');
+
+      // Sequential duplicate replay after completion also must not send again.
+      const res2Again = await runWorkerJob(job2);
+      expect(res2Again.state).toBe('complete');
+
+      expect(mockFakeRedisJobs.size).toBe(2);
+      expect(mockDeviceSendMessage.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      const finalDoc = await outboxStore.findOne({ opId: 'op-lost-ack-1', machineId });
+      expect(finalDoc.status).toBe('completed');
+      expect(finalDoc.dispatchToken).toBeNull();
+      expect(finalDoc.relayToken).toBeNull();
+      expect(finalDoc.relayLeaseExpiresAt).toBeNull();
+      expect(finalDoc.nextEnqueueAt).toBeNull();
+    });
+
+  test('relay lease expiry creates 2 Kue jobs in Redis but broker claim CAS allows <=1 device send',
+    async () => {
+      const t0 = new Date('2026-12-07T13:10:00.000Z');
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        side: 'deviceA',
+        opId: 'op-lease-exp-dup-1',
+        revision: 1,
+        action: 'reprovision',
+        intent: { targetUsePrivateEndpoints: true },
+        now: t0
+      });
+
+      // Worker 1 acquires a 5s relay lease and stalls mid-addJob before saving to Redis.
+      let releaseWorker1Save;
+      let worker1JobId = null;
+      const worker1Stalled = new Promise((resolve) => {
+        const markStalled = resolve;
+        saveHook = (job) => {
+          worker1JobId = String(job.id);
+          markStalled();
+          return new Promise((resolve) => { releaseWorker1Save = resolve; });
+        };
+      });
+
+      const worker1Promise = relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: t0,
+        relayLeaseMs: 5000
+      });
+      await worker1Stalled;
+
+      // Before lease expiry, another relay worker cannot steal the active lease.
+      saveHook = null;
+      const beforeExpiry = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: new Date(t0.getTime() + 4000),
+        relayLeaseMs: 5000
+      });
+      expect(beforeExpiry.enqueued).toBe(0);
+
+      // After lease expiry, Worker 2 acquires a new lease and enqueues Job #2.
+      const tAfterExpiry = new Date(t0.getTime() + 6000);
+      const worker2Res = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: tAfterExpiry,
+        relayLeaseMs: 5000
+      });
+      expect(worker2Res.enqueued).toBe(1);
+      expect(mockFakeRedisJobs.size).toBe(1);
+
+      const docAfterW2 = await outboxStore.findOne({ opId: 'op-lease-exp-dup-1', machineId });
+      expect(docAfterW2.status).toBe('queued');
+      const worker2JobId = String(docAfterW2.kueJobId);
+
+      // Stalled Worker 1 now resumes, persists Job #1 to Redis, and misses the relayToken CAS.
+      releaseWorker1Save();
+      await worker1Promise;
+
+      expect(mockFakeRedisJobs.size).toBe(2);
+      expect(worker1JobId).not.toBe(worker2JobId);
+
+      const docAfterW1Wake = await outboxStore.findOne({ opId: 'op-lease-exp-dup-1', machineId });
+      expect(docAfterW1Wake.status).toBe('queued');
+      expect(docAfterW1Wake.kueJobId).toBe(worker2JobId);
+
+      const storedJob1 = mockFakeRedisJobs.get(worker1JobId);
+      const storedJob2 = mockFakeRedisJobs.get(worker2JobId);
+      assertNoCanaryPskInSerialized(storedJob1);
+      assertNoCanaryPskInSerialized(storedJob2);
+
+      const job1 = makeKueJob(machineId, storedJob1.data);
+      job1.id = storedJob1.id;
+      const job2 = makeKueJob(machineId, storedJob2.data);
+      job2.id = storedJob2.id;
+
+      // Deterministically overlap both duplicate Kue jobs in broker; CAS allows <=1 device send.
+      let releaseDeviceSend;
+      let markSendEntered;
+      const sendEntered = new Promise((resolve) => { markSendEntered = resolve; });
+      mockDeviceSendMessage.mockImplementationOnce(() => {
+        markSendEntered();
+        return new Promise((resolve) => { releaseDeviceSend = resolve; });
+      });
+
+      const run2 = runWorkerJob(job2);
+      await sendEntered;
+
+      const res1 = await runWorkerJob(job1);
+      expect(res1.state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      releaseDeviceSend({ ok: 1, message: 'applied' });
+      const res2 = await run2;
+      expect(res2.state).toBe('complete');
+
+      expect(mockFakeRedisJobs.size).toBe(2);
+      expect(mockDeviceSendMessage.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      const finalDoc = await outboxStore.findOne({ opId: 'op-lease-exp-dup-1', machineId });
+      expect(finalDoc.status).toBe('completed');
+      expect(finalDoc.dispatchToken).toBeNull();
+      expect(finalDoc.relayToken).toBeNull();
+      expect(finalDoc.relayLeaseExpiresAt).toBeNull();
+      expect(finalDoc.nextEnqueueAt).toBeNull();
+    });
+
+  test('completed-before-retry skips duplicate enqueue and clears dangling relay state',
+    async () => {
+      mockDeviceSendMessage.mockResolvedValue({ ok: 1, message: 'applied' });
+      const t0 = new Date('2026-12-07T13:20:00.000Z');
+
+      // Variant A: lost ACK records backoff on pending_enqueue, then broker completes Job #1
+      // BEFORE the retry tick runs.
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        opId: 'op-completed-before-retry-a',
+        revision: 1,
+        action: 'reprovision',
+        now: t0
+      });
+
+      let jobA1Id = null;
+      saveHook = (job) => {
+        jobA1Id = String(job.id);
+        mockFakeRedisJobs.set(jobA1Id, JSON.parse(JSON.stringify({
+          id: job.id,
+          type: job.type,
+          data: job.data
+        })));
+        return Promise.reject(new Error('ETIMEDOUT lost ACK variant A'));
+      };
+
+      const failA = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: t0,
+        baseBackoffMs: 2000
+      });
+      expect(failA.enqueueFailed).toBe(1);
+      expect(mockFakeRedisJobs.size).toBe(1);
+
+      const pendingA = await outboxStore.findOne({
+        opId: 'op-completed-before-retry-a',
+        machineId
+      });
+      expect(pendingA.status).toBe('pending_enqueue');
+      expect(pendingA.nextEnqueueAt).toBeTruthy();
+
+      // Broker consumes persisted Job #1 BEFORE retry window opens.
+      const storedA1 = mockFakeRedisJobs.get(jobA1Id);
+      const jobA1 = makeKueJob(machineId, storedA1.data);
+      jobA1.id = storedA1.id;
+      const brokerA = await runWorkerJob(jobA1);
+      expect(brokerA.state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      const completedA = await outboxStore.findOne({
+        opId: 'op-completed-before-retry-a',
+        machineId
+      });
+      expect(completedA.status).toBe('completed');
+      expect(completedA.relayToken).toBeNull();
+      expect(completedA.relayLeaseExpiresAt).toBeNull();
+      expect(completedA.nextEnqueueAt).toBeNull();
+
+      // Scheduled retry after nextEnqueueAt must skip and enqueue 0 additional Kue jobs.
+      saveHook = null;
+      const retryA = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: new Date(pendingA.nextEnqueueAt.getTime() + 100)
+      });
+      expect(retryA.scanned).toBe(0);
+      expect(retryA.enqueued).toBe(0);
+      expect(mockFakeRedisJobs.size).toBe(1);
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      // Variant B: broker consumes and completes Job #1 WHILE Worker 1's lost-ACK error is still
+      // in-flight (before enqueueFromOutbox's catch block executes store.updateOne).
+      mockFakeRedisJobs.clear();
+      mockDeviceSendMessage.mockClear();
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        opId: 'op-completed-before-retry-b',
+        revision: 2,
+        action: 'reprovision',
+        now: new Date(t0.getTime() + 5000)
+      });
+
+      let rejectWorkerB;
+      let jobB1Id = null;
+      const jobB1Persisted = new Promise((resolve) => {
+        const markPersisted = resolve;
+        saveHook = (job) => {
+          jobB1Id = String(job.id);
+          mockFakeRedisJobs.set(jobB1Id, JSON.parse(JSON.stringify({
+            id: job.id,
+            type: job.type,
+            data: job.data
+          })));
+          markPersisted();
+          return new Promise((_resolve, reject) => { rejectWorkerB = reject; });
+        };
+      });
+
+      const workerBPromise = relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: new Date(t0.getTime() + 5000),
+        relayLeaseMs: 5000,
+        baseBackoffMs: 2000
+      });
+      await jobB1Persisted;
+
+      // Broker completes Job #1 while Worker 1 still holds relayToken on pending_enqueue.
+      const storedB1 = mockFakeRedisJobs.get(jobB1Id);
+      const jobB1 = makeKueJob(machineId, storedB1.data);
+      jobB1.id = storedB1.id;
+      const brokerB = await runWorkerJob(jobB1);
+      expect(brokerB.state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      // Now Worker 1's lost-ACK rejection unwinds; failureFilter CAS must NOT clobber completed.
+      rejectWorkerB(new Error('ETIMEDOUT lost ACK variant B'));
+      const workerBRes = await workerBPromise;
+      expect(workerBRes.enqueueFailed).toBe(1);
+
+      const completedB = await outboxStore.findOne({
+        opId: 'op-completed-before-retry-b',
+        machineId
+      });
+      expect(completedB.status).toBe('completed');
+      expect(completedB.relayToken).toBeNull();
+      expect(completedB.relayLeaseExpiresAt).toBeNull();
+      expect(completedB.nextEnqueueAt).toBeNull();
+      expect(completedB.lastEnqueueError).toBe('');
+
+      saveHook = null;
+      const retryB = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: new Date(t0.getTime() + 20000)
+      });
+      expect(retryB.scanned).toBe(0);
+      expect(retryB.enqueued).toBe(0);
+      expect(mockFakeRedisJobs.size).toBe(1);
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+    });
+
+  test('updateSyncState callback failure after job.save creates 2 Kue jobs on retry but <=1 send',
+    async () => {
+      mockDeviceSendMessage.mockResolvedValue({ ok: 1, message: 'applied' });
+      const t0 = new Date('2026-12-07T13:30:00.000Z');
+
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        side: 'deviceA',
+        opId: 'op-cb-fail-1',
+        revision: 1,
+        action: 'reprovision',
+        intent: { targetUsePrivateEndpoints: true },
+        now: t0
+      });
+
+      // Real DeviceQueues.addJob persists Job #1 via job.save(), then invokes updateSyncState().
+      // Fail the callback on the 1st enqueue attempt and succeed on the 2nd attempt.
+      let syncStateCalls = 0;
+      deviceQueues.registerUpdateSyncMethod(async () => {
+        syncStateCalls += 1;
+        if (syncStateCalls === 1) {
+          throw new Error('updateSyncState callback DB failure');
+        }
+      });
+
+      const firstAttempt = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: t0,
+        baseBackoffMs: 2000
+      });
+      expect(firstAttempt.enqueued).toBe(0);
+      expect(firstAttempt.enqueueFailed).toBe(1);
+      expect(syncStateCalls).toBe(1);
+      expect(mockFakeRedisJobs.size).toBe(1);
+
+      const job1Id = Array.from(mockFakeRedisJobs.keys())[0];
+      const docAfterCbFail = await outboxStore.findOne({ opId: 'op-cb-fail-1', machineId });
+      expect(docAfterCbFail.status).toBe('pending_enqueue');
+      expect(docAfterCbFail.enqueueAttempts).toBe(1);
+      expect(docAfterCbFail.kueJobId).toBeNull();
+      expect(docAfterCbFail.lastEnqueueError).toMatch(/updateSyncState callback DB failure/);
+      expect(docAfterCbFail.nextEnqueueAt).toBeTruthy();
+
+      // Retry after backoff succeeds and persists Job #2 -> Redis now contains 2 duplicate jobs.
+      const retryAttempt = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: new Date(docAfterCbFail.nextEnqueueAt.getTime() + 50)
+      });
+      expect(retryAttempt.enqueued).toBe(1);
+      expect(retryAttempt.enqueueFailed).toBe(0);
+      expect(syncStateCalls).toBe(2);
+      expect(mockFakeRedisJobs.size).toBe(2);
+
+      const docQueued = await outboxStore.findOne({ opId: 'op-cb-fail-1', machineId });
+      expect(docQueued.status).toBe('queued');
+      const job2Id = String(docQueued.kueJobId);
+      expect(job2Id).not.toBe(job1Id);
+
+      const storedJob1 = mockFakeRedisJobs.get(job1Id);
+      const storedJob2 = mockFakeRedisJobs.get(job2Id);
+      assertNoCanaryPskInSerialized(storedJob1);
+      assertNoCanaryPskInSerialized(storedJob2);
+
+      const job1 = makeKueJob(machineId, storedJob1.data);
+      job1.id = storedJob1.id;
+      const job2 = makeKueJob(machineId, storedJob2.data);
+      job2.id = storedJob2.id;
+
+      // Both Job #1 (from failed updateSyncState callback) and Job #2 (from retry) hit broker.
+      const [res1, res2] = await Promise.all([runWorkerJob(job1), runWorkerJob(job2)]);
+      expect(res1.state).toBe('complete');
+      expect(res2.state).toBe('complete');
+      expect(mockFakeRedisJobs.size).toBe(2);
+      expect(mockDeviceSendMessage.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      const finalDoc = await outboxStore.findOne({ opId: 'op-cb-fail-1', machineId });
+      expect(finalDoc.status).toBe('completed');
+
+      // Also verify that if Job #1 hits a post-send Send Timeout (marking ambiguous + barrier),
+      // duplicate Job #2 still loses broker claim CAS and makes 0 additional sends (total <= 1).
+      mockFakeRedisJobs.clear();
+      mockDeviceSendMessage.mockReset();
+      const timeoutErr = new Error('Send Timeout');
+      timeoutErr.type = 'timeout';
+      mockDeviceSendMessage.mockRejectedValueOnce(timeoutErr);
+
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId,
+        side: 'deviceA',
+        opId: 'op-cb-fail-timeout-2',
+        revision: 2,
+        action: 'reprovision',
+        now: new Date(t0.getTime() + 10000)
+      });
+
+      let cbCalls2 = 0;
+      deviceQueues.registerUpdateSyncMethod(async () => {
+        cbCalls2 += 1;
+        if (cbCalls2 === 1) {
+          throw new Error('updateSyncState transient error');
+        }
+      });
+
+      const f1 = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: new Date(t0.getTime() + 10000),
+        baseBackoffMs: 1000
+      });
+      expect(f1.enqueueFailed).toBe(1);
+      expect(mockFakeRedisJobs.size).toBe(1);
+      const tJob1Id = Array.from(mockFakeRedisJobs.keys())[0];
+
+      const f2 = await relayPendingEnqueues({
+        store: outboxStore,
+        queue: deviceQueues,
+        now: new Date(t0.getTime() + 12000)
+      });
+      expect(f2.enqueued).toBe(1);
+      expect(mockFakeRedisJobs.size).toBe(2);
+
+      const doc2Queued = await outboxStore.findOne({ opId: 'op-cb-fail-timeout-2', machineId });
+      const tJob2Id = String(doc2Queued.kueJobId);
+      const tStored1 = mockFakeRedisJobs.get(tJob1Id);
+      const tStored2 = mockFakeRedisJobs.get(tJob2Id);
+      const tJob1 = makeKueJob(machineId, tStored1.data);
+      tJob1.id = tStored1.id;
+      const tJob2 = makeKueJob(machineId, tStored2.data);
+      tJob2.id = tStored2.id;
+
+      const tRes1 = await runWorkerJob(tJob1);
+      expect(tRes1.state).toBe('failed');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      const docAmbiguous = await outboxStore.findOne({ opId: 'op-cb-fail-timeout-2', machineId });
+      expect(docAmbiguous.status).toBe('ambiguous');
+      expect(docAmbiguous.requiresSyncBarrier).toBe(true);
+
+      const tRes2 = await runWorkerJob(tJob2);
+      expect(tRes2.state).toBe('complete');
+      expect(mockFakeRedisJobs.size).toBe(2);
+      expect(mockDeviceSendMessage.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
     });
 });

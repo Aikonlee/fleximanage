@@ -182,6 +182,9 @@ async function claimForDispatch ({
       {
         $set: {
           status: 'stale_rejected',
+          relayToken: null,
+          relayLeaseExpiresAt: null,
+          nextEnqueueAt: null,
           updatedAt: now
         }
       }
@@ -215,6 +218,9 @@ async function claimForDispatch ({
     {
       $set: {
         status: 'dispatching',
+        relayToken: null,
+        relayLeaseExpiresAt: null,
+        nextEnqueueAt: null,
         dispatchToken,
         dispatchLeaseExpiresAt: leaseExpiresAt,
         dispatchedAt: now,

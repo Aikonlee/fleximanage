@@ -94,6 +94,53 @@ const notificationsSchema = new Schema(
   }
 );
 
+const endpointReprovisionOutcomeReceiptSchema = new Schema({
+  _id: false,
+  deliveryId: {
+    type: String,
+    required: true
+  },
+  outboxRecordId: {
+    type: String,
+    default: null
+  },
+  operationId: {
+    type: String,
+    required: true
+  },
+  dispatchRevision: {
+    type: Number,
+    required: true
+  },
+  lifecycleGeneration: {
+    type: Number,
+    required: true
+  },
+  action: {
+    type: String,
+    enum: ['reprovision', 'rollback'],
+    required: true
+  },
+  side: {
+    type: String,
+    enum: ['deviceA', 'deviceB'],
+    required: true
+  },
+  machineId: {
+    type: String,
+    required: true
+  },
+  outcome: {
+    type: String,
+    enum: ['completed', 'failed', 'ambiguous'],
+    required: true
+  },
+  recordedAt: {
+    type: Date,
+    required: true
+  }
+});
+
 const endpointReprovisionSideSchema = new Schema({
   _id: false,
   machineId: {
@@ -125,6 +172,10 @@ const endpointReprovisionSideSchema = new Schema({
   },
   updatedAt: {
     type: Date,
+    default: null
+  },
+  outcomeReceipt: {
+    type: endpointReprovisionOutcomeReceiptSchema,
     default: null
   }
 });

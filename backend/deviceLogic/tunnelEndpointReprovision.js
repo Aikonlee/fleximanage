@@ -92,6 +92,19 @@ const SIDE_FAILURE_STATUSES = [
   'enqueue_uncertain'
 ];
 
+const FENCED_TERMINAL_OUTCOMES = new Set([
+  'completed',
+  'failed',
+  'ambiguous'
+]);
+
+const ALLOWED_NON_TERMINAL_STATES_BY_ACTION = Object.freeze({
+  reprovision: new Set(['preparing', 'queued', 'partial_queue_failed', 'failed']),
+  rollback: new Set(['rollback_preparing', 'rollback_queued', 'rollback_failed'])
+});
+
+const MAX_REDUCER_CAS_ATTEMPTS = 5;
+
 const COMPLETION_PROJECTION_STATUSES = Object.freeze({
   APPLIED: 'applied',
   ALREADY_CONVERGED: 'already-converged',
@@ -171,6 +184,17 @@ function getTunnelDispatchRevision (tunnel) {
 
 function withDispatchRevisionMatch (filter, dispatchRevision) {
   return withFieldGenerationMatch(filter, 'dispatchRevision', dispatchRevision);
+}
+
+function withLegacyNonFencedFilter (filter) {
+  const nonFencedCondition = {
+    $or: [
+      { 'endpointReprovision.revision': null },
+      { 'endpointReprovision.revision': { $exists: false } }
+    ]
+  };
+  const existingAnd = Array.isArray(filter.$and) ? filter.$and : [];
+  return { ...filter, $and: [...existingAnd, nonFencedCondition] };
 }
 
 function getOpGeneration (op) {
@@ -405,6 +429,25 @@ function matchesTargetGuard (tunnel, target) {
   );
 }
 
+function sanitizeOutcomeReceipt (receipt) {
+  if (!receipt || typeof receipt !== 'object') return null;
+  const plain = toPlain(receipt);
+  return {
+    deliveryId: plain.deliveryId || '',
+    outboxRecordId: plain.outboxRecordId != null ? String(plain.outboxRecordId) : null,
+    operationId: plain.operationId || '',
+    dispatchRevision: isValidRevision(plain.dispatchRevision) ? plain.dispatchRevision : null,
+    lifecycleGeneration: isValidGeneration(plain.lifecycleGeneration)
+      ? plain.lifecycleGeneration
+      : 0,
+    action: plain.action || '',
+    side: plain.side || '',
+    machineId: plain.machineId || '',
+    outcome: plain.outcome || '',
+    recordedAt: plain.recordedAt || null
+  };
+}
+
 function sanitizeSideState (side) {
   if (!side || typeof side !== 'object') return null;
   const plain = toPlain(side);
@@ -413,7 +456,10 @@ function sanitizeSideState (side) {
     jobId: plain.jobId != null ? String(plain.jobId) : null,
     status: plain.status || 'pending',
     error: plain.error || '',
-    updatedAt: plain.updatedAt || null
+    updatedAt: plain.updatedAt || null,
+    ...(plain.outcomeReceipt
+      ? { outcomeReceipt: sanitizeOutcomeReceipt(plain.outcomeReceipt) }
+      : {})
   };
 }
 
@@ -599,6 +645,35 @@ async function tryCommitOperation (
     return tunnelDoc;
   }
 
+  let fencedSideGuards = {};
+  if (enforceRevision) {
+    const tunnelIdStr = toIdString(tunnelDoc._id);
+    const checkA = inspectFencedSideSatisfaction({
+      sideInfo: op.deviceA,
+      sideName: 'deviceA',
+      tunnelId: tunnelIdStr,
+      operationId,
+      dispatchRevision: commitRevision,
+      lifecycleGeneration: tunnelGeneration,
+      action: op.action,
+      isRollback
+    });
+    const checkB = inspectFencedSideSatisfaction({
+      sideInfo: op.deviceB,
+      sideName: 'deviceB',
+      tunnelId: tunnelIdStr,
+      operationId,
+      dispatchRevision: commitRevision,
+      lifecycleGeneration: tunnelGeneration,
+      action: op.action,
+      isRollback
+    });
+    if (!checkA.satisfied || checkA.inconsistent || !checkB.satisfied || checkB.inconsistent) {
+      return tunnelDoc;
+    }
+    fencedSideGuards = { ...checkA.filterGuard, ...checkB.filterGuard };
+  }
+
   const now = new Date();
   const committedUsePrivate = op.targetUsePrivateEndpoints === true;
   const terminalState = isRollback ? 'rolled_back' : 'completed';
@@ -617,8 +692,11 @@ async function tryCommitOperation (
     commitFilter = withDispatchRevisionMatch({
       ...commitFilter,
       'endpointReprovision.revision': commitRevision,
-      'endpointReprovision.action': op.action
+      'endpointReprovision.action': op.action,
+      ...fencedSideGuards
     }, commitRevision);
+  } else {
+    commitFilter = withLegacyNonFencedFilter(commitFilter);
   }
 
   const committed = await Tunnels.findOneAndUpdate(
@@ -711,11 +789,14 @@ async function markSideFailed ({
       'endpointReprovision.action': action,
       [`endpointReprovision.${side}.machineId`]: machineId
     }, revision);
-  } else if (jobIdStr != null) {
-    sideFilter.$or = [
-      { [`endpointReprovision.${side}.jobId`]: jobIdStr },
-      { [`endpointReprovision.${side}.jobId`]: null }
-    ];
+  } else {
+    sideFilter = withLegacyNonFencedFilter(sideFilter);
+    if (jobIdStr != null) {
+      sideFilter.$or = [
+        { [`endpointReprovision.${side}.jobId`]: jobIdStr },
+        { [`endpointReprovision.${side}.jobId`]: null }
+      ];
+    }
   }
 
   const sideSet = {
@@ -766,6 +847,8 @@ async function markSideFailed ({
         'endpointReprovision.revision': revision,
         'endpointReprovision.action': action
       }, revision);
+    } else {
+      failStateFilter = withLegacyNonFencedFilter(failStateFilter);
     }
     const failedDoc = await Tunnels.findOneAndUpdate(
       failStateFilter,
@@ -860,6 +943,7 @@ const complete = async (jobId, data) => {
         [`endpointReprovision.${side}.machineId`]: payload.machineId
       }, payload.revision);
     } else {
+      completeFilter = withLegacyNonFencedFilter(completeFilter);
       completeFilter.$or = [
         { [`endpointReprovision.${side}.jobId`]: jobIdStr },
         { [`endpointReprovision.${side}.jobId`]: null }
@@ -924,125 +1008,597 @@ const complete = async (jobId, data) => {
   }
 };
 
-function inspectTunnelConvergenceForOutcome (doc, {
+function buildFencedDeliveryId ({
+  tunnelId,
   operationId,
-  tunnelGeneration,
-  revision,
-  action,
+  dispatchRevision,
+  lifecycleGeneration,
   side,
   machineId,
-  outcome
+  action
 }) {
-  if (!doc) {
-    return { converged: false, reason: 'tunnel_not_found' };
-  }
-  if (doc.isActive !== true || !doc.endpointReprovision) {
-    return { converged: false, reason: 'tunnel_inactive_or_missing_operation' };
-  }
-  const op = doc.endpointReprovision;
-  if (op.operationId !== operationId) {
-    return { converged: false, reason: 'tunnel_operation_mismatch' };
-  }
-  if (getTunnelGeneration(doc) !== tunnelGeneration || getOpGeneration(op) !== tunnelGeneration) {
-    return { converged: false, reason: 'tunnel_generation_mismatch' };
-  }
-  if (getTunnelDispatchRevision(doc) !== revision || op.revision !== revision) {
-    return { converged: false, reason: 'tunnel_revision_mismatch' };
-  }
-  if (op.action !== action) {
-    return { converged: false, reason: 'tunnel_action_mismatch' };
-  }
-  const sideInfo = op[side];
-  if (!sideInfo || sideInfo.machineId !== machineId) {
-    return { converged: false, reason: 'tunnel_side_machine_mismatch' };
-  }
-
-  if (outcome === 'completed') {
-    const expectedTerminalState = action === 'rollback' ? 'rolled_back' : 'completed';
-    const isRollback = action === 'rollback';
-    if (sideInfo.status === 'completed') {
-      if (op.state === expectedTerminalState || RECOVERABLE_FAILED_STATES.has(op.state)) {
-        return { converged: true, reason: 'tunnel_already_converged' };
-      }
-      if (IN_FLIGHT_STATES.has(op.state)) {
-        const bothSatisfied =
-          isSideSatisfied(op.deviceA, isRollback) && isSideSatisfied(op.deviceB, isRollback);
-        if ((op.state === 'queued' || op.state === 'rollback_queued') && bothSatisfied) {
-          return { converged: false, reason: 'tunnel_commit_pending' };
-        }
-        return { converged: true, reason: 'tunnel_already_converged' };
-      }
-    }
-    if (sideInfo.status === 'queued') {
-      return { converged: false, reason: 'tunnel_side_still_queued' };
-    }
-    if (SIDE_FAILURE_STATUSES.includes(sideInfo.status)) {
-      return { converged: false, reason: 'tunnel_side_already_failed' };
-    }
-    return { converged: false, reason: 'tunnel_cas_miss' };
-  }
-
-  if (SIDE_FAILURE_STATUSES.includes(sideInfo.status) && RECOVERABLE_FAILED_STATES.has(op.state)) {
-    return { converged: true, reason: 'tunnel_already_converged' };
-  }
-  if (TERMINAL_STATES.has(op.state)) {
-    return { converged: false, reason: 'tunnel_already_terminal' };
-  }
-  if (sideInfo.status === 'completed') {
-    return { converged: false, reason: 'tunnel_side_already_completed' };
-  }
-  if (sideInfo.status === 'queued') {
-    return { converged: false, reason: 'tunnel_side_still_queued' };
-  }
-  if (IN_FLIGHT_STATES.has(op.state)) {
-    return { converged: false, reason: 'tunnel_state_still_in_flight' };
-  }
-  return { converged: false, reason: 'tunnel_cas_miss' };
+  return (
+    `outbox:v1:tunnel:${tunnelId}:${operationId}:${dispatchRevision}:` +
+    `${lifecycleGeneration}:${side}:${machineId}:${action}`
+  );
 }
 
-async function verifyTunnelConvergenceAfterCasMiss ({
+function buildFencedOutcomeReceipt ({
   tunnelId,
-  orgId,
   operationId,
-  tunnelGeneration,
-  revision,
+  dispatchRevision,
+  lifecycleGeneration,
   action,
   side,
   machineId,
-  outcome
+  outcome,
+  outboxRecordId = null,
+  recordedAt = new Date()
 }) {
-  const existing = await Tunnels.findOne({
-    _id: new mongoose.Types.ObjectId(tunnelId),
-    org: orgId
-  });
-  const check = inspectTunnelConvergenceForOutcome(existing, {
+  return {
+    deliveryId: buildFencedDeliveryId({
+      tunnelId,
+      operationId,
+      dispatchRevision,
+      lifecycleGeneration,
+      side,
+      machineId,
+      action
+    }),
+    outboxRecordId: outboxRecordId != null ? String(outboxRecordId) : null,
     operationId,
-    tunnelGeneration,
-    revision,
+    dispatchRevision,
+    lifecycleGeneration,
     action,
     side,
     machineId,
-    outcome
-  });
-  if (check.converged) {
-    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED, {
-      reason: check.reason,
-      retryable: false,
-      tunnel: existing
-    });
+    outcome,
+    recordedAt
+  };
+}
+
+function classifyExistingOutcomeReceipt (existingReceipt, incomingReceipt) {
+  const existing = toPlain(existingReceipt);
+  if (!existing || typeof existing !== 'object') {
+    return { match: false, reason: 'missing_existing_receipt' };
   }
+  const existingOutboxId = existing.outboxRecordId != null
+    ? String(existing.outboxRecordId)
+    : null;
+  const incomingOutboxId = incomingReceipt.outboxRecordId != null
+    ? String(incomingReceipt.outboxRecordId)
+    : null;
+
+  if (existing.outcome !== incomingReceipt.outcome) {
+    return { match: false, reason: 'conflicting_outcome_receipt' };
+  }
+  if (
+    existing.deliveryId !== incomingReceipt.deliveryId ||
+    existingOutboxId !== incomingOutboxId ||
+    existing.operationId !== incomingReceipt.operationId ||
+    existing.dispatchRevision !== incomingReceipt.dispatchRevision ||
+    existing.lifecycleGeneration !== incomingReceipt.lifecycleGeneration ||
+    existing.action !== incomingReceipt.action ||
+    existing.side !== incomingReceipt.side ||
+    existing.machineId !== incomingReceipt.machineId
+  ) {
+    return { match: false, reason: 'conflicting_delivery_receipt' };
+  }
+  return { match: true, reason: 'exact_receipt_already_recorded' };
+}
+
+function inspectFencedSideSatisfaction ({
+  sideInfo,
+  sideName,
+  tunnelId,
+  operationId,
+  dispatchRevision,
+  lifecycleGeneration,
+  action,
+  isRollback
+}) {
+  if (!sideInfo || typeof sideInfo !== 'object') {
+    return { satisfied: false, inconsistent: false, filterGuard: {} };
+  }
+  if (sideInfo.status === 'completed') {
+    const receipt = toPlain(sideInfo.outcomeReceipt);
+    if (
+      !receipt ||
+      typeof receipt !== 'object' ||
+      typeof sideInfo.machineId !== 'string' ||
+      !sideInfo.machineId.trim()
+    ) {
+      return { satisfied: false, inconsistent: true, filterGuard: {} };
+    }
+    const expectedDeliveryId = buildFencedDeliveryId({
+      tunnelId,
+      operationId,
+      dispatchRevision,
+      lifecycleGeneration,
+      side: sideName,
+      machineId: sideInfo.machineId,
+      action
+    });
+    const receiptValid =
+      receipt.outcome === 'completed' &&
+      receipt.deliveryId === expectedDeliveryId &&
+      receipt.operationId === operationId &&
+      receipt.dispatchRevision === dispatchRevision &&
+      receipt.lifecycleGeneration === lifecycleGeneration &&
+      receipt.action === action &&
+      receipt.side === sideName &&
+      receipt.machineId === sideInfo.machineId;
+    if (!receiptValid) {
+      return { satisfied: false, inconsistent: true, filterGuard: {} };
+    }
+    return {
+      satisfied: true,
+      inconsistent: false,
+      filterGuard: {
+        [`endpointReprovision.${sideName}.machineId`]: sideInfo.machineId,
+        [`endpointReprovision.${sideName}.status`]: 'completed',
+        [`endpointReprovision.${sideName}.outcomeReceipt.deliveryId`]: expectedDeliveryId,
+        [`endpointReprovision.${sideName}.outcomeReceipt.outcome`]: 'completed'
+      }
+    };
+  }
+  if (isRollback && sideInfo.status === 'not_required') {
+    if (sideInfo.outcomeReceipt != null) {
+      return { satisfied: false, inconsistent: true, filterGuard: {} };
+    }
+    return {
+      satisfied: true,
+      inconsistent: false,
+      filterGuard: {
+        [`endpointReprovision.${sideName}.status`]: 'not_required',
+        [`endpointReprovision.${sideName}.outcomeReceipt`]: null
+      }
+    };
+  }
+  return { satisfied: false, inconsistent: false, filterGuard: {} };
+}
+
+function resolveFencedOutcomeError (outcome, errorMessage, requiresSyncBarrier) {
+  if (outcome === 'completed') return '';
+  const sanitized = sanitizeCallbackErrorMessage(errorMessage);
+  if (outcome === 'ambiguous') {
+    if (sanitized) {
+      return /ambiguous|sync barrier/i.test(sanitized)
+        ? sanitized
+        : `Ambiguous dispatch outcome (sync barrier required): ${sanitized}`;
+    }
+    return requiresSyncBarrier
+      ? 'Ambiguous dispatch outcome; sync barrier required'
+      : 'Ambiguous dispatch outcome';
+  }
+  return sanitized || 'Fenced device reprovision job failed';
+}
+
+/**
+ * Authoritative tunnel-document per-side immutable outcome receipt and single-document
+ * CAS reducer for fenced reprovision and rollback completion.
+ *
+ * Writes the per-side immutable outcomeReceipt, side status/error, aggregate operation state,
+ * and (when both sides are satisfied in a committable state) preference commit + pending lock
+ * release atomically in ONE single-document MongoDB findOneAndUpdate CAS.
+ *
+ * Stale/duplicate handlers classify strictly by exact immutable receipt; conflicting decisions
+ * (outcome or delivery identity mismatch) fail closed with retryable: false.
+ */
+async function reduceFencedTunnelOutcome ({
+  tunnelId,
+  orgId,
+  operationId,
+  dispatchRevision,
+  lifecycleGeneration,
+  action,
+  side,
+  machineId,
+  outcome,
+  outboxRecordId = null,
+  jobId = null,
+  errorMessage = '',
+  requiresSyncBarrier = false
+}) {
+  const tunnelObjectId = new mongoose.Types.ObjectId(tunnelId);
+  const otherSide = side === 'deviceA' ? 'deviceB' : 'deviceA';
+  const isRollback = action === 'rollback';
+  const expectedPreparingState = isRollback ? 'rollback_preparing' : 'preparing';
+  const expectedQueuedState = isRollback ? 'rollback_queued' : 'queued';
+  const expectedFailedState = isRollback ? 'rollback_failed' : 'failed';
+  const expectedTerminalState = isRollback ? 'rolled_back' : 'completed';
+  const allowedStates = ALLOWED_NON_TERMINAL_STATES_BY_ACTION[action];
+  const jobIdStr = jobId != null ? String(jobId) : null;
+  const resolvedError = resolveFencedOutcomeError(outcome, errorMessage, requiresSyncBarrier);
+
+  for (let attempt = 0; attempt < MAX_REDUCER_CAS_ATTEMPTS; attempt++) {
+    const doc = await Tunnels.findOne({
+      _id: tunnelObjectId,
+      org: orgId
+    });
+    if (!doc) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_not_found',
+        retryable: false
+      });
+    }
+    if (doc.isActive !== true || !doc.endpointReprovision) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_inactive_or_missing_operation',
+        retryable: false
+      });
+    }
+
+    const op = doc.endpointReprovision;
+    if (op.operationId !== operationId) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_operation_mismatch',
+        retryable: false
+      });
+    }
+    const authGen = getAuthoritativeTunnelGeneration(doc);
+    const opGen = getOpGeneration(op);
+    if (authGen !== lifecycleGeneration || opGen !== lifecycleGeneration) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_generation_mismatch',
+        retryable: false
+      });
+    }
+    if (getTunnelDispatchRevision(doc) !== dispatchRevision || op.revision !== dispatchRevision) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_revision_mismatch',
+        retryable: false
+      });
+    }
+    if (op.action !== action) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_action_mismatch',
+        retryable: false
+      });
+    }
+
+    const sideInfo = op[side];
+    if (!sideInfo || sideInfo.machineId !== machineId) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_side_machine_mismatch',
+        retryable: false
+      });
+    }
+
+    const now = new Date();
+    const incomingReceipt = buildFencedOutcomeReceipt({
+      tunnelId,
+      operationId,
+      dispatchRevision,
+      lifecycleGeneration,
+      action,
+      side,
+      machineId,
+      outcome,
+      outboxRecordId,
+      recordedAt: now
+    });
+
+    const otherSideInfo = op[otherSide];
+    const otherStatus = otherSideInfo ? otherSideInfo.status : null;
+    const otherCheck = inspectFencedSideSatisfaction({
+      sideInfo: otherSideInfo,
+      sideName: otherSide,
+      tunnelId,
+      operationId,
+      dispatchRevision,
+      lifecycleGeneration,
+      action,
+      isRollback
+    });
+    const otherSatisfied = otherCheck.satisfied;
+    const otherFailed = SIDE_FAILURE_STATUSES.includes(otherStatus);
+
+    // 1. Exact receipt classification when a per-side receipt already exists.
+    if (sideInfo.outcomeReceipt != null) {
+      const receiptCheck = classifyExistingOutcomeReceipt(
+        sideInfo.outcomeReceipt,
+        incomingReceipt
+      );
+      if (!receiptCheck.match) {
+        return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+          reason: receiptCheck.reason,
+          retryable: false
+        });
+      }
+
+      if (outcome === 'completed') {
+        if (sideInfo.status !== 'completed') {
+          return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+            reason: 'receipt_side_status_inconsistent',
+            retryable: false
+          });
+        }
+        if (op.state === expectedTerminalState || RECOVERABLE_FAILED_STATES.has(op.state)) {
+          return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED, {
+            reason: receiptCheck.reason,
+            retryable: false,
+            tunnel: doc
+          });
+        }
+        if (op.state === expectedPreparingState || op.state === expectedQueuedState) {
+          if (otherCheck.inconsistent) {
+            return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+              reason: 'other_side_receipt_inconsistent',
+              retryable: false
+            });
+          }
+          if (otherSatisfied) {
+            const commitFilter = withDispatchRevisionMatch(
+              withOperationGenerationMatch({
+                _id: tunnelObjectId,
+                org: orgId,
+                isActive: true,
+                'endpointReprovision.operationId': operationId,
+                'endpointReprovision.revision': dispatchRevision,
+                'endpointReprovision.action': action,
+                'endpointReprovision.state': op.state,
+                [`endpointReprovision.${side}.machineId`]: machineId,
+                [`endpointReprovision.${side}.status`]: 'completed',
+                [`endpointReprovision.${side}.outcomeReceipt.deliveryId`]:
+                  incomingReceipt.deliveryId,
+                [`endpointReprovision.${side}.outcomeReceipt.outcome`]: 'completed',
+                [`endpointReprovision.${otherSide}.status`]: otherStatus,
+                ...otherCheck.filterGuard
+              }, lifecycleGeneration),
+              dispatchRevision
+            );
+            const committedUsePrivate = op.targetUsePrivateEndpoints === true;
+            const committed = await Tunnels.findOneAndUpdate(
+              commitFilter,
+              {
+                $set: {
+                  ...buildAdvancedOptionsUpdate(doc, committedUsePrivate),
+                  lifecycleGeneration,
+                  dispatchRevision,
+                  pendingTunnelModification: false,
+                  pendingTunnelModificationToken: null,
+                  'endpointReprovision.tunnelGeneration': lifecycleGeneration,
+                  'endpointReprovision.revision': dispatchRevision,
+                  'endpointReprovision.state': expectedTerminalState,
+                  'endpointReprovision.leaseExpiresAt': null,
+                  'endpointReprovision.completedAt': now,
+                  'endpointReprovision.updatedAt': now,
+                  'endpointReprovision.lastError': ''
+                }
+              },
+              { new: true }
+            );
+            if (committed) {
+              return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.APPLIED, {
+                reason: null,
+                retryable: false,
+                tunnel: committed
+              });
+            }
+            continue;
+          }
+          if (otherFailed) {
+            const failFilter = withDispatchRevisionMatch(
+              withOperationGenerationMatch({
+                _id: tunnelObjectId,
+                org: orgId,
+                isActive: true,
+                'endpointReprovision.operationId': operationId,
+                'endpointReprovision.revision': dispatchRevision,
+                'endpointReprovision.action': action,
+                'endpointReprovision.state': op.state,
+                [`endpointReprovision.${side}.machineId`]: machineId,
+                [`endpointReprovision.${side}.status`]: 'completed',
+                [`endpointReprovision.${side}.outcomeReceipt.deliveryId`]:
+                  incomingReceipt.deliveryId,
+                [`endpointReprovision.${side}.outcomeReceipt.outcome`]: 'completed',
+                [`endpointReprovision.${otherSide}.status`]: otherStatus
+              }, lifecycleGeneration),
+              dispatchRevision
+            );
+            const transitionedFailed = await Tunnels.findOneAndUpdate(
+              failFilter,
+              {
+                $set: {
+                  pendingTunnelModification: true,
+                  'endpointReprovision.state': expectedFailedState,
+                  'endpointReprovision.leaseExpiresAt': null,
+                  'endpointReprovision.updatedAt': now
+                }
+              },
+              { new: true }
+            );
+            if (transitionedFailed) {
+              return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.APPLIED, {
+                reason: null,
+                retryable: false,
+                tunnel: transitionedFailed
+              });
+            }
+            continue;
+          }
+          return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED, {
+            reason: receiptCheck.reason,
+            retryable: false,
+            tunnel: doc
+          });
+        }
+        return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+          reason: 'receipt_aggregate_state_inconsistent',
+          retryable: false
+        });
+      }
+
+      if (!SIDE_FAILURE_STATUSES.includes(sideInfo.status) ||
+          !RECOVERABLE_FAILED_STATES.has(op.state)) {
+        return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+          reason: 'receipt_aggregate_state_inconsistent',
+          retryable: false
+        });
+      }
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED, {
+        reason: receiptCheck.reason,
+        retryable: false,
+        tunnel: doc
+      });
+    }
+
+    // 2. No receipt yet: enforce strict state & side preconditions fail-closed.
+    if (TERMINAL_STATES.has(op.state)) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_already_terminal_without_receipt',
+        retryable: false
+      });
+    }
+    if (!allowedStates || !allowedStates.has(op.state)) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'tunnel_state_action_mismatch',
+        retryable: false
+      });
+    }
+    if (sideInfo.status === 'not_required') {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'side_not_required_conflict',
+        retryable: false
+      });
+    }
+    if (sideInfo.status === 'completed') {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: outcome === 'completed'
+          ? 'side_completed_without_receipt'
+          : 'conflicting_side_status',
+        retryable: false
+      });
+    }
+    const eligibleSideStatuses = outcome === 'completed'
+      ? (RECOVERABLE_FAILED_STATES.has(op.state)
+          ? ['pending', 'queued', 'enqueue_uncertain']
+          : ['pending', 'queued'])
+      : ['pending', 'queued', 'enqueue_uncertain'];
+    if (!eligibleSideStatuses.includes(sideInfo.status)) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'conflicting_side_status',
+        retryable: false
+      });
+    }
+
+    const isInFlightState =
+      op.state === expectedPreparingState || op.state === expectedQueuedState;
+    if (outcome === 'completed' && isInFlightState && otherCheck.inconsistent) {
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'other_side_receipt_inconsistent',
+        retryable: false
+      });
+    }
+
+    // 3. Build single-document atomic CAS filter + update (receipt + side + aggregate + commit).
+    const casFilter = withDispatchRevisionMatch(
+      withOperationGenerationMatch({
+        _id: tunnelObjectId,
+        org: orgId,
+        isActive: true,
+        'endpointReprovision.operationId': operationId,
+        'endpointReprovision.revision': dispatchRevision,
+        'endpointReprovision.action': action,
+        'endpointReprovision.state': op.state,
+        [`endpointReprovision.${side}.machineId`]: machineId,
+        [`endpointReprovision.${side}.status`]: sideInfo.status,
+        [`endpointReprovision.${side}.outcomeReceipt`]: null,
+        [`endpointReprovision.${otherSide}.status`]: otherStatus,
+        ...(outcome === 'completed' && isInFlightState && otherSatisfied
+          ? otherCheck.filterGuard
+          : {})
+      }, lifecycleGeneration),
+      dispatchRevision
+    );
+
+    const updateSet = {
+      lifecycleGeneration,
+      dispatchRevision,
+      'endpointReprovision.tunnelGeneration': lifecycleGeneration,
+      'endpointReprovision.revision': dispatchRevision,
+      'endpointReprovision.updatedAt': now,
+      [`endpointReprovision.${side}.updatedAt`]: now,
+      [`endpointReprovision.${side}.outcomeReceipt`]: incomingReceipt
+    };
+    if (jobIdStr != null) {
+      updateSet[`endpointReprovision.${side}.jobId`] = jobIdStr;
+    }
+
+    let didCommitNow = false;
+    if (outcome === 'completed') {
+      updateSet[`endpointReprovision.${side}.status`] = 'completed';
+      updateSet[`endpointReprovision.${side}.error`] = '';
+
+      if (isInFlightState && otherSatisfied) {
+        const committedUsePrivate = op.targetUsePrivateEndpoints === true;
+        Object.assign(updateSet, buildAdvancedOptionsUpdate(doc, committedUsePrivate));
+        updateSet.pendingTunnelModification = false;
+        updateSet.pendingTunnelModificationToken = null;
+        updateSet['endpointReprovision.state'] = expectedTerminalState;
+        updateSet['endpointReprovision.leaseExpiresAt'] = null;
+        updateSet['endpointReprovision.completedAt'] = now;
+        updateSet['endpointReprovision.lastError'] = '';
+        didCommitNow = true;
+      } else if (isInFlightState && otherFailed) {
+        updateSet.pendingTunnelModification = true;
+        updateSet['endpointReprovision.state'] = expectedFailedState;
+        updateSet['endpointReprovision.leaseExpiresAt'] = null;
+      }
+    } else {
+      const nextAggregateState = RECOVERABLE_FAILED_STATES.has(op.state)
+        ? op.state
+        : expectedFailedState;
+      updateSet.pendingTunnelModification = true;
+      updateSet['endpointReprovision.state'] = nextAggregateState;
+      updateSet['endpointReprovision.leaseExpiresAt'] = null;
+      updateSet['endpointReprovision.lastError'] = resolvedError;
+      updateSet[`endpointReprovision.${side}.status`] = 'failed';
+      updateSet[`endpointReprovision.${side}.error`] = resolvedError;
+    }
+
+    const updated = await Tunnels.findOneAndUpdate(
+      casFilter,
+      { $set: updateSet },
+      { new: true }
+    );
+    if (updated) {
+      if (didCommitNow) {
+        logger.info('Tunnel endpoint reprovision converged and committed', {
+          params: {
+            tunnelId,
+            orgId,
+            num: updated.num,
+            operationId,
+            tunnelGeneration: lifecycleGeneration,
+            revision: dispatchRevision,
+            state: expectedTerminalState,
+            usePrivateEndpoints: op.targetUsePrivateEndpoints === true
+          }
+        });
+      }
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.APPLIED, {
+        reason: null,
+        retryable: false,
+        tunnel: updated
+      });
+    }
+  }
+
   return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
-    reason: check.reason,
+    reason: 'tunnel_cas_contention',
     retryable: true,
     tunnel: null
   });
 }
 
 /**
- * Idempotent, token/revision/generation-scoped broker completion integration for
- * fenced tunnel outbox outcomes (`completed`, `failed`, `ambiguous`).
+ * Idempotent, receipt-backed single-document CAS completion reducer for fenced tunnel outbox
+ * outcomes (`completed`, `failed`, `ambiguous`).
  * Returns an explicit `{ status: 'applied' | 'already-converged' | 'rejected', ... }` contract.
- * Never persists secrets, never writes to Redis/Kue, and rejects non-reprovision actions.
+ * Never persists secrets, never writes to Redis/Kue, and rejects non-reprovision actions or
+ * non-terminal/mismatched outbox decisions.
  */
 async function handleFencedDispatchOutcome ({
   outcome,
@@ -1072,7 +1628,7 @@ async function handleFencedDispatchOutcome ({
       retryable: true
     });
   }
-  if (!['completed', 'failed', 'ambiguous'].includes(outcome)) {
+  if (!FENCED_TERMINAL_OUTCOMES.has(outcome)) {
     return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
       reason: 'unsupported_outcome',
       retryable: false
@@ -1153,94 +1709,41 @@ async function handleFencedDispatchOutcome ({
     });
   }
 
-  const scope = {
-    tunnelId,
-    orgId,
-    operationId: fence.opId,
-    tunnelGeneration,
-    revision: fence.revision,
-    action: fence.action,
-    side: fence.side,
-    machineId: fence.machineId,
-    outcome
-  };
-
-  if (outcome === 'completed') {
-    const completedDoc = await complete(jobId, {
-      tunnelId,
-      org: orgId,
-      operationId: fence.opId,
-      tunnelGeneration,
-      revision: fence.revision,
-      action: fence.action,
-      side: fence.side,
-      machineId: fence.machineId,
-      dispatchToken: dispatchToken || null,
-      outboxVerified: outboxVerified === true,
-      fencedOutbox: true,
-      throwOnError: true
-    });
-    if (!completedDoc || !completedDoc.endpointReprovision) {
-      return verifyTunnelConvergenceAfterCasMiss(scope);
-    }
-    const postState = completedDoc.endpointReprovision.state;
-    if (postState === 'queued' || postState === 'rollback_queued') {
-      const isRollback = postState === 'rollback_queued';
-      if (
-        isSideSatisfied(completedDoc.endpointReprovision.deviceA, isRollback) &&
-        isSideSatisfied(completedDoc.endpointReprovision.deviceB, isRollback)
-      ) {
-        return verifyTunnelConvergenceAfterCasMiss(scope);
+  if (!FENCED_TERMINAL_OUTCOMES.has(record.status) || record.status !== outcome) {
+    logger.warn(
+      'Rejected fenced tunnel completion due to non-terminal or mismatched outbox decision',
+      {
+        params: {
+          opId: fence.opId,
+          revision: fence.revision,
+          side: fence.side,
+          recordStatus: record.status || null,
+          outcome
+        }
       }
-    }
-    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.APPLIED, {
-      reason: null,
-      retryable: false,
-      tunnel: completedDoc
+    );
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'record_outcome_mismatch',
+      retryable: false
     });
   }
 
-  const sanitized = sanitizeCallbackErrorMessage(errorMessage);
-  let resolvedError;
-  if (outcome === 'ambiguous') {
-    if (sanitized) {
-      resolvedError = /ambiguous|sync barrier/i.test(sanitized)
-        ? sanitized
-        : `Ambiguous dispatch outcome (sync barrier required): ${sanitized}`;
-    } else {
-      resolvedError = requiresSyncBarrier
-        ? 'Ambiguous dispatch outcome; sync barrier required'
-        : 'Ambiguous dispatch outcome';
-    }
-  } else {
-    resolvedError = sanitized || 'Fenced device reprovision job failed';
-  }
+  const outboxRecordId = record._id != null ? toIdString(record._id) : null;
 
-  const failedDoc = await markSideFailed({
+  return reduceFencedTunnelOutcome({
     tunnelId,
     orgId,
     operationId: fence.opId,
-    tunnelGeneration,
-    requireMissingOpGen: false,
-    jobId,
-    side: fence.side,
-    status: 'failed',
-    errorMessage: resolvedError,
-    revision: fence.revision,
+    dispatchRevision: fence.revision,
+    lifecycleGeneration: tunnelGeneration,
     action: fence.action,
+    side: fence.side,
     machineId: fence.machineId,
-    fencedOutbox: true
-  });
-  if (!failedDoc || !failedDoc.endpointReprovision) {
-    return verifyTunnelConvergenceAfterCasMiss(scope);
-  }
-  if (IN_FLIGHT_STATES.has(failedDoc.endpointReprovision.state)) {
-    return verifyTunnelConvergenceAfterCasMiss(scope);
-  }
-  return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.APPLIED, {
-    reason: null,
-    retryable: false,
-    tunnel: failedDoc
+    outcome,
+    outboxRecordId,
+    jobId,
+    errorMessage,
+    requiresSyncBarrier
   });
 }
 
@@ -1440,57 +1943,8 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
         continue;
       }
 
-      if (sideInfo.status !== 'queued') {
-        if (
-          !outboxDoc.completionAppliedAt &&
-          ['completed', 'failed', 'ambiguous'].includes(outboxDoc.status) &&
-          typeof outboxStore.updateOne === 'function'
-        ) {
-          const convergence = inspectTunnelConvergenceForOutcome(tunnel, {
-            operationId: op.operationId,
-            tunnelGeneration,
-            revision: op.revision,
-            action: op.action,
-            side,
-            machineId: sideInfo.machineId,
-            outcome: outboxDoc.status
-          });
-          if (convergence.converged) {
-            try {
-              const appliedAt = new Date();
-              await outboxStore.updateOne(
-                {
-                  opId: outboxDoc.opId,
-                  machineId: outboxDoc.machineId,
-                  entityType: 'tunnel',
-                  entityId: tunnelId,
-                  revision: outboxDoc.revision,
-                  status: outboxDoc.status,
-                  completionAppliedAt: null
-                },
-                {
-                  $set: {
-                    completionAppliedAt: appliedAt,
-                    completionState: 'applied',
-                    completionClaimToken: null,
-                    completionLeaseExpiresAt: null,
-                    completionLastError: '',
-                    nextCompletionRetryAt: null,
-                    completionEscalatedAt: null,
-                    completionEscalationReason: '',
-                    updatedAt: appliedAt
-                  }
-                }
-              );
-            } catch {
-              // Best-effort completion marker; Tunnel state is already converged.
-            }
-          }
-        }
-        continue;
-      }
-
-      if (['completed', 'failed', 'ambiguous'].includes(outboxDoc.status)) {
+      if (FENCED_TERMINAL_OUTCOMES.has(outboxDoc.status)) {
+        // Always reduce through the exact same tunnel-document CAS reducer.
         const outcomeResult = await handleFencedDispatchOutcome({
           outcome: outboxDoc.status,
           fence: {
@@ -1510,7 +1964,15 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
           requiresSyncBarrier: outboxDoc.requiresSyncBarrier === true
         });
         if (isProvenCompletionProjection(outcomeResult)) {
-          if (!outboxDoc.completionAppliedAt && typeof outboxStore.updateOne === 'function') {
+          // Outbox acknowledgement token CAS is kept strictly separate from tunnel reduction:
+          // reconciliation does NOT hold a completionClaimToken, so it ONLY acknowledges
+          // unowned rows (completionClaimToken: null, completionLeaseExpiresAt: null) and
+          // NEVER clears an active outbox claim token owned by another worker.
+          if (
+            !outboxDoc.completionAppliedAt &&
+            !outboxDoc.completionClaimToken &&
+            typeof outboxStore.updateOne === 'function'
+          ) {
             try {
               const appliedAt = new Date();
               await outboxStore.updateOne(
@@ -1521,14 +1983,14 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
                   entityId: tunnelId,
                   revision: outboxDoc.revision,
                   status: outboxDoc.status,
-                  completionAppliedAt: null
+                  completionAppliedAt: null,
+                  completionClaimToken: null,
+                  completionLeaseExpiresAt: null
                 },
                 {
                   $set: {
                     completionAppliedAt: appliedAt,
                     completionState: 'applied',
-                    completionClaimToken: null,
-                    completionLeaseExpiresAt: null,
                     completionLastError: '',
                     nextCompletionRetryAt: null,
                     completionEscalatedAt: null,
@@ -1544,7 +2006,11 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
           if (outcomeResult.status === COMPLETION_PROJECTION_STATUSES.APPLIED) {
             changed = true;
           }
-        } else if (!outboxDoc.completionAppliedAt && typeof outboxStore.updateOne === 'function') {
+        } else if (
+          !outboxDoc.completionAppliedAt &&
+          !outboxDoc.completionClaimToken &&
+          typeof outboxStore.updateOne === 'function'
+        ) {
           try {
             const safeReason = sanitizeCallbackErrorMessage(
               (outcomeResult && outcomeResult.reason) || 'Reconcile completion rejected'
@@ -1557,7 +2023,9 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
                 entityId: tunnelId,
                 revision: outboxDoc.revision,
                 status: outboxDoc.status,
-                completionAppliedAt: null
+                completionAppliedAt: null,
+                completionClaimToken: null,
+                completionLeaseExpiresAt: null
               },
               {
                 $set: {
@@ -1570,7 +2038,7 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
             // Best-effort error recording; completionAppliedAt remains null for recovery.
           }
         }
-      } else if (outboxDoc.status === 'queued') {
+      } else if (sideInfo.status === 'queued' && outboxDoc.status === 'queued') {
         const activeJobId = outboxDoc.kueJobId || sideInfo.jobId;
         if (!activeJobId) continue;
         const summary = await readQueueJobSummary(activeJobId);
@@ -2377,56 +2845,61 @@ async function executeSideQueueSequenceInner ({
           };
         }
         if (opA.state !== preparingState || sideAFailed) {
-          if (sideAFailed && needB && opA.deviceB?.status === 'pending') {
-            const markedB = await Tunnels.findOneAndUpdate(
-              {
-                ...opBaseFilter,
-                'endpointReprovision.deviceB.status': 'pending'
-              },
-              {
-                $set: {
-                  'endpointReprovision.deviceB.status': 'not_queued',
-                  'endpointReprovision.deviceB.updatedAt': new Date(),
-                  'endpointReprovision.updatedAt': new Date()
-                }
-              },
-              { new: true }
-            );
-            if (markedB) docA = markedB;
-          }
-          if (sideAFailed && docA.endpointReprovision?.state === preparingState) {
-            const failedDocA = await Tunnels.findOneAndUpdate(
-              {
-                ...opBaseFilter,
-                'endpointReprovision.state': preparingState
-              },
-              {
-                $set: {
-                  'endpointReprovision.state': failedState,
-                  'endpointReprovision.leaseExpiresAt': null,
-                  'endpointReprovision.updatedAt': new Date()
-                }
-              },
-              { new: true }
-            );
-            if (failedDocA) docA = failedDocA;
-          }
-          return {
-            code: sideAFailed ? 502 : 409,
-            body: {
-              status: docA.endpointReprovision?.state || failedState,
-              reprovisioned: false,
-              rollbackRequired: true,
-              operationId,
-              ids: jobIds,
-              message: docA.endpointReprovision?.lastError ||
-                (sideAFailed
-                  ? 'Device A job failed before device B enqueue'
-                  : 'Preparing operation state changed before device B enqueue'),
-              tunnel: sanitizeTunnelSummary(docA),
-              endpointReprovision: sanitizeReprovisionState(docA.endpointReprovision)
+          if (!needB && !sideAFailed && TERMINAL_STATES.has(opA.state)) {
+            // Fast single-side rollback (deviceB not_required) already converged atomically!
+            // Fall through cleanly to finalizeQueuedState, which preserves terminal state.
+          } else {
+            if (sideAFailed && needB && opA.deviceB?.status === 'pending') {
+              const markedB = await Tunnels.findOneAndUpdate(
+                {
+                  ...opBaseFilter,
+                  'endpointReprovision.deviceB.status': 'pending'
+                },
+                {
+                  $set: {
+                    'endpointReprovision.deviceB.status': 'not_queued',
+                    'endpointReprovision.deviceB.updatedAt': new Date(),
+                    'endpointReprovision.updatedAt': new Date()
+                  }
+                },
+                { new: true }
+              );
+              if (markedB) docA = markedB;
             }
-          };
+            if (sideAFailed && docA.endpointReprovision?.state === preparingState) {
+              const failedDocA = await Tunnels.findOneAndUpdate(
+                {
+                  ...opBaseFilter,
+                  'endpointReprovision.state': preparingState
+                },
+                {
+                  $set: {
+                    'endpointReprovision.state': failedState,
+                    'endpointReprovision.leaseExpiresAt': null,
+                    'endpointReprovision.updatedAt': new Date()
+                  }
+                },
+                { new: true }
+              );
+              if (failedDocA) docA = failedDocA;
+            }
+            return {
+              code: sideAFailed ? 502 : 409,
+              body: {
+                status: docA.endpointReprovision?.state || failedState,
+                reprovisioned: false,
+                rollbackRequired: true,
+                operationId,
+                ids: jobIds,
+                message: docA.endpointReprovision?.lastError ||
+                  (sideAFailed
+                    ? 'Device A job failed before device B enqueue'
+                    : 'Preparing operation state changed before device B enqueue'),
+                tunnel: sanitizeTunnelSummary(docA),
+                endpointReprovision: sanitizeReprovisionState(docA.endpointReprovision)
+              }
+            };
+          }
         }
       }
     } catch (persistAErr) {
@@ -2972,14 +3445,16 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
         jobId: null,
         status: 'pending',
         error: '',
-        updatedAt: now
+        updatedAt: now,
+        outcomeReceipt: null
       },
       deviceB: {
         machineId: tunnel.deviceB.machineId,
         jobId: null,
         status: 'pending',
         error: '',
-        updatedAt: now
+        updatedAt: now,
+        outcomeReceipt: null
       }
     }
   };
@@ -3235,14 +3710,16 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
         jobId: null,
         status: needA ? 'pending' : 'not_required',
         error: '',
-        updatedAt: now
+        updatedAt: now,
+        outcomeReceipt: null
       },
       deviceB: {
         machineId: tunnel.deviceB.machineId,
         jobId: null,
         status: needB ? 'pending' : 'not_required',
         error: '',
-        updatedAt: now
+        updatedAt: now,
+        outcomeReceipt: null
       }
     }
   };
@@ -3382,6 +3859,8 @@ module.exports = {
   reconcileOperationFromQueue,
   finalizeQueuedState,
   tryCommitOperation,
+  buildFencedDeliveryId,
+  reduceFencedTunnelOutcome,
   handleFencedDispatchOutcome,
   complete,
   error,

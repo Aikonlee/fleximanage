@@ -390,6 +390,7 @@ function buildAuthoritativeTunnelDoc (overrides = {}) {
     isActive: true,
     isPending: false,
     lifecycleGeneration: 2,
+    dispatchRevision: 1,
     encryptionMethod: 'psk',
     tunnelKeys: { ...CANARY_PSKS },
     peer: null,
@@ -455,12 +456,25 @@ function buildAuthoritativeTunnelDoc (overrides = {}) {
     endpointReprovision: {
       operationId: 'op-reprov-1',
       tunnelGeneration: 2,
+      revision: 1,
       action: 'reprovision',
       state: 'queued',
       previousUsePrivateEndpoints: false,
       targetUsePrivateEndpoints: true,
-      deviceA: { machineId: machineA, status: 'queued', jobId: null, error: '' },
-      deviceB: { machineId: machineB, status: 'queued', jobId: null, error: '' }
+      deviceA: {
+        machineId: machineA,
+        status: 'queued',
+        jobId: null,
+        error: '',
+        outcomeReceipt: null
+      },
+      deviceB: {
+        machineId: machineB,
+        status: 'queued',
+        jobId: null,
+        error: '',
+        outcomeReceipt: null
+      }
     }
   };
 
@@ -619,22 +633,35 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
       kueJob.save.mockClear();
 
       // Dispatch through real broker.js -> preDispatchFence -> default tunnel hydrator
+      let findOneCountAtSend = null;
       let findOneAndUpdateCountAtSend = null;
       mockDeviceSendMessage.mockImplementationOnce(async () => {
+        findOneCountAtSend = findOneSpy.mock.calls.length;
         findOneAndUpdateCountAtSend = findOneAndUpdateSpy.mock.calls.length;
         return { ok: 1, message: 'applied' };
       });
       const res = await runWorkerJob(kueJob);
       expect(res.state).toBe('complete');
-      // 3 authoritative reads: initial load, after-builder revalidation, and pre-send socket fence
-      expect(findOneSpy).toHaveBeenCalledTimes(3);
-      // Hydrator NEVER mutates Tunnels before/during send; post-outbox completion updates
-      // endpointReprovision side status without touching tunnelKeys.
+      // 3 authoritative reads before send: initial load, after-builder revalidation,
+      // and pre-send socket fence; plus 1 post-outbox Step A completion reducer read.
+      expect(findOneCountAtSend).toBe(3);
+      expect(findOneSpy).toHaveBeenCalledTimes(4);
+      // Hydrator NEVER mutates Tunnels before/during send; post-outbox completion reducer
+      // atomically records side status + immutable outcomeReceipt without touching tunnelKeys.
       expect(findOneAndUpdateCountAtSend).toBe(0);
       expect(findOneAndUpdateSpy).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(findOneAndUpdateSpy.mock.calls[0][1])).not.toContain('tunnelKeys');
       expect(findOneAndUpdateSpy.mock.calls[0][1].$set['endpointReprovision.deviceA.status'])
         .toBe('completed');
+      expect(
+        findOneAndUpdateSpy.mock.calls[0][1].$set['endpointReprovision.deviceA.outcomeReceipt']
+      ).toMatchObject({
+        operationId: 'op-reprov-1',
+        dispatchRevision: 1,
+        lifecycleGeneration: 2,
+        side: 'deviceA',
+        outcome: 'completed'
+      });
 
       // Device received aggregated [remove-tunnel, add-tunnel] with exact authoritative PSKs
       // and private endpoint destination (192.168.50.20)
@@ -682,12 +709,25 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         endpointReprovision: {
           operationId: 'op-rollback-1',
           tunnelGeneration: 2,
+          revision: 1,
           action: 'rollback',
           state: 'rollback_queued',
           previousUsePrivateEndpoints: false,
           targetUsePrivateEndpoints: false,
-          deviceA: { machineId: machineA, status: 'queued', jobId: null, error: '' },
-          deviceB: { machineId: machineB, status: 'queued', jobId: null, error: '' }
+          deviceA: {
+            machineId: machineA,
+            status: 'queued',
+            jobId: null,
+            error: '',
+            outcomeReceipt: null
+          },
+          deviceB: {
+            machineId: machineB,
+            status: 'queued',
+            jobId: null,
+            error: '',
+            outcomeReceipt: null
+          }
         }
       });
       tunnelStore.set(tunnelId, rollbackDoc);
@@ -1337,15 +1377,25 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
 
         const res = await runWorkerJob(job);
         expect(res.state).toBe('failed');
-        // Never regenerates tunnelKeys; only projects post-outbox failed side status and state
+        // Never regenerates tunnelKeys; single-document CAS reducer projects side status,
+        // immutable outcomeReceipt, and aggregate failed state in ONE atomic findOneAndUpdate.
         for (const call of findOneAndUpdateSpy.mock.calls) {
           expect(JSON.stringify(call[1])).not.toContain('tunnelKeys');
         }
-        expect(findOneAndUpdateSpy).toHaveBeenCalledTimes(2);
+        expect(findOneAndUpdateSpy).toHaveBeenCalledTimes(1);
         expect(findOneAndUpdateSpy.mock.calls[0][1].$set['endpointReprovision.deviceA.status'])
           .toBe('failed');
-        expect(findOneAndUpdateSpy.mock.calls[1][1].$set['endpointReprovision.state'])
+        expect(findOneAndUpdateSpy.mock.calls[0][1].$set['endpointReprovision.state'])
           .toBe('failed');
+        expect(
+          findOneAndUpdateSpy.mock.calls[0][1].$set['endpointReprovision.deviceA.outcomeReceipt']
+        ).toMatchObject({
+          operationId: 'op-reprov-1',
+          dispatchRevision: 1,
+          lifecycleGeneration: 2,
+          side: 'deviceA',
+          outcome: 'failed'
+        });
         expect(mockDeviceSendMessage).not.toHaveBeenCalled();
 
         const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
@@ -1828,7 +1878,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
 
         const res = await runWorkerJob(job);
         expect(res.state).toBe('failed');
-        expect(readCount).toBe(3);
+        // 3 hydrator/pre-send reads (3rd throws before socket send) + 1 post-outbox reducer read
+        expect(readCount).toBe(4);
         expect(mockDeviceSendMessage).not.toHaveBeenCalled();
 
         const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
@@ -2009,7 +2060,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
 
         const res = await runWorkerJob(job);
         expect(res.state).toBe('failed');
-        expect(readCount).toBe(3);
+        // 3 hydrator/pre-send reads (3rd stalls past lease) + 1 post-outbox reducer read
+        expect(readCount).toBe(4);
         expect(mockDeviceSendMessage).not.toHaveBeenCalled();
 
         const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
@@ -2058,7 +2110,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
 
       const res = await runWorkerJob(job);
       expect(res.state).toBe('failed');
-      expect(readCount).toBe(3);
+      // 3 hydrator/pre-send reads (3rd detects PSK drift before send) + 1 post-outbox reducer read
+      expect(readCount).toBe(4);
       expect(mockDeviceSendMessage).not.toHaveBeenCalled();
 
       const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });

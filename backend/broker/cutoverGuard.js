@@ -290,6 +290,7 @@ const DEFAULT_WORKER_ID =
 
 const runtime = {
   cutoverStore: null,
+  markerStore: null,
   workerStore: null,
   configs: null,
   workerId: DEFAULT_WORKER_ID,
@@ -301,11 +302,16 @@ const runtime = {
 // Monotonic per-process high-water mark: once a process observes epoch >= 1 (draining/fenced_only),
 // flipping BROKER_CUTOVER_GUARD_ENABLED back OFF in-process can NEVER revert to legacy dispatch.
 const highWaterByScope = new Map();
-// Tracks whether this process has loaded durable cutover state and passed startup compatibility.
+const markerHighWaterByScope = new Map();
+// Tracks the most recent validated startup compatibility result per scope.
+// NEVER caches an absent/uninitialized record, and ensureStartupCompatibilityValidated()
+// always re-verifies durable cutover state + monotonic marker live rather than trusting
+// an indefinitely cached legacy verdict.
 const startupCompatibilityByScope = new Map();
 
 function configureRuntime ({
   cutoverStore = null,
+  markerStore = null,
   workerStore = null,
   configs = null,
   workerId = DEFAULT_WORKER_ID,
@@ -314,6 +320,7 @@ function configureRuntime ({
   guardVersion = CUTOVER_GUARD_VERSION
 } = {}) {
   runtime.cutoverStore = cutoverStore;
+  runtime.markerStore = markerStore;
   runtime.workerStore = workerStore;
   runtime.configs = configs;
   runtime.workerId = workerId || DEFAULT_WORKER_ID;
@@ -324,6 +331,7 @@ function configureRuntime ({
 
 function resetRuntime () {
   runtime.cutoverStore = null;
+  runtime.markerStore = null;
   runtime.workerStore = null;
   runtime.configs = null;
   runtime.workerId = DEFAULT_WORKER_ID;
@@ -331,6 +339,7 @@ function resetRuntime () {
   runtime.supportsCutoverGuard = true;
   runtime.guardVersion = CUTOVER_GUARD_VERSION;
   highWaterByScope.clear();
+  markerHighWaterByScope.clear();
   startupCompatibilityByScope.clear();
 }
 
@@ -344,6 +353,12 @@ function getCutoverStore (override = null) {
   if (override) return override;
   if (runtime.cutoverStore) return runtime.cutoverStore;
   return require('../models/dispatchCutoverState').DispatchCutoverState;
+}
+
+function getMarkerStore (override = null) {
+  if (override) return override;
+  if (runtime.markerStore) return runtime.markerStore;
+  return require('../models/dispatchCutoverState').DispatchCutoverMarker;
 }
 
 function getWorkerStore (override = null) {
@@ -568,10 +583,297 @@ function validateCutoverRecord (doc, scope = SCOPED_REPROVISION_SCOPE, {
   };
 }
 
+function validateMarkerRecord (doc, scope = SCOPED_REPROVISION_SCOPE, {
+  updateHighWater = true
+} = {}) {
+  assertValidScope(scope);
+  if (!doc || typeof doc !== 'object') {
+    throw new CutoverAdmissionError(
+      `Durable monotonic cutover marker for "${scope}" is invalid; failing closed`,
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  if (doc.scope !== scope) {
+    throw new CutoverAdmissionError(
+      `Durable monotonic cutover marker scope mismatch: expected "${scope}", found "${doc.scope}"`,
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  if (!Object.prototype.hasOwnProperty.call(CUTOVER_MODE_RANK, doc.highestMode)) {
+    throw new CutoverAdmissionError(
+      `Durable monotonic cutover marker has unknown highestMode "${doc.highestMode}"; ` +
+      'failing closed',
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  if (!Number.isInteger(doc.highestEpoch) || doc.highestEpoch < 0) {
+    throw new CutoverAdmissionError(
+      `Durable monotonic cutover marker has invalid highestEpoch "${doc.highestEpoch}"; ` +
+      'failing closed',
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  const expectedRank = CUTOVER_MODE_RANK[doc.highestMode];
+  if (doc.highestRank !== expectedRank) {
+    throw new CutoverAdmissionError(
+      `Durable monotonic cutover marker highestRank (${doc.highestRank}) does not match ` +
+      `highestMode "${doc.highestMode}" (expected ${expectedRank}); failing closed`,
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  if (doc.baselineInitialized !== true) {
+    throw new CutoverAdmissionError(
+      `Durable monotonic cutover marker for "${scope}" must have baselineInitialized=true`,
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  if (doc.highestMode === CUTOVER_MODES.LEGACY && doc.highestEpoch !== 0) {
+    throw new CutoverAdmissionError(
+      `Durable cutover marker mode "legacy" requires highestEpoch=0, found ${doc.highestEpoch}`,
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  if (doc.highestMode === CUTOVER_MODES.DRAINING && doc.highestEpoch < 1) {
+    throw new CutoverAdmissionError(
+      `Durable cutover marker mode "draining" requires highestEpoch>=1, found ${doc.highestEpoch}`,
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+  if (doc.highestMode === CUTOVER_MODES.FENCED_ONLY && doc.highestEpoch < 2) {
+    throw new CutoverAdmissionError(
+      'Durable cutover marker mode "fenced_only" requires highestEpoch>=2, ' +
+      `found ${doc.highestEpoch}`,
+      { code: 'CUTOVER_MARKER_INVALID', status: 503 }
+    );
+  }
+
+  const prevMarker = markerHighWaterByScope.get(scope);
+  if (prevMarker && (doc.highestEpoch < prevMarker.epoch || doc.highestRank < prevMarker.rank)) {
+    throw new CutoverAdmissionError(
+      `Monotonic cutover violation for "${scope}": durable marker ` +
+      `(${doc.highestMode}, epoch=${doc.highestEpoch}) regressed below observed marker ` +
+      `(${prevMarker.mode}, epoch=${prevMarker.epoch})`,
+      {
+        code: 'CUTOVER_MONOTONICITY_VIOLATION',
+        status: 503,
+        cutoverMode: prevMarker.mode,
+        cutoverEpoch: prevMarker.epoch
+      }
+    );
+  }
+
+  if (updateHighWater) {
+    if (!prevMarker || doc.highestEpoch > prevMarker.epoch || doc.highestRank > prevMarker.rank) {
+      markerHighWaterByScope.set(scope, {
+        mode: doc.highestMode,
+        epoch: doc.highestEpoch,
+        rank: doc.highestRank
+      });
+    }
+    const prev = highWaterByScope.get(scope);
+    if (!prev || doc.highestEpoch > prev.epoch || doc.highestRank > prev.rank) {
+      highWaterByScope.set(scope, {
+        mode: doc.highestMode,
+        epoch: doc.highestEpoch,
+        rank: doc.highestRank
+      });
+    }
+  }
+
+  return {
+    scope: doc.scope,
+    highestMode: doc.highestMode,
+    highestEpoch: doc.highestEpoch,
+    highestRank: doc.highestRank,
+    baselineInitialized: true
+  };
+}
+
+async function readCutoverMarker ({
+  markerStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  updateHighWater = true
+} = {}) {
+  assertValidScope(scope);
+  const store = getMarkerStore(markerStore);
+  if (!store || typeof store.findOne !== 'function') {
+    throw new CutoverAdmissionError('Durable cutover marker store with findOne() is required', {
+      code: 'CUTOVER_MARKER_STORE_UNAVAILABLE',
+      status: 503
+    });
+  }
+
+  let doc;
+  try {
+    doc = await store.findOne({ scope });
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : err;
+    throw new CutoverAdmissionError(
+      `Failed to read durable monotonic cutover marker for "${scope}": ${errMsg}`,
+      { code: 'CUTOVER_MARKER_READ_ERROR', status: 503 }
+    );
+  }
+
+  if (!doc) return null;
+  return validateMarkerRecord(doc, scope, { updateHighWater });
+}
+
+async function advanceDurableMarker ({
+  markerStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  mode,
+  epoch,
+  updatedBy = '',
+  reason = '',
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  const rank = CUTOVER_MODE_RANK[mode];
+  const store = getMarkerStore(markerStore);
+  if (!store || typeof store.findOne !== 'function') {
+    throw new CutoverTransitionError('Durable cutover marker store is required', {
+      code: 'CUTOVER_MARKER_STORE_UNAVAILABLE',
+      status: 503
+    });
+  }
+
+  const existing = await readCutoverMarker({ markerStore: store, scope, updateHighWater: true });
+  if (existing) {
+    if (existing.highestEpoch > epoch || existing.highestRank > rank) {
+      throw new CutoverTransitionError(
+        `Refusing non-monotonic cutover marker update for "${scope}": durable marker is already ` +
+        `${existing.highestMode} (epoch=${existing.highestEpoch}), cannot regress to ` +
+        `${mode} (epoch=${epoch})`,
+        { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+      );
+    }
+    if (existing.highestEpoch === epoch && existing.highestRank === rank) {
+      return existing;
+    }
+    if (typeof store.findOneAndUpdate !== 'function') {
+      throw new CutoverTransitionError(
+        'Durable cutover marker store with findOneAndUpdate() is required',
+        { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE', status: 503 }
+      );
+    }
+    const updated = await store.findOneAndUpdate(
+      { scope, highestEpoch: { $lte: epoch }, highestRank: { $lte: rank } },
+      {
+        $set: {
+          highestMode: mode,
+          highestEpoch: epoch,
+          highestRank: rank,
+          baselineInitialized: true,
+          lastAdvancedAt: epoch > 0 ? now : null,
+          updatedBy,
+          lastTransitionReason: reason,
+          updatedAt: now
+        }
+      },
+      { new: true }
+    );
+    if (!updated) {
+      const latest = await readCutoverMarker({ markerStore: store, scope, updateHighWater: true });
+      if (!latest) {
+        throw new CutoverTransitionError(
+          `Durable monotonic cutover marker for "${scope}" disappeared during transition`,
+          { code: 'CUTOVER_MARKER_MISSING', status: 503 }
+        );
+      }
+      if (latest.highestEpoch > epoch || latest.highestRank > rank) {
+        throw new CutoverTransitionError(
+          `Monotonic cutover marker conflict for "${scope}": durable marker advanced to ` +
+          `${latest.highestMode} (epoch=${latest.highestEpoch})`,
+          { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+        );
+      }
+      return latest;
+    }
+    return validateMarkerRecord(updated, scope, { updateHighWater: true });
+  }
+
+  const markerDoc = {
+    scope,
+    highestMode: mode,
+    highestEpoch: epoch,
+    highestRank: rank,
+    baselineInitialized: true,
+    baselineInitializedAt: now,
+    lastAdvancedAt: epoch > 0 ? now : null,
+    updatedBy,
+    lastTransitionReason: reason,
+    updatedAt: now
+  };
+  try {
+    if (typeof store.create === 'function') {
+      const created = await store.create(markerDoc);
+      return validateMarkerRecord(created, scope, { updateHighWater: true });
+    }
+    if (typeof store.findOneAndUpdate === 'function') {
+      const created = await store.findOneAndUpdate(
+        { scope },
+        { $setOnInsert: markerDoc },
+        { upsert: true, new: true }
+      );
+      return validateMarkerRecord(created, scope, { updateHighWater: true });
+    }
+    throw new CutoverTransitionError(
+      'Durable cutover marker store requires create() or findOneAndUpdate()',
+      { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE', status: 503 }
+    );
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const concurrent = await readCutoverMarker({
+        markerStore: store,
+        scope,
+        updateHighWater: true
+      });
+      if (concurrent) {
+        if (concurrent.highestEpoch > epoch || concurrent.highestRank > rank) {
+          throw new CutoverTransitionError(
+            `Refusing non-monotonic marker init for "${scope}": durable marker is already ` +
+            `${concurrent.highestMode} (epoch=${concurrent.highestEpoch})`,
+            { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+          );
+        }
+        if (concurrent.highestEpoch < epoch || concurrent.highestRank < rank) {
+          return advanceDurableMarker({
+            markerStore: store,
+            scope,
+            mode,
+            epoch,
+            updatedBy,
+            reason,
+            now
+          });
+        }
+        return concurrent;
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Reads durable cutover state and cross-checks it against the independent durable monotonic
+ * marker (`DispatchCutoverMarker`) and worker registry.
+ *
+ * SAFE PRE-CUTOVER BASELINE PROTOCOL (FAIL CLOSED ON MISSING RECORD):
+ * - NEVER treats a missing `DispatchCutoverState` record as proof of a pristine legacy
+ *   deployment, because deletion or partial backup restore of an advanced `draining` /
+ *   `fenced_only` deployment also produces a missing record.
+ * - Existing legacy deployments MUST establish an explicit durable baseline via
+ *   `initializeCutoverState` (`mode: 'legacy', epoch: 0` + `DispatchCutoverMarker`
+ *   `highestEpoch: 0, baselineInitialized: true`) before running guard-aware binaries.
+ * - Cross-checking against `DispatchCutoverMarker` detects deletion of `DispatchCutoverState`
+ *   alone, deletion of `DispatchCutoverMarker` alone, and partial restore/downgrade of
+ *   `DispatchCutoverState` back to `legacy (epoch 0)` after cutover has advanced.
+ */
 async function readCutoverState ({
   cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
   scope = SCOPED_REPROVISION_SCOPE,
-  allowMissing = false,
   updateHighWater = true
 } = {}) {
   assertValidScope(scope);
@@ -583,19 +885,37 @@ async function readCutoverState ({
     });
   }
 
-  let doc;
-  try {
-    doc = await store.findOne({ scope });
-  } catch (err) {
+  const statePromise = Promise.resolve().then(() => store.findOne({ scope })).catch((err) => {
     const errMsg = err && err.message ? err.message : err;
     throw new CutoverAdmissionError(
       `Failed to read durable cutover state for "${scope}": ${errMsg}`,
       { code: 'CUTOVER_STATE_READ_ERROR', status: 503 }
     );
-  }
+  });
+  const markerPromise = readCutoverMarker({ markerStore, scope, updateHighWater: false });
+  const [doc, marker] = await Promise.all([statePromise, markerPromise]);
 
   if (!doc) {
     const prev = highWaterByScope.get(scope);
+    if (marker && (marker.highestEpoch > 0 || marker.highestRank > 0)) {
+      if (!prev || marker.highestEpoch > prev.epoch || marker.highestRank > prev.rank) {
+        highWaterByScope.set(scope, {
+          mode: marker.highestMode,
+          epoch: marker.highestEpoch,
+          rank: marker.highestRank
+        });
+      }
+      throw new CutoverAdmissionError(
+        `Durable cutover state for "${scope}" is missing after durable monotonic marker ` +
+        `advanced to ${marker.highestMode} (epoch=${marker.highestEpoch}); failing closed`,
+        {
+          code: 'CUTOVER_STATE_MISSING_AFTER_ADVANCE',
+          status: 503,
+          cutoverMode: marker.highestMode,
+          cutoverEpoch: marker.highestEpoch
+        }
+      );
+    }
     if (prev && (prev.epoch > 0 || prev.rank > 0)) {
       throw new CutoverAdmissionError(
         `Durable cutover state for "${scope}" disappeared after advancing to ` +
@@ -608,14 +928,107 @@ async function readCutoverState ({
         }
       );
     }
-    if (allowMissing) return null;
+    if (marker) {
+      throw new CutoverAdmissionError(
+        `Durable cutover state for "${scope}" is missing after baseline initialization ` +
+        '(durable monotonic marker exists); refusing to assume legacy state after possible ' +
+        'deletion or partial restore',
+        { code: 'CUTOVER_STATE_MISSING_AFTER_INIT', status: 503 }
+      );
+    }
+
+    const wStore = getWorkerStore(workerStore);
+    let workers;
+    try {
+      workers = await queryWorkers(wStore, { scope });
+    } catch (err) {
+      throw new CutoverAdmissionError(
+        'Failed to read worker capability registry while checking missing cutover baseline: ' +
+        `${err && err.message ? err.message : err}`,
+        { code: 'WORKER_REGISTRY_READ_ERROR', status: 503 }
+      );
+    }
+    if (Array.isArray(workers) && workers.length > 0) {
+      throw new CutoverAdmissionError(
+        `Durable cutover state for "${scope}" is missing while ${workers.length} ` +
+        'DispatchWorkerCapability record(s) exist; failing closed rather than guessing legacy',
+        { code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS', status: 503 }
+      );
+    }
+
     throw new CutoverAdmissionError(
-      `Durable cutover state for "${scope}" is not initialized; failing closed`,
-      { code: 'CUTOVER_STATE_NOT_INITIALIZED', status: 503 }
+      `Durable cutover baseline for "${scope}" is not initialized (missing/uninitialized); ` +
+      'refusing to assume pristine legacy state because deletion or partial backup restore ' +
+      'cannot be distinguished from an uninitialized database. Run explicit baseline ' +
+      'initialization (initializeCutoverState) first',
+      { code: 'CUTOVER_BASELINE_UNINITIALIZED', status: 503 }
     );
   }
 
-  return validateCutoverRecord(doc, scope, { updateHighWater });
+  const validated = validateCutoverRecord(doc, scope, { updateHighWater: false });
+
+  if (!marker) {
+    throw new CutoverAdmissionError(
+      `Durable monotonic cutover marker for "${scope}" is missing while DispatchCutoverState ` +
+      `is ${validated.mode} (epoch=${validated.epoch}); failing closed`,
+      {
+        code: 'CUTOVER_MARKER_MISSING',
+        status: 503,
+        cutoverMode: validated.mode,
+        cutoverEpoch: validated.epoch
+      }
+    );
+  }
+
+  if (validated.epoch < marker.highestEpoch || validated.rank < marker.highestRank) {
+    const prev = highWaterByScope.get(scope);
+    if (!prev || marker.highestEpoch > prev.epoch || marker.highestRank > prev.rank) {
+      highWaterByScope.set(scope, {
+        mode: marker.highestMode,
+        epoch: marker.highestEpoch,
+        rank: marker.highestRank
+      });
+    }
+    throw new CutoverAdmissionError(
+      `Monotonic cutover marker violation for "${scope}": DispatchCutoverState ` +
+      `(${validated.mode}, epoch=${validated.epoch}) regressed below durable marker ` +
+      `(${marker.highestMode}, epoch=${marker.highestEpoch}); failing closed`,
+      {
+        code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION',
+        status: 503,
+        cutoverMode: marker.highestMode,
+        cutoverEpoch: marker.highestEpoch
+      }
+    );
+  }
+
+  if (updateHighWater) {
+    const prevMarker = markerHighWaterByScope.get(scope);
+    if (
+      !prevMarker ||
+      marker.highestEpoch > prevMarker.epoch ||
+      marker.highestRank > prevMarker.rank
+    ) {
+      markerHighWaterByScope.set(scope, {
+        mode: marker.highestMode,
+        epoch: marker.highestEpoch,
+        rank: marker.highestRank
+      });
+    }
+    const prev = highWaterByScope.get(scope);
+    if (!prev || validated.epoch > prev.epoch || validated.rank > prev.rank) {
+      highWaterByScope.set(scope, {
+        mode: validated.mode,
+        epoch: validated.epoch,
+        rank: validated.rank
+      });
+    }
+  }
+
+  return {
+    ...validated,
+    marker
+  };
 }
 
 async function queryWorkers (workerStore, filter) {
@@ -785,6 +1198,8 @@ async function assertAllWorkersSupportGuard ({
 
 async function initializeCutoverState ({
   cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
   scope = SCOPED_REPROVISION_SCOPE,
   minGuardVersion = CUTOVER_GUARD_VERSION,
   updatedBy = '',
@@ -802,9 +1217,65 @@ async function initializeCutoverState ({
   }
 
   const store = getCutoverStore(cutoverStore);
+  const mStore = getMarkerStore(markerStore);
+  const existingMarker = await readCutoverMarker({
+    markerStore: mStore,
+    scope,
+    updateHighWater: true
+  });
+  if (existingMarker && (existingMarker.highestEpoch > 0 || existingMarker.highestRank > 0)) {
+    throw new CutoverTransitionError(
+      `Refusing to initialize legacy baseline for "${scope}": durable monotonic marker has ` +
+      `already advanced to ${existingMarker.highestMode} (epoch=${existingMarker.highestEpoch})`,
+      { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+    );
+  }
+
   const existing = await store.findOne({ scope });
   if (existing) {
-    return validateCutoverRecord(existing, scope);
+    const validated = validateCutoverRecord(existing, scope);
+    if (
+      existingMarker &&
+      (validated.epoch < existingMarker.highestEpoch ||
+        validated.rank < existingMarker.highestRank)
+    ) {
+      throw new CutoverTransitionError(
+        `Refusing baseline initialization for "${scope}": existing DispatchCutoverState ` +
+        `(${validated.mode}, epoch=${validated.epoch}) regressed below durable marker ` +
+        `(${existingMarker.highestMode}, epoch=${existingMarker.highestEpoch})`,
+        { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+      );
+    }
+    if (!existingMarker) {
+      await advanceDurableMarker({
+        markerStore: mStore,
+        scope,
+        mode: validated.mode,
+        epoch: validated.epoch,
+        updatedBy: actor,
+        reason: safeReason,
+        now
+      });
+    }
+    return validated;
+  }
+
+  if (existingMarker) {
+    throw new CutoverTransitionError(
+      `Refusing silent baseline recreation for "${scope}": durable monotonic marker already ` +
+      'exists while DispatchCutoverState is missing (possible deletion or partial restore)',
+      { code: 'CUTOVER_STATE_MISSING_AFTER_INIT', status: 409 }
+    );
+  }
+
+  const wStore = getWorkerStore(workerStore);
+  const existingWorkers = await queryWorkers(wStore, { scope });
+  if (Array.isArray(existingWorkers) && existingWorkers.length > 0) {
+    throw new CutoverTransitionError(
+      `Refusing baseline initialization for "${scope}": ${existingWorkers.length} ` +
+      'DispatchWorkerCapability record(s) already exist while DispatchCutoverState is missing',
+      { code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS', status: 409 }
+    );
   }
 
   try {
@@ -834,11 +1305,33 @@ async function initializeCutoverState ({
       createdAt: now,
       updatedAt: now
     });
-    return validateCutoverRecord(created, scope);
+    const validated = validateCutoverRecord(created, scope);
+    await advanceDurableMarker({
+      markerStore: mStore,
+      scope,
+      mode: CUTOVER_MODES.LEGACY,
+      epoch: 0,
+      updatedBy: actor,
+      reason: safeReason,
+      now
+    });
+    return validated;
   } catch (err) {
     if (err && err.code === 11000) {
       const concurrent = await store.findOne({ scope });
-      if (concurrent) return validateCutoverRecord(concurrent, scope);
+      if (concurrent) {
+        const validated = validateCutoverRecord(concurrent, scope);
+        await advanceDurableMarker({
+          markerStore: mStore,
+          scope,
+          mode: validated.mode,
+          epoch: validated.epoch,
+          updatedBy: actor,
+          reason: safeReason,
+          now
+        });
+        return validated;
+      }
     }
     throw err;
   }
@@ -846,6 +1339,7 @@ async function initializeCutoverState ({
 
 async function transitionToDraining ({
   cutoverStore = null,
+  markerStore = null,
   scope = SCOPED_REPROVISION_SCOPE,
   expectedEpoch = 0,
   updatedBy = '',
@@ -863,11 +1357,29 @@ async function transitionToDraining ({
   const safeReason = assertSafeOperatorString(reason, 'reason', 256);
 
   const store = getCutoverStore(cutoverStore);
+  const mStore = getMarkerStore(markerStore);
   if (!store || typeof store.findOneAndUpdate !== 'function') {
     throw new CutoverTransitionError('Durable cutover store with findOneAndUpdate() is required', {
       code: 'CUTOVER_STORE_UNAVAILABLE',
       status: 503
     });
+  }
+
+  const existingMarker = await readCutoverMarker({
+    markerStore: mStore,
+    scope,
+    updateHighWater: true
+  });
+  if (
+    existingMarker &&
+    (existingMarker.highestEpoch > expectedEpoch ||
+      existingMarker.highestRank > CUTOVER_MODE_RANK.legacy)
+  ) {
+    throw new CutoverTransitionError(
+      `Monotonic transition to draining rejected for "${scope}": durable monotonic marker is ` +
+      `already ${existingMarker.highestMode} (epoch=${existingMarker.highestEpoch})`,
+      { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+    );
   }
 
   const nextEpoch = expectedEpoch + 1;
@@ -901,7 +1413,17 @@ async function transitionToDraining ({
     );
   }
 
-  return validateCutoverRecord(updated, scope);
+  const validated = validateCutoverRecord(updated, scope);
+  await advanceDurableMarker({
+    markerStore: mStore,
+    scope,
+    mode: CUTOVER_MODES.DRAINING,
+    epoch: nextEpoch,
+    updatedBy: actor,
+    reason: safeReason,
+    now
+  });
+  return validated;
 }
 
 /**
@@ -925,6 +1447,7 @@ async function transitionToDraining ({
  */
 async function transitionToFencedOnly ({
   cutoverStore = null,
+  markerStore = null,
   workerStore = null,
   scope = SCOPED_REPROVISION_SCOPE,
   expectedEpoch,
@@ -1021,7 +1544,13 @@ async function transitionToFencedOnly ({
     : '';
 
   const store = getCutoverStore(cutoverStore);
-  const current = await readCutoverState({ cutoverStore: store, scope });
+  const mStore = getMarkerStore(markerStore);
+  const current = await readCutoverState({
+    cutoverStore: store,
+    markerStore: mStore,
+    workerStore,
+    scope
+  });
   if (current.mode !== CUTOVER_MODES.DRAINING || current.epoch !== expectedEpoch) {
     throw new CutoverTransitionError(
       `Transition to fenced_only requires durable state draining (epoch=${expectedEpoch}), ` +
@@ -1076,7 +1605,17 @@ async function transitionToFencedOnly ({
     );
   }
 
-  return validateCutoverRecord(updated, scope);
+  const validated = validateCutoverRecord(updated, scope);
+  await advanceDurableMarker({
+    markerStore: mStore,
+    scope,
+    mode: CUTOVER_MODES.FENCED_ONLY,
+    epoch: nextEpoch,
+    updatedBy: actor,
+    reason: safeReason,
+    now
+  });
+  return validated;
 }
 
 async function registerWorkerCapability ({
@@ -1139,6 +1678,7 @@ async function registerWorkerCapability ({
 
 async function validateStartupCompatibility ({
   cutoverStore = null,
+  markerStore = null,
   workerStore = null,
   configs = null,
   scope = SCOPED_REPROVISION_SCOPE,
@@ -1160,8 +1700,9 @@ async function validateStartupCompatibility ({
     try {
       existing = await readCutoverState({
         cutoverStore,
+        markerStore,
+        workerStore,
         scope,
-        allowMissing: true,
         updateHighWater: true
       });
     } catch (err) {
@@ -1171,7 +1712,7 @@ async function validateStartupCompatibility ({
         details: { scope, guardEnabled: false }
       });
     }
-    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+    if (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0) {
       startupCompatibilityByScope.delete(scope);
       throw new CutoverCompatibilityError(
         `Refusing startup for "${scope}": durable cutover state is already ` +
@@ -1185,8 +1726,9 @@ async function validateStartupCompatibility ({
     const result = {
       compatible: true,
       guardActive: false,
-      mode: existing ? existing.mode : CUTOVER_MODES.LEGACY,
-      epoch: existing ? existing.epoch : 0
+      mode: existing.mode,
+      epoch: existing.epoch,
+      baselineInitialized: true
     };
     startupCompatibilityByScope.set(scope, { ...result, validated: true });
     return result;
@@ -1194,7 +1736,13 @@ async function validateStartupCompatibility ({
 
   let state;
   try {
-    state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+    state = await readCutoverState({
+      cutoverStore,
+      markerStore,
+      workerStore,
+      scope,
+      updateHighWater: true
+    });
   } catch (err) {
     startupCompatibilityByScope.delete(scope);
     throw new CutoverCompatibilityError(err.message, {
@@ -1280,6 +1828,7 @@ async function validateStartupCompatibility ({
 
 async function ensureStartupCompatibilityValidated ({
   cutoverStore = null,
+  markerStore = null,
   workerStore = null,
   configs = null,
   scope = SCOPED_REPROVISION_SCOPE,
@@ -1288,23 +1837,26 @@ async function ensureStartupCompatibilityValidated ({
 } = {}) {
   assertValidScope(scope);
   const cfg = resolveConfigs(configs);
-  if (!startupCompatibilityByScope.has(scope) || isCutoverGuardEngaged(cfg, scope)) {
-    return validateStartupCompatibility({
-      cutoverStore,
-      workerStore,
-      configs: cfg,
-      scope,
-      localWorker,
-      expectedWorkerIds
-    });
-  }
-  return { ...startupCompatibilityByScope.get(scope) };
+  // Always re-read durable cutover state + monotonic marker rather than trusting an
+  // indefinitely cached startup decision that could mask post-startup deletion, restore,
+  // or cutover advance.
+  return validateStartupCompatibility({
+    cutoverStore,
+    markerStore,
+    workerStore,
+    configs: cfg,
+    scope,
+    localWorker,
+    expectedWorkerIds
+  });
 }
 
 async function assertProducerAdmission ({
   mode = 'legacy',
   configs = null,
   cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
   scope = SCOPED_REPROVISION_SCOPE
 } = {}) {
   assertValidScope(scope);
@@ -1315,11 +1867,12 @@ async function assertProducerAdmission ({
   if (!engaged) {
     const existing = await readCutoverState({
       cutoverStore,
+      markerStore,
+      workerStore,
       scope,
-      allowMissing: true,
       updateHighWater: true
     });
-    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+    if (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0) {
       throw new CutoverAdmissionError(
         `Producer (${mode}) for "${scope}" blocked: durable cutover state already advanced to ` +
         `${existing.mode} (epoch=${existing.epoch}), but brokerCutoverGuardEnabled is false`,
@@ -1335,12 +1888,12 @@ async function assertProducerAdmission ({
     return {
       allowed: true,
       guardActive: false,
-      cutoverMode: existing ? existing.mode : null,
-      epoch: existing ? existing.epoch : null
+      cutoverMode: existing.mode,
+      epoch: existing.epoch
     };
   }
 
-  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  const state = await readCutoverState({ cutoverStore, markerStore, workerStore, scope });
 
   if (mode === 'legacy') {
     if (state.mode !== CUTOVER_MODES.LEGACY || state.epoch !== 0) {
@@ -1411,6 +1964,8 @@ async function assertProducerAdmission ({
 async function assertLegacyProducerPreEnqueue ({
   configs = null,
   cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
   expectedEpoch = null,
   scope = SCOPED_REPROVISION_SCOPE,
   tunnelId = null,
@@ -1424,11 +1979,12 @@ async function assertLegacyProducerPreEnqueue ({
   if (!engaged) {
     const existing = await readCutoverState({
       cutoverStore,
+      markerStore,
+      workerStore,
       scope,
-      allowMissing: true,
       updateHighWater: true
     });
-    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+    if (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0) {
       throw new CutoverAdmissionError(
         `Legacy ${scope} queue save blocked by monotonic cutover barrier ` +
         `(mode=${existing.mode}, epoch=${existing.epoch}, tunnelId=${tunnelId || 'n/a'}, ` +
@@ -1445,12 +2001,12 @@ async function assertLegacyProducerPreEnqueue ({
     return {
       allowed: true,
       guardActive: false,
-      cutoverMode: existing ? existing.mode : null,
-      epoch: existing ? existing.epoch : null
+      cutoverMode: existing.mode,
+      epoch: existing.epoch
     };
   }
 
-  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  const state = await readCutoverState({ cutoverStore, markerStore, workerStore, scope });
   if (
     state.mode !== CUTOVER_MODES.LEGACY ||
     state.epoch !== 0 ||
@@ -1475,6 +2031,8 @@ async function assertLegacyProducerPreEnqueue ({
 async function assertLegacyConsumerAdmission ({
   configs = null,
   cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
   job = null,
   phase = 'pre_dispatch',
   taskIndex = 0,
@@ -1489,11 +2047,12 @@ async function assertLegacyConsumerAdmission ({
   if (!engaged) {
     const existing = await readCutoverState({
       cutoverStore,
+      markerStore,
+      workerStore,
       scope,
-      allowMissing: true,
       updateHighWater: true
     });
-    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+    if (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0) {
       const jobId = job && job.id != null ? String(job.id) : 'n/a';
       throw new CutoverAdmissionError(
         `Legacy ${scope} broker dispatch blocked by monotonic cutover barrier ` +
@@ -1512,12 +2071,12 @@ async function assertLegacyConsumerAdmission ({
     return {
       allowed: true,
       guardActive: false,
-      cutoverMode: existing ? existing.mode : CUTOVER_MODES.LEGACY,
-      epoch: existing ? existing.epoch : 0
+      cutoverMode: existing.mode,
+      epoch: existing.epoch
     };
   }
 
-  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  const state = await readCutoverState({ cutoverStore, markerStore, workerStore, scope });
   if (
     state.mode !== CUTOVER_MODES.LEGACY ||
     state.epoch !== 0 ||
@@ -1545,6 +2104,8 @@ async function assertLegacyConsumerAdmission ({
 async function assertFencedConsumerAdmission ({
   configs = null,
   cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
   fence = null,
   phase = 'pre_dispatch',
   taskIndex = 0,
@@ -1562,11 +2123,12 @@ async function assertFencedConsumerAdmission ({
   if (!engaged) {
     const existing = await readCutoverState({
       cutoverStore,
+      markerStore,
+      workerStore,
       scope,
-      allowMissing: true,
       updateHighWater: true
     });
-    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+    if (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0) {
       throw new CutoverAdmissionError(
         `Fenced ${scope} broker dispatch blocked: durable cutover state already advanced to ` +
         `${existing.mode} (epoch=${existing.epoch}), but brokerCutoverGuardEnabled is false`,
@@ -1583,12 +2145,12 @@ async function assertFencedConsumerAdmission ({
     return {
       allowed: true,
       guardActive: false,
-      cutoverMode: existing ? existing.mode : null,
-      epoch: existing ? existing.epoch : null
+      cutoverMode: existing.mode,
+      epoch: existing.epoch
     };
   }
 
-  const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  const state = await readCutoverState({ cutoverStore, markerStore, workerStore, scope });
   if (!guardFlagOn) {
     throw new CutoverAdmissionError(
       `Fenced ${scope} broker dispatch blocked: brokerCutoverGuardEnabled reversed OFF ` +
@@ -1646,6 +2208,7 @@ module.exports = {
   configureRuntime,
   resetRuntime,
   getCutoverStore,
+  getMarkerStore,
   getWorkerStore,
   isCutoverGuardFlagEnabled,
   isFencedOutboxFlagsEnabled,
@@ -1656,6 +2219,8 @@ module.exports = {
   isScopedLegacyReprovisionJob,
   isScopedFencedReprovisionFence,
   validateCutoverRecord,
+  validateMarkerRecord,
+  readCutoverMarker,
   readCutoverState,
   assertAllWorkersSupportGuard,
   initializeCutoverState,

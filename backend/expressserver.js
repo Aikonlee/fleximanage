@@ -116,13 +116,14 @@ class ExpressServer {
     };
 
     this.setupMiddleware = this.setupMiddleware.bind(this);
+    this.startPeriodicTasks = this.startPeriodicTasks.bind(this);
     this.addErrorHandler = this.addErrorHandler.bind(this);
     this.onError = this.onError.bind(this);
     this.onListening = this.onListening.bind(this);
     this.launch = this.launch.bind(this);
     this.close = this.close.bind(this);
 
-    this.setupMiddleware();
+    this.startupPromise = this.setupMiddleware();
   }
 
   async setupMiddleware () {
@@ -224,22 +225,6 @@ class ExpressServer {
     if (configs.get('environment') === 'development') {
       this.app.use(morgan(':method :redacted-url :status :response-time ms - :res[content-length]'));
     }
-
-    // Initialize websocket traffic handler role selector
-    // On every new websocket connection it will try to set itself as active
-    roleSelector.initializeSelector('websocketHandler');
-
-    // Start periodic device tasks
-    deviceStatus.start();
-    deviceQueues.start();
-    deviceSwVersion.start();
-    deviceSwUpgrade.start();
-    notifyUsers.start();
-    appRules.start();
-    applications.start();
-    statusesInDb.start();
-    releasePendingTunnels.start();
-    componentReleasePoller.start();
 
     // Secure traffic only
     this.app.all('*', (req, res, next) => {
@@ -578,11 +563,26 @@ class ExpressServer {
     };
   }
 
+  startPeriodicTasks () {
+    // Start periodic device/system tasks only after startup compatibility succeeds.
+    deviceStatus.start();
+    deviceQueues.start();
+    deviceSwVersion.start();
+    deviceSwUpgrade.start();
+    notifyUsers.start();
+    appRules.start();
+    applications.start();
+    statusesInDb.start();
+    releasePendingTunnels.start();
+    componentReleasePoller.start();
+  }
+
   async launch () {
     this.addErrorHandler();
 
     // Always load durable cutover state and validate startup compatibility before
-    // binding listeners or registering broker callbacks, even when local guard flag is OFF.
+    // starting periodic tasks, role selectors, broker callbacks, or network listeners,
+    // even when local guard flag is OFF. Fail closed on any compatibility or DB error.
     await broker.validateStartupCompatibility();
 
     try {
@@ -599,6 +599,11 @@ class ExpressServer {
         server: configs.get('shouldRedirectHttps', 'boolean') ? this.secureServer : this.server,
         verifyClient: connections.verifyDevice
       });
+
+      // Initialize websocket traffic handler role selector and start periodic jobs
+      // strictly after unconditional durable cutover compatibility passes.
+      roleSelector.initializeSelector('websocketHandler');
+      this.startPeriodicTasks();
 
       connections.registerConnectCallback('broker', broker.deviceConnectionOpened);
       connections.registerCloseCallback('broker', broker.deviceConnectionClosed);

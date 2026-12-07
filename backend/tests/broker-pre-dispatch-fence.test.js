@@ -15,9 +15,25 @@ jest.mock('../mongoConns', () => {
   });
 });
 
-// Offline fresh-legacy cutover store stub (no durable cutover initialized).
+// Offline initialized legacy cutover baseline stub (explicit legacy epoch=0 + durable marker).
 jest.mock('../models/dispatchCutoverState', () => ({
-  DispatchCutoverState: { findOne: jest.fn(async () => null) },
+  DispatchCutoverState: {
+    findOne: jest.fn(async () => ({
+      scope: 'tunnelEndpointReprovision',
+      mode: 'legacy',
+      epoch: 0,
+      minGuardVersion: 1
+    }))
+  },
+  DispatchCutoverMarker: {
+    findOne: jest.fn(async () => ({
+      scope: 'tunnelEndpointReprovision',
+      highestMode: 'legacy',
+      highestEpoch: 0,
+      highestRank: 0,
+      baselineInitialized: true
+    }))
+  },
   DispatchWorkerCapability: { find: jest.fn(async () => []) }
 }));
 

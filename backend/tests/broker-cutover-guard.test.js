@@ -186,6 +186,68 @@ function createInMemoryCutoverStore () {
   };
 }
 
+// Faithful in-memory Mongo store for DispatchCutoverMarker (durable monotonic watermark)
+function createInMemoryMarkerStore () {
+  const docs = [];
+
+  const matches = (doc, filter = {}) => {
+    for (const [k, cond] of Object.entries(filter)) {
+      const actual = doc[k];
+      if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+        if ('$ne' in cond && actual === cond.$ne) return false;
+        if ('$in' in cond && !cond.$in.includes(actual)) return false;
+        if ('$gt' in cond && !(actual > cond.$gt)) return false;
+        if ('$gte' in cond && !(actual >= cond.$gte)) return false;
+        if ('$lt' in cond && !(actual < cond.$lt)) return false;
+        if ('$lte' in cond && !(actual <= cond.$lte)) return false;
+      } else if (actual !== cond) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return {
+    _docs: docs,
+    async findOne (filter = {}) {
+      const found = docs.find((d) => matches(d, filter));
+      return found ? { ...found } : null;
+    },
+    async create (doc) {
+      if (docs.some((d) => d.scope === doc.scope)) {
+        const err = new Error('E11000 duplicate key error: scope');
+        err.code = 11000;
+        throw err;
+      }
+      const stored = { _id: new mongoose.Types.ObjectId(), ...doc };
+      docs.push(stored);
+      return { ...stored };
+    },
+    async findOneAndUpdate (filter, update, options = {}) {
+      const idx = docs.findIndex((d) => matches(d, filter));
+      if (idx === -1) {
+        if (!options.upsert) return null;
+        if (docs.some((d) => d.scope === filter.scope)) {
+          const err = new Error('E11000 duplicate key error: scope');
+          err.code = 11000;
+          throw err;
+        }
+        const created = {
+          _id: new mongoose.Types.ObjectId(),
+          ...(filter.scope ? { scope: filter.scope } : {}),
+          ...(update.$setOnInsert || {}),
+          ...(update.$set || {})
+        };
+        docs.push(created);
+        return { ...created };
+      }
+      const before = { ...docs[idx] };
+      if (update.$set) Object.assign(docs[idx], update.$set);
+      return options.new ? { ...docs[idx] } : before;
+    }
+  };
+}
+
 // Faithful in-memory Mongo store for DispatchWorkerCapability
 function createInMemoryWorkerStore () {
   const docs = [];
@@ -373,6 +435,7 @@ function makeQueryChain (doc) {
 
 describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed admission', () => {
   let cutoverStore;
+  let markerStore;
   let workerStore;
 
   beforeEach(async () => {
@@ -382,6 +445,7 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     mockConfigState.brokerCutoverGuardEnabled = false;
 
     cutoverStore = createInMemoryCutoverStore();
+    markerStore = createInMemoryMarkerStore();
     workerStore = createInMemoryWorkerStore();
 
     preDispatchFence.resetRuntime();
@@ -390,6 +454,7 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
     cutoverGuard.configureRuntime({
       cutoverStore,
+      markerStore,
       workerStore,
       configs: mockConfigs
     });
@@ -448,10 +513,19 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
   describe('Default-OFF legacy preservation', () => {
     test(
-      'flag OFF loads durable cutover state and preserves fresh legacy reprovision behavior ' +
-      'when cutover has not advanced (missing doc or legacy epoch 0)',
+      'flag OFF with explicitly initialized legacy baseline (epoch 0 + durable marker) loads ' +
+      'durable cutover state and preserves existing legacy reprovision behavior',
       async () => {
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops',
+          reason: 'Explicit pre-cutover legacy baseline'
+        });
+
         const findSpy = jest.spyOn(cutoverStore, 'findOne');
+        const markerFindSpy = jest.spyOn(markerStore, 'findOne');
         await broker.deviceConnectionOpened('dev-a-machine');
         const processor = queueProcessors['dev-a-machine'];
 
@@ -459,23 +533,9 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         const result = await processor(job);
 
         expect(result).toBe(true);
-        // Must always check durable cutover state even when local flag is OFF
+        // Must always check durable cutover state & monotonic marker even when local flag is OFF
         expect(findSpy).toHaveBeenCalled();
-        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
-        expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
-
-        // Also works identically when durable state is initialized at legacy (epoch 0)
-        await cutoverGuard.initializeCutoverState({
-          cutoverStore,
-          updatedBy: 'ops',
-          reason: 'baseline'
-        });
-        mockDeviceSendMessage.mockClear();
-        mockDispatcherComplete.mockClear();
-
-        const job2 = makeLegacyJob({ id: 'legacy-job-epoch-0' });
-        const result2 = await processor(job2);
-        expect(result2).toBe(true);
+        expect(markerFindSpy).toHaveBeenCalled();
         expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
         expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
       });
@@ -1210,9 +1270,15 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
         // Fresh process starting with guard OFF against durable fenced_only MUST refuse startup!
         cutoverGuard.resetRuntime();
-        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
         await expect(cutoverGuard.validateStartupCompatibility({
           cutoverStore,
+          markerStore,
           workerStore,
           configs: mockConfigs
         })).rejects.toThrow(/disabled|cutover|fenced_only/i);
@@ -1714,7 +1780,14 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
       'simulated fresh-process OFF restart after fenced_only blocks broker connection, ' +
       'direct job dispatch, and legacy producer with zero socket sends or enqueues',
       async () => {
-        // First capture a processor reference from an earlier legacy connection before cutover
+        // First initialize explicit legacy baseline and capture a processor reference
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'init'
+        });
         await broker.deviceConnectionOpened('dev-a-machine');
         const capturedProcessor = queueProcessors['dev-a-machine'];
         expect(typeof capturedProcessor).toBe('function');
@@ -1727,7 +1800,12 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         mockConfigState.brokerCutoverGuardEnabled = false;
         mockConfigState.brokerPreDispatchFenceEnabled = false;
         mockConfigState.brokerOutboxRelayEnabled = false;
-        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
 
         expect(cutoverGuard.getObservedHighWater()).toBeNull();
 
@@ -1740,7 +1818,12 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
         // Reset again so high-water mark is completely empty before direct processor check
         cutoverGuard.resetRuntime();
-        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
         expect(cutoverGuard.getObservedHighWater()).toBeNull();
 
         // 2. Direct broker deviceProcessor invocation MUST fail closed with zero socket sends
@@ -1751,7 +1834,12 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
         // Reset again so high-water mark is completely empty before producer check
         cutoverGuard.resetRuntime();
-        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
         expect(cutoverGuard.getObservedHighWater()).toBeNull();
 
         // 3. Producer startReprovision MUST fail closed with zero Kue enqueues
@@ -1772,7 +1860,14 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     test(
       'simulated fresh-process OFF restart fails closed when durable cutover DB is unavailable',
       async () => {
-        // Capture processor before simulating fresh restart against a failed DB
+        // Capture processor from an initialized legacy baseline before simulating DB outage
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'init'
+        });
         await broker.deviceConnectionOpened('dev-a-machine');
         const capturedProcessor = queueProcessors['dev-a-machine'];
 
@@ -1788,6 +1883,7 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         mockConfigState.brokerOutboxRelayEnabled = false;
         cutoverGuard.configureRuntime({
           cutoverStore: failingStore,
+          markerStore,
           workerStore,
           configs: mockConfigs
         });
@@ -1821,6 +1917,217 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           user: { username: 'admin' }
         })).rejects.toThrow(/Failed to read durable cutover state|Mongo/i);
         expect(mockQueueAddJob).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  describe('Safe Pre-Cutover Baseline Protocol & Durable Monotonic Marker', () => {
+    test(
+      'fresh flag-OFF process fails closed (never guesses pristine legacy or caches absence) ' +
+      'when DispatchCutoverState is missing/uninitialized',
+      async () => {
+        // Brand-new empty stores (cannot distinguish pristine legacy from dropped collections)
+        expect(cutoverStore._docs).toHaveLength(0);
+        expect(markerStore._docs).toHaveLength(0);
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toThrow(/uninitialized|baseline|initializeCutoverState/i);
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-uninit');
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-uninit');
+
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(tunnel));
+        mockQueueAddJob.mockClear();
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/uninitialized|baseline|initializeCutoverState/i);
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+      }
+    );
+
+    test(
+      'missing DispatchCutoverState after durable monotonic marker init or advance fails closed ' +
+      'on a fresh flag-OFF process',
+      async () => {
+        // 1. Initialize baseline, then delete DispatchCutoverState leaving marker at epoch 0
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'baseline'
+        });
+        cutoverStore._docs.length = 0;
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_INIT' });
+
+        // 2. Advance marker to draining (epoch 1) with state missing -> fails closed as advanced
+        markerStore._docs[0].highestMode = 'draining';
+        markerStore._docs[0].highestEpoch = 1;
+        markerStore._docs[0].highestRank = 1;
+        markerStore._docs[0].lastAdvancedAt = new Date();
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_ADVANCE' });
+
+        // initializeCutoverState MUST refuse to reset legacy when durable marker already advanced
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'attempt reset after delete'
+        })).rejects.toMatchObject({ code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION' });
+      }
+    );
+
+    test(
+      'missing DispatchCutoverState with existing DispatchWorkerCapability records fails closed',
+      async () => {
+        await cutoverGuard.registerWorkerCapability({
+          workerStore,
+          workerId: 'worker-existing-1',
+          configs: mockConfigs,
+          supportsCutoverGuard: true,
+          guardVersion: 1
+        });
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS' });
+      }
+    );
+
+    test(
+      'restoring DispatchCutoverState to legacy (epoch 0) below advanced durable marker fails ' +
+      'closed, and deleting durable marker alone fails closed',
+      async () => {
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'init'
+        });
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          markerStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops-admin',
+          reason: 'drain'
+        });
+
+        // Simulate partial backup restore reverting DispatchCutoverState back to legacy (epoch 0)
+        // while durable monotonic marker stays at draining (epoch 1)
+        cutoverStore._docs[0].mode = 'legacy';
+        cutoverStore._docs[0].epoch = 0;
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION' });
+
+        // Deleting marker alone while state is present MUST also fail closed
+        markerStore._docs.length = 0;
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+      }
+    );
+
+    test(
+      'flag-OFF process does NOT silently cache legacy compatibility indefinitely: post-startup ' +
+      'deletion or advance immediately fails closed on the next broker job',
+      async () => {
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'init'
+        });
+
+        // Start cleanly on initialized legacy baseline with local flag OFF
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(true);
+
+        // First non-scoped job passes while baseline is intact
+        const nonScopedJob = makeLegacyJob({ id: 'non-scoped-1', method: 'modify' });
+        await expect(processor(nonScopedJob)).resolves.toBe(true);
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+
+        // Now DispatchCutoverState is deleted out-of-band (e.g. accidental drop/restore)
+        cutoverStore._docs.length = 0;
+        mockDeviceSendMessage.mockClear();
+
+        // Next job MUST NOT trust cached legacy startup verdict — must re-read DB & fail closed!
+        await expect(processor(makeLegacyJob({ id: 'non-scoped-after-delete', method: 'modify' })))
+          .rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_INIT' });
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
       }
     );
   });

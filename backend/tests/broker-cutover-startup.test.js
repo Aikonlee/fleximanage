@@ -71,6 +71,26 @@ const mockDeviceQueues = {
 
 const mockWsServerCtor = jest.fn(() => ({ on: jest.fn() }));
 
+const mockPeriodicTasks = {
+  deviceStatus: { start: jest.fn(), deviceConnectionClosed: jest.fn() },
+  deviceQueue: { start: jest.fn() },
+  deviceSwVersion: { start: jest.fn() },
+  deviceperiodicUpgrade: { start: jest.fn() },
+  notifyUsers: { start: jest.fn() },
+  releasePendingTunnels: { start: jest.fn() },
+  appRules: { start: jest.fn() },
+  applications: { start: jest.fn() },
+  statusesInDb: { start: jest.fn() },
+  componentReleasePoller: { start: jest.fn() }
+};
+
+const mockRoleSelector = {
+  initializeSelector: jest.fn(),
+  selectorSetActive: jest.fn(),
+  runIfActive: jest.fn(),
+  shutDown: jest.fn()
+};
+
 jest.mock('../configs', () => () => mockConfigs);
 jest.mock('../logging/logging', () => () => mockLogger);
 jest.mock('../logging/request-logging', () => ({
@@ -125,20 +145,19 @@ jest.mock('../deviceLogic/DevSwVersionUpdateManager', () => ({
     getLatestSwVersions: jest.fn().mockResolvedValue(null)
   })
 }));
-const mockNoopPeriodic = () => () => ({
-  start: jest.fn(),
-  deviceConnectionClosed: jest.fn()
-});
-jest.mock('../periodic/deviceStatus', () => mockNoopPeriodic());
-jest.mock('../periodic/deviceQueue', () => mockNoopPeriodic());
-jest.mock('../periodic/deviceSwVersion', () => mockNoopPeriodic());
-jest.mock('../periodic/deviceperiodicUpgrade', () => mockNoopPeriodic());
-jest.mock('../periodic/notifyUsers', () => mockNoopPeriodic());
-jest.mock('../periodic/releasePendingTunnels', () => mockNoopPeriodic());
-jest.mock('../periodic/appRules', () => mockNoopPeriodic());
-jest.mock('../periodic/applications', () => mockNoopPeriodic());
-jest.mock('../periodic/statusesInDb', () => mockNoopPeriodic());
-jest.mock('../periodic/componentReleasePoller', () => mockNoopPeriodic());
+jest.mock('../periodic/deviceStatus', () => () => mockPeriodicTasks.deviceStatus);
+jest.mock('../periodic/deviceQueue', () => () => mockPeriodicTasks.deviceQueue);
+jest.mock('../periodic/deviceSwVersion', () => () => mockPeriodicTasks.deviceSwVersion);
+jest.mock('../periodic/deviceperiodicUpgrade', () => () => mockPeriodicTasks.deviceperiodicUpgrade);
+jest.mock('../periodic/notifyUsers', () => () => mockPeriodicTasks.notifyUsers);
+jest.mock('../periodic/releasePendingTunnels', () => () => mockPeriodicTasks.releasePendingTunnels);
+jest.mock('../periodic/appRules', () => () => mockPeriodicTasks.appRules);
+jest.mock('../periodic/applications', () => () => mockPeriodicTasks.applications);
+jest.mock('../periodic/statusesInDb', () => () => mockPeriodicTasks.statusesInDb);
+jest.mock(
+  '../periodic/componentReleasePoller',
+  () => () => mockPeriodicTasks.componentReleasePoller
+);
 jest.mock('../applicationLogic/initializeApps', () => ({}));
 const mockNoopRouter = () => {
   const express = require('express');
@@ -152,14 +171,23 @@ jest.mock('../routes/deviceStats', () => mockNoopRouter());
 jest.mock('../routes/portals', () => mockNoopRouter());
 jest.mock('../routes/interfaces-routing', () => mockNoopRouter());
 jest.mock('../routes/componentCandidates', () => () => mockNoopRouter());
-jest.mock('../utils/roleSelector', () => () => ({
-  initializeSelector: jest.fn()
-}));
+jest.mock('../utils/roleSelector', () => () => mockRoleSelector);
 
 const cutoverGuard = require('../broker/cutoverGuard');
 const ExpressServer = require('../expressserver');
 
 function createInMemoryCutoverStore (initialDocs = []) {
+  const docs = initialDocs.map((d) => ({ ...d }));
+  return {
+    _docs: docs,
+    findOne: jest.fn(async (filter = {}) => {
+      const found = docs.find((d) => d.scope === filter.scope);
+      return found ? JSON.parse(JSON.stringify(found)) : null;
+    })
+  };
+}
+
+function createInMemoryMarkerStore (initialDocs = []) {
   const docs = initialDocs.map((d) => ({ ...d }));
   return {
     _docs: docs,
@@ -179,6 +207,31 @@ function createInMemoryWorkerStore (initialDocs = []) {
       if (filter.status && filter.status.$ne && d.status === filter.status.$ne) return false;
       return true;
     }).map((d) => ({ ...d })))
+  };
+}
+
+function makeLegacyBaselineDoc () {
+  return {
+    scope: 'tunnelEndpointReprovision',
+    mode: 'legacy',
+    epoch: 0,
+    minGuardVersion: 1
+  };
+}
+
+function makeMarkerDoc ({
+  highestMode = 'legacy',
+  highestEpoch = 0,
+  highestRank = 0
+} = {}) {
+  return {
+    scope: 'tunnelEndpointReprovision',
+    highestMode,
+    highestEpoch,
+    highestRank,
+    baselineInitialized: true,
+    baselineInitializedAt: new Date().toISOString(),
+    lastAdvancedAt: highestEpoch > 0 ? new Date().toISOString() : null
   };
 }
 
@@ -215,22 +268,39 @@ function makeFencedOnlyDoc ({
   };
 }
 
-function makeServerInstanceForLaunch (openApiPath) {
-  const instance = Object.create(ExpressServer.prototype);
-  instance.port = 3000;
-  instance.securePort = 3443;
-  instance.openApiPath = openApiPath;
-  instance.app = {
-    get: jest.fn(),
-    use: jest.fn()
-  };
-  instance.addErrorHandler = jest.fn();
-  instance.onError = jest.fn(() => jest.fn());
-  instance.onListening = jest.fn(() => jest.fn());
-  return instance;
+function expectZeroPeriodicTasksAndListeners ({
+  httpCreateSpy,
+  httpsCreateSpy,
+  fakeHttpServer,
+  fakeHttpsServer
+}) {
+  for (const [, task] of Object.entries(mockPeriodicTasks)) {
+    expect(task.start).not.toHaveBeenCalled();
+  }
+  expect(mockRoleSelector.initializeSelector).not.toHaveBeenCalled();
+  expect(httpCreateSpy).not.toHaveBeenCalled();
+  expect(httpsCreateSpy).not.toHaveBeenCalled();
+  expect(mockWsServerCtor).not.toHaveBeenCalled();
+  expect(mockConnections.registerConnectCallback).not.toHaveBeenCalled();
+  expect(mockConnections.registerCloseCallback).not.toHaveBeenCalled();
+  expect(fakeHttpServer.listen).not.toHaveBeenCalled();
+  expect(fakeHttpsServer.listen).not.toHaveBeenCalled();
 }
 
-describe('ExpressServer startup cutover compatibility (Finding 2 P0)', () => {
+async function constructRealServerAndAwaitStartup (openApiPath) {
+  const setupSpy = jest.spyOn(ExpressServer.prototype, 'setupMiddleware');
+  let server;
+  try {
+    server = new ExpressServer(3000, 3443, openApiPath);
+    const startupPromise = server.startupPromise ||
+      (setupSpy.mock.results[0] && setupSpy.mock.results[0].value);
+    return await startupPromise;
+  } finally {
+    setupSpy.mockRestore();
+  }
+}
+
+describe('ExpressServer startup cutover compatibility & side-effect gating', () => {
   let tmpDir;
   let openApiPath;
   let httpCreateSpy;
@@ -290,61 +360,162 @@ describe('ExpressServer startup cutover compatibility (Finding 2 P0)', () => {
   });
 
   test(
-    'fresh-process OFF restart after durable fenced_only fails closed before listening or ' +
-    'registering broker callback',
+    'real ExpressServer constructor on OFF restart after durable fenced_only fails closed with ' +
+    'zero periodic jobs, zero roleSelector init, and zero listeners',
     async () => {
       const cutoverStore = createInMemoryCutoverStore([makeFencedOnlyDoc()]);
+      const markerStore = createInMemoryMarkerStore([
+        makeMarkerDoc({ highestMode: 'fenced_only', highestEpoch: 2, highestRank: 2 })
+      ]);
       const workerStore = createInMemoryWorkerStore();
 
-      // Simulate fresh process restart: empty high-water mark, all local flags OFF
       cutoverGuard.resetRuntime();
-      cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
 
-      const server = makeServerInstanceForLaunch(openApiPath);
-
-      await expect(server.launch()).rejects.toThrow(/cutover|fenced_only|disabled/i);
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toThrow(/cutover|fenced_only|disabled/i);
 
       expect(cutoverStore.findOne).toHaveBeenCalledTimes(1);
-      expect(httpCreateSpy).not.toHaveBeenCalled();
-      expect(httpsCreateSpy).not.toHaveBeenCalled();
-      expect(mockWsServerCtor).not.toHaveBeenCalled();
-      expect(mockConnections.registerConnectCallback).not.toHaveBeenCalled();
-      expect(fakeHttpServer.listen).not.toHaveBeenCalled();
-      expect(fakeHttpsServer.listen).not.toHaveBeenCalled();
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
     }
   );
 
   test(
-    'fresh-process OFF restart fails closed when durable cutover DB read fails',
+    'real ExpressServer constructor on OFF restart fails closed with zero periodic jobs and ' +
+    'zero listeners when durable cutover DB read fails',
     async () => {
       const failingCutoverStore = {
         findOne: jest.fn(async () => {
           throw new Error('MongoNetworkError: primary unreachable');
         })
       };
+      const markerStore = createInMemoryMarkerStore();
       const workerStore = createInMemoryWorkerStore();
 
       cutoverGuard.resetRuntime();
       cutoverGuard.configureRuntime({
         cutoverStore: failingCutoverStore,
+        markerStore,
         workerStore,
         configs: mockConfigs
       });
 
-      const server = makeServerInstanceForLaunch(openApiPath);
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toThrow(/Failed to read durable cutover state|Mongo/i);
 
-      await expect(server.launch()).rejects.toThrow(/Failed to read durable cutover state|Mongo/i);
-
-      expect(httpCreateSpy).not.toHaveBeenCalled();
-      expect(mockWsServerCtor).not.toHaveBeenCalled();
-      expect(mockConnections.registerConnectCallback).not.toHaveBeenCalled();
-      expect(fakeHttpServer.listen).not.toHaveBeenCalled();
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
     }
   );
 
   test(
-    'ON restart after durable fenced_only fails closed when expected workers are missing ' +
-    'from capability registry',
+    'real ExpressServer constructor on fresh OFF process fails closed with zero periodic jobs ' +
+    'and zero listeners when DispatchCutoverState is missing/uninitialized',
+    async () => {
+      const cutoverStore = createInMemoryCutoverStore([]);
+      const markerStore = createInMemoryMarkerStore([]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      cutoverGuard.resetRuntime();
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toThrow(/uninitialized|baseline|initializeCutoverState/i);
+
+      expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
+    }
+  );
+
+  test(
+    'real ExpressServer constructor on fresh OFF process fails closed when DispatchCutoverState ' +
+    'is deleted after advance while durable monotonic marker remains at fenced_only',
+    async () => {
+      const cutoverStore = createInMemoryCutoverStore([]);
+      const markerStore = createInMemoryMarkerStore([
+        makeMarkerDoc({ highestMode: 'fenced_only', highestEpoch: 2, highestRank: 2 })
+      ]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      cutoverGuard.resetRuntime();
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toThrow(/missing|marker|fenced_only|advanced/i);
+
+      expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
+    }
+  );
+
+  test(
+    'real ExpressServer constructor on fresh OFF process fails closed when DispatchCutoverState ' +
+    'is restored to legacy (epoch 0) below durable monotonic marker (fenced_only epoch 2)',
+    async () => {
+      const cutoverStore = createInMemoryCutoverStore([makeLegacyBaselineDoc()]);
+      const markerStore = createInMemoryMarkerStore([
+        makeMarkerDoc({ highestMode: 'fenced_only', highestEpoch: 2, highestRank: 2 })
+      ]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      cutoverGuard.resetRuntime();
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toThrow(/monotonic|marker|regressed|fenced_only/i);
+
+      expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
+    }
+  );
+
+  test(
+    'ON restart after durable fenced_only fails closed with zero periodic jobs and zero ' +
+    'listeners when expected workers are missing from capability registry',
     async () => {
       mockConfigState.brokerCutoverGuardEnabled = true;
       mockConfigState.brokerPreDispatchFenceEnabled = true;
@@ -355,6 +526,9 @@ describe('ExpressServer startup cutover compatibility (Finding 2 P0)', () => {
           expectedNewWorkerIds: ['worker-new-1', 'worker-new-2'],
           expectedOldWorkerIds: ['worker-old-1']
         })
+      ]);
+      const markerStore = createInMemoryMarkerStore([
+        makeMarkerDoc({ highestMode: 'fenced_only', highestEpoch: 2, highestRank: 2 })
       ]);
       // Only worker-new-1 registered; worker-new-2 is missing!
       const workerStore = createInMemoryWorkerStore([
@@ -372,31 +546,73 @@ describe('ExpressServer startup cutover compatibility (Finding 2 P0)', () => {
       ]);
 
       cutoverGuard.resetRuntime();
-      cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
 
-      const server = makeServerInstanceForLaunch(openApiPath);
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toThrow(/worker-new-2|missing/i);
 
-      await expect(server.launch()).rejects.toThrow(/worker-new-2|missing/i);
-
-      expect(httpCreateSpy).not.toHaveBeenCalled();
-      expect(mockConnections.registerConnectCallback).not.toHaveBeenCalled();
-      expect(fakeHttpServer.listen).not.toHaveBeenCalled();
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
     }
   );
 
   test(
-    'fresh legacy deployment with local flag OFF and no cutover doc launches normally',
+    'explicitly initialized legacy baseline (legacy epoch 0 + matching durable marker) with ' +
+    'local flag OFF launches normally via real ExpressServer constructor AFTER compatibility check',
     async () => {
-      const cutoverStore = createInMemoryCutoverStore([]);
-      const workerStore = createInMemoryWorkerStore();
+      const eventOrder = [];
+      const cutoverStore = {
+        findOne: jest.fn(async () => {
+          eventOrder.push('cutoverStore.findOne');
+          return makeLegacyBaselineDoc();
+        })
+      };
+      const markerStore = {
+        findOne: jest.fn(async () => {
+          eventOrder.push('markerStore.findOne');
+          return makeMarkerDoc({ highestMode: 'legacy', highestEpoch: 0, highestRank: 0 });
+        })
+      };
+      const workerStore = createInMemoryWorkerStore([]);
+
+      mockPeriodicTasks.deviceStatus.start.mockImplementation(() => {
+        eventOrder.push('deviceStatus.start');
+      });
+      mockPeriodicTasks.deviceQueue.start.mockImplementation(() => {
+        eventOrder.push('deviceQueue.start');
+      });
+      mockRoleSelector.initializeSelector.mockImplementation(() => {
+        eventOrder.push('roleSelector.initializeSelector');
+      });
+      fakeHttpServer.listen.mockImplementation(() => {
+        eventOrder.push('http.listen');
+      });
 
       cutoverGuard.resetRuntime();
-      cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
 
-      const server = makeServerInstanceForLaunch(openApiPath);
-      await server.launch();
+      await constructRealServerAndAwaitStartup(openApiPath);
 
       expect(cutoverStore.findOne).toHaveBeenCalledTimes(1);
+      expect(markerStore.findOne).toHaveBeenCalledTimes(1);
+      for (const [, task] of Object.entries(mockPeriodicTasks)) {
+        expect(task.start).toHaveBeenCalledTimes(1);
+      }
+      expect(mockRoleSelector.initializeSelector).toHaveBeenCalledWith('websocketHandler');
       expect(httpCreateSpy).toHaveBeenCalledTimes(1);
       expect(httpsCreateSpy).toHaveBeenCalledTimes(1);
       expect(mockWsServerCtor).toHaveBeenCalledTimes(1);
@@ -404,8 +620,30 @@ describe('ExpressServer startup cutover compatibility (Finding 2 P0)', () => {
         'broker',
         expect.any(Function)
       );
+      expect(mockConnections.registerCloseCallback).toHaveBeenCalledWith(
+        'broker',
+        expect.any(Function)
+      );
+      expect(mockConnections.registerCloseCallback).toHaveBeenCalledWith(
+        'deviceStatus',
+        expect.any(Function)
+      );
       expect(fakeHttpServer.listen).toHaveBeenCalledTimes(1);
       expect(fakeHttpsServer.listen).toHaveBeenCalledTimes(1);
+
+      // Compatibility checks MUST strictly precede any periodic task, roleSelector, or listen
+      const cutoverCheckIdx = eventOrder.indexOf('cutoverStore.findOne');
+      const markerCheckIdx = eventOrder.indexOf('markerStore.findOne');
+      const roleSelectorIdx = eventOrder.indexOf('roleSelector.initializeSelector');
+      const periodicIdx = eventOrder.indexOf('deviceStatus.start');
+      const listenIdx = eventOrder.indexOf('http.listen');
+      expect(cutoverCheckIdx).toBeGreaterThanOrEqual(0);
+      expect(markerCheckIdx).toBeGreaterThanOrEqual(0);
+      expect(roleSelectorIdx).toBeGreaterThan(cutoverCheckIdx);
+      expect(roleSelectorIdx).toBeGreaterThan(markerCheckIdx);
+      expect(periodicIdx).toBeGreaterThan(cutoverCheckIdx);
+      expect(periodicIdx).toBeGreaterThan(markerCheckIdx);
+      expect(listenIdx).toBeGreaterThan(cutoverCheckIdx);
     }
   );
 });

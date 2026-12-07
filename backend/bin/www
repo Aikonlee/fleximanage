@@ -29,9 +29,13 @@ const launchServer = async () => {
     const httpPort = configs.get('httpPort');
     const httpsPort = configs.get('httpsPort');
     this.expressServer = new ExpressServer(httpPort, httpsPort, openapiYaml);
+    await this.expressServer.startupPromise;
   } catch (error) {
     logger.error(error);
-    await this.close();
+    if (this.expressServer && typeof this.expressServer.close === 'function') {
+      await this.expressServer.close();
+    }
+    process.exit(1);
   }
 };
 

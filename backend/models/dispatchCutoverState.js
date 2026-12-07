@@ -239,14 +239,84 @@ const dispatchWorkerCapabilitySchema = new Schema({
 dispatchWorkerCapabilitySchema.index({ workerId: 1 }, { unique: true });
 dispatchWorkerCapabilitySchema.index({ scope: 1, status: 1 });
 
+const dispatchCutoverMarkerSchema = new Schema({
+  scope: {
+    type: String,
+    enum: CUTOVER_SCOPES,
+    required: true,
+    trim: true
+  },
+  highestMode: {
+    type: String,
+    enum: CUTOVER_MODES,
+    default: 'legacy',
+    required: true
+  },
+  highestEpoch: {
+    type: Number,
+    default: 0,
+    required: true,
+    min: 0,
+    validate: {
+      validator: (v) => Number.isInteger(v) && v >= 0,
+      message: 'highestEpoch must be a non-negative integer'
+    }
+  },
+  highestRank: {
+    type: Number,
+    default: 0,
+    required: true,
+    min: 0,
+    max: 2,
+    validate: {
+      validator: (v) => Number.isInteger(v) && v >= 0 && v <= 2,
+      message: 'highestRank must be an integer between 0 and 2'
+    }
+  },
+  baselineInitialized: {
+    type: Boolean,
+    default: true,
+    required: true
+  },
+  baselineInitializedAt: {
+    type: Date,
+    default: Date.now,
+    required: true
+  },
+  lastAdvancedAt: {
+    type: Date,
+    default: null
+  },
+  updatedBy: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  lastTransitionReason: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  updatedAt: {
+    type: Date,
+    default: Date.now
+  }
+}, { collection: 'dispatchCutoverMarker', versionKey: false });
+
+dispatchCutoverMarkerSchema.index({ scope: 1 }, { unique: true });
+
 const DispatchCutoverState = mainDB.models.DispatchCutoverState ||
   mainDB.model('DispatchCutoverState', dispatchCutoverStateSchema);
+
+const DispatchCutoverMarker = mainDB.models.DispatchCutoverMarker ||
+  mainDB.model('DispatchCutoverMarker', dispatchCutoverMarkerSchema);
 
 const DispatchWorkerCapability = mainDB.models.DispatchWorkerCapability ||
   mainDB.model('DispatchWorkerCapability', dispatchWorkerCapabilitySchema);
 
 module.exports = {
   DispatchCutoverState,
+  DispatchCutoverMarker,
   DispatchWorkerCapability,
   CUTOVER_SCOPES,
   CUTOVER_MODES,

@@ -20,9 +20,25 @@ jest.mock('../mongoConns', () => {
   });
 });
 
-// Offline fresh-legacy cutover store stub (no durable cutover initialized).
+// Offline initialized legacy cutover baseline stub (explicit legacy epoch=0 + durable marker).
 jest.mock('../models/dispatchCutoverState', () => ({
-  DispatchCutoverState: { findOne: jest.fn(async () => null) },
+  DispatchCutoverState: {
+    findOne: jest.fn(async () => ({
+      scope: 'tunnelEndpointReprovision',
+      mode: 'legacy',
+      epoch: 0,
+      minGuardVersion: 1
+    }))
+  },
+  DispatchCutoverMarker: {
+    findOne: jest.fn(async () => ({
+      scope: 'tunnelEndpointReprovision',
+      highestMode: 'legacy',
+      highestEpoch: 0,
+      highestRank: 0,
+      baselineInitialized: true
+    }))
+  },
   DispatchWorkerCapability: { find: jest.fn(async () => []) }
 }));
 
@@ -2071,6 +2087,7 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
         preDispatchFence.processDueCompletionRetries({ outboxStore, now: t0 })
       ]);
       await entered1;
+      await new Promise((resolve) => setImmediate(resolve));
 
       // While wave 1 winner holds the lease, verify token + lease persisted & only 1 in flight
       const midDoc = await outboxStore.findOne({ opId, machineId: MACHINE_A });
@@ -2094,6 +2111,7 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
         preDispatchFence.processDueCompletionRetries({ outboxStore, now: t2 })
       ]);
       await entered2;
+      await new Promise((resolve) => setImmediate(resolve));
       releaseGate();
       await wave2;
       expect(totalCalls).toBe(2);
@@ -2111,6 +2129,7 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
         preDispatchFence.processDueCompletionRetries({ outboxStore, now: t3 })
       ]);
       await entered3;
+      await new Promise((resolve) => setImmediate(resolve));
       releaseGate();
       await wave3;
 

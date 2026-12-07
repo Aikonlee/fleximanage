@@ -19,6 +19,7 @@
 const MAX_TUNNELS_PER_DEVICE = 8000;
 const MAX_TUNNELS_PER_ORG = 32000;
 
+const crypto = require('crypto');
 const configs = require('../configs')();
 const orgModel = require('../models/organizations');
 const tunnelsModel = require('../models/tunnels');
@@ -941,6 +942,7 @@ const generateTunnelPromise = async (user, org, pathLabel, deviceA, deviceB,
         $set: {
           isActive: true,
           pendingTunnelModification: false,
+          pendingTunnelModificationToken: null,
           endpointReprovision: null
         },
         $inc: { lifecycleGeneration: 1 }
@@ -1023,6 +1025,7 @@ const generateTunnelPromise = async (user, org, pathLabel, deviceA, deviceB,
             $set: {
               isActive: false,
               pendingTunnelModification: false,
+              pendingTunnelModificationToken: null,
               endpointReprovision: null
             },
             $inc: { lifecycleGeneration: 1 }
@@ -1517,6 +1520,7 @@ const addTunnel = async (
         deviceAconf: false,
         deviceBconf: false,
         pendingTunnelModification: false,
+        pendingTunnelModificationToken: null,
         endpointReprovision: null,
         deviceA: deviceA._id,
         interfaceA: deviceAIntf._id,
@@ -1569,6 +1573,7 @@ const addTunnel = async (
         deviceAconf: false,
         deviceBconf: false,
         pendingTunnelModification: false,
+        pendingTunnelModificationToken: null,
         endpointReprovision: null,
         status: 'down',
         tunnelKeys: null
@@ -1771,13 +1776,20 @@ const applyTunnelDel = async (devices, user, data) => {
       }
     };
 
-    const eligible = [];
-    const updateOps = [];
+    const deleteToken = crypto.randomUUID();
+    const pendingEligible = [];
+    const activeEligible = [];
+    const phase1Ops = [];
     tunnelsArray.forEach(tunnel => {
       try {
-        const op = prepareTunnelDeletionOp(tunnel, org);
-        eligible.push(tunnel);
-        updateOps.push(op);
+        validateTunnelForDeletion(tunnel, org);
+        if (tunnel.isPending) {
+          pendingEligible.push(tunnel);
+          phase1Ops.push(buildDirectDeactivationOp(tunnel, org));
+        } else {
+          activeEligible.push(tunnel);
+          phase1Ops.push(buildDeletionLockOp(tunnel, org, deleteToken));
+        }
       } catch (err) {
         logger.error('Delete tunnel error',
           { params: { tunnelID: tunnel._id, error: err.message } }
@@ -1786,84 +1798,183 @@ const applyTunnelDel = async (devices, user, data) => {
       }
     });
 
-    // Fail closed: atomically deactivate eligible tunnels in DB BEFORE queueing remove jobs
-    const dbUpdate = await bulkUpdate(updateOps);
-    let confirmedTunnels = [];
-    if (!dbUpdate.casMismatch) {
-      confirmedTunnels = eligible;
+    // Phase 1: Atomically lock active tunnels (keeping exact doc/keys/generation intact until
+    // remove jobs are queued) and directly deactivate pending tunnels (no remove jobs to queue).
+    const dbLockUpdate = await bulkUpdate(phase1Ops);
+    let confirmedPending = [];
+    let confirmedActive = [];
+    if (!dbLockUpdate.casMismatch) {
+      confirmedPending = pendingEligible;
+      confirmedActive = activeEligible;
     } else {
       addReason(
         'Cannot delete tunnel because it is no longer active or a ' +
         'modification/reprovision operation became active concurrently'
       );
-      if (dbUpdate.modifiedCount > 0 && typeof tunnelsModel.find === 'function') {
+      if (dbLockUpdate.modifiedCount > 0 && typeof tunnelsModel.find === 'function') {
         try {
-          const eligibleIds = eligible.map(t => t._id);
-          const inactiveRows = await tunnelsModel.find({
-            _id: { $in: eligibleIds },
-            org: org._id,
-            isActive: false
-          });
-          if (Array.isArray(inactiveRows) && inactiveRows.length === dbUpdate.modifiedCount) {
-            const inactiveIdSet = new Set(inactiveRows.map(r => String(r._id)));
-            confirmedTunnels = eligible.filter(t => inactiveIdSet.has(String(t._id)));
+          let verifiedCount = 0;
+          if (activeEligible.length > 0) {
+            const lockedRows = await tunnelsModel.find({
+              _id: { $in: activeEligible.map(t => t._id) },
+              org: org._id,
+              isActive: true,
+              pendingTunnelModification: true,
+              pendingTunnelModificationToken: deleteToken
+            });
+            if (Array.isArray(lockedRows)) {
+              const lockedIdSet = new Set(lockedRows.map(r => String(r._id)));
+              confirmedActive = activeEligible.filter(t => lockedIdSet.has(String(t._id)));
+              verifiedCount += confirmedActive.length;
+            }
+          }
+          if (pendingEligible.length > 0) {
+            const inactiveRows = await tunnelsModel.find({
+              _id: { $in: pendingEligible.map(t => t._id) },
+              org: org._id,
+              isActive: false
+            });
+            if (Array.isArray(inactiveRows)) {
+              const inactiveIdSet = new Set(inactiveRows.map(r => String(r._id)));
+              confirmedPending = pendingEligible.filter(t => inactiveIdSet.has(String(t._id)));
+              verifiedCount += confirmedPending.length;
+            }
+          }
+          if (verifiedCount !== dbLockUpdate.modifiedCount) {
+            confirmedActive = [];
+            confirmedPending = [];
           }
         } catch (verifyErr) {
-          logger.error('Failed to verify partially deactivated tunnels after CAS mismatch', {
+          confirmedActive = [];
+          confirmedPending = [];
+          logger.error('Failed to verify partially locked tunnels after CAS mismatch', {
             params: { error: verifyErr.message }
           });
         }
       }
     }
 
-    const delPromises = confirmedTunnels.map(tunnel =>
-      queueDeletedTunnelRemoval(tunnel, userName)
-    );
+    // Pending tunnels were already deactivated in Phase 1; clear memory status and report reason
+    confirmedPending.forEach(tunnel => {
+      clearTunnelMemoryStatus(tunnel);
+      addReason('Tunnel was in pending state');
+    });
 
-    if (delPromises.length > 1000) {
-      logger.debug('More than 1000 jobs in progress', { params: { tunnels: delPromises.length } });
-      const message = 'More than 1000 jobs in progress, check the result on the Jobs page.';
-      Promise.allSettled(delPromises).then(promiseStatus => {
-        let failed = 0;
-        promiseStatus.forEach(elem => {
-          if (elem.status !== 'fulfilled') {
-            failed++;
-            logger.error('Delete tunnel error',
-              { params: { error: elem.reason.message } }
-            );
-          };
-        });
-        const completed = delPromises.length - failed;
-        logger.debug('Delete tunnels operation finished',
-          { params: { completed, failed, durationMs: Date.now() - startedAt } }
-        );
-      });
-      return { ids: [], status: 'unknown', message, dbUpdate };
-    }
+    const finalizeActiveQueueResults = async (settledResults) => {
+      const queuedEntries = [];
+      const failedTunnels = [];
 
-    const promiseStatus = await Promise.allSettled(delPromises);
-
-    const { fulfilled, succeededCount } = promiseStatus.reduce(
-      ({ fulfilled, succeededCount }, elem) => {
+      settledResults.forEach((elem, idx) => {
+        const tunnel = confirmedActive[idx];
         if (elem.status === 'fulfilled') {
-          succeededCount += 1;
-          const job = elem.value;
-          if (job && Array.isArray(job) && job.length > 0) {
-            fulfilled.push(...job);
-          }
+          queuedEntries.push({ tunnel, jobs: elem.value });
         } else {
           const errorMsg = elem.reason && typeof elem.reason === 'object'
             ? elem.reason.message
             : String(elem.reason);
           addReason(errorMsg);
-        };
-        return { fulfilled, succeededCount };
-      },
-      { fulfilled: [], succeededCount: 0 }
+          failedTunnels.push(tunnel);
+        }
+      });
+
+      // Verified CAS rollback for any tunnel whose remove-job enqueue failed:
+      // restores exact original active doc, keys, generation, and unlocks our token.
+      let rollbackUpdate = null;
+      if (failedTunnels.length > 0) {
+        const rollbackOps = failedTunnels.map(t => buildDeletionUnlockOp(t, org, deleteToken));
+        try {
+          rollbackUpdate = await bulkUpdate(rollbackOps);
+        } catch (rollbackErr) {
+          logger.error('Failed to roll back tunnel deletion lock after queue failure', {
+            params: { count: failedTunnels.length, error: rollbackErr.message }
+          });
+          throw new Error(
+            `Failed to verify rollback of tunnel deletion lock after queue failure: ${
+              rollbackErr.message
+            }`
+          );
+        }
+        if (rollbackUpdate.casMismatch) {
+          logger.error('Rollback verification CAS mismatch after tunnel deletion queue failure', {
+            params: {
+              requested: rollbackUpdate.requested,
+              matchedCount: rollbackUpdate.matchedCount,
+              modifiedCount: rollbackUpdate.modifiedCount
+            }
+          });
+          throw new Error(
+            'Failed to verify rollback of tunnel deletion lock after queue failure (CAS mismatch)'
+          );
+        }
+      }
+
+      // Phase 3: Atomically deactivate ONLY tunnels whose remove jobs were successfully queued
+      let deactivateUpdate = null;
+      const fulfilled = [];
+      let succeededCount = 0;
+      if (queuedEntries.length > 0) {
+        const deactivateOps = queuedEntries.map(({ tunnel }) =>
+          buildLockedDeactivationOp(tunnel, org, deleteToken)
+        );
+        deactivateUpdate = await bulkUpdate(deactivateOps);
+        if (deactivateUpdate.casMismatch) {
+          addReason('Failed to verify tunnel deactivation after queueing remove jobs');
+        } else {
+          queuedEntries.forEach(({ tunnel, jobs }) => {
+            clearTunnelMemoryStatus(tunnel);
+            succeededCount += 1;
+            if (jobs && Array.isArray(jobs) && jobs.length > 0) {
+              fulfilled.push(...jobs);
+            }
+          });
+        }
+      }
+
+      return { fulfilled, succeededCount, rollbackUpdate, deactivateUpdate };
+    };
+
+    const delPromises = confirmedActive.map(tunnel =>
+      sendRemoveTunnelsJobs([tunnel], userName)
     );
+
+    if (delPromises.length > 1000) {
+      logger.debug('More than 1000 jobs in progress', { params: { tunnels: delPromises.length } });
+      const message = 'More than 1000 jobs in progress, check the result on the Jobs page.';
+      Promise.allSettled(delPromises).then(async promiseStatus => {
+        try {
+          const { succeededCount } = await finalizeActiveQueueResults(promiseStatus);
+          const failed = delPromises.length - succeededCount;
+          logger.debug('Delete tunnels operation finished',
+            { params: { completed: succeededCount, failed, durationMs: Date.now() - startedAt } }
+          );
+        } catch (finalErr) {
+          logger.error('Delete tunnels finalization/rollback error',
+            { params: { error: finalErr.message } }
+          );
+        }
+      });
+      return { ids: [], status: 'unknown', message, dbUpdate: dbLockUpdate };
+    }
+
+    const promiseStatus = await Promise.allSettled(delPromises);
+    const {
+      fulfilled,
+      succeededCount,
+      rollbackUpdate,
+      deactivateUpdate
+    } = await finalizeActiveQueueResults(promiseStatus);
+
+    const dbUpdate = deactivateUpdate || dbLockUpdate;
+    if (rollbackUpdate) {
+      dbUpdate.rolledBack = rollbackUpdate.modifiedCount;
+      dbUpdate.rollbackVerified = !rollbackUpdate.casMismatch;
+    }
+
     const hasIncompleteDeletion = (
       reasons.length > 0 ||
-      dbUpdate.casMismatch ||
+      dbLockUpdate.casMismatch ||
+      Boolean(deactivateUpdate?.casMismatch) ||
+      Boolean(rollbackUpdate) ||
       succeededCount < tunnelsArray.length
     );
     const status = hasIncompleteDeletion ? 'partially completed' : 'completed';
@@ -1901,10 +2012,10 @@ const applyTunnelDel = async (devices, user, data) => {
 };
 
 /**
- * Validates a single tunnel for deletion and constructs its atomic CAS deactivation op.
+ * Validates that a tunnel can be safely deleted (no active lock/reprovision or static routes).
  */
-const prepareTunnelDeletionOp = (tunnel, org) => {
-  const { _id, num, deviceA, deviceB } = tunnel;
+const validateTunnelForDeletion = (tunnel, org) => {
+  const { num, deviceA, deviceB } = tunnel;
 
   if (hasActiveTunnelOperation(tunnel)) {
     throw new Error(
@@ -1927,60 +2038,105 @@ const prepareTunnelDeletionOp = (tunnel, org) => {
       );
     }
   });
-
-  return {
-    updateOne: {
-      filter: {
-        _id,
-        org: org._id,
-        isActive: true,
-        pendingTunnelModification: { $ne: true },
-        'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
-      },
-      update: {
-        $set: {
-          isActive: false,
-          deviceAconf: false,
-          deviceBconf: false,
-          pendingTunnelModification: false,
-          endpointReprovision: null,
-          status: 'down',
-          tunnelKeys: null
-        },
-        $inc: { lifecycleGeneration: 1 }
-      },
-      upsert: false
-    }
-  };
 };
 
-/**
- * Queues remove-tunnel jobs and clears in-memory status for a tunnel already
- * atomically deactivated in MongoDB.
- */
-const queueDeletedTunnelRemoval = async (tunnel, user) => {
-  const { isPending, num, deviceA, deviceB, peer } = tunnel;
-
-  let tunnelJobs = [];
-
-  // don't send remove jobs for pending tunnels
-  if (!isPending) {
-    tunnelJobs = await sendRemoveTunnelsJobs([tunnel], user);
+const buildDeletionLockOp = (tunnel, org, deleteToken) => ({
+  updateOne: {
+    filter: {
+      _id: tunnel._id,
+      org: org._id,
+      isActive: true,
+      pendingTunnelModification: { $ne: true },
+      'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+    },
+    update: {
+      $set: {
+        pendingTunnelModification: true,
+        pendingTunnelModificationToken: deleteToken
+      }
+    },
+    upsert: false
   }
+});
 
-  // remove the tunnel status from memory
+const buildDeletionUnlockOp = (tunnel, org, deleteToken) => ({
+  updateOne: {
+    filter: {
+      _id: tunnel._id,
+      org: org._id,
+      isActive: true,
+      pendingTunnelModification: true,
+      pendingTunnelModificationToken: deleteToken
+    },
+    update: {
+      $set: {
+        pendingTunnelModification: false,
+        pendingTunnelModificationToken: null
+      }
+    },
+    upsert: false
+  }
+});
+
+const buildLockedDeactivationOp = (tunnel, org, deleteToken) => ({
+  updateOne: {
+    filter: {
+      _id: tunnel._id,
+      org: org._id,
+      isActive: true,
+      pendingTunnelModification: true,
+      pendingTunnelModificationToken: deleteToken
+    },
+    update: {
+      $set: {
+        isActive: false,
+        deviceAconf: false,
+        deviceBconf: false,
+        pendingTunnelModification: false,
+        pendingTunnelModificationToken: null,
+        endpointReprovision: null,
+        status: 'down',
+        tunnelKeys: null
+      },
+      $inc: { lifecycleGeneration: 1 }
+    },
+    upsert: false
+  }
+});
+
+const buildDirectDeactivationOp = (tunnel, org) => ({
+  updateOne: {
+    filter: {
+      _id: tunnel._id,
+      org: org._id,
+      isActive: true,
+      pendingTunnelModification: { $ne: true },
+      'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+    },
+    update: {
+      $set: {
+        isActive: false,
+        deviceAconf: false,
+        deviceBconf: false,
+        pendingTunnelModification: false,
+        pendingTunnelModificationToken: null,
+        endpointReprovision: null,
+        status: 'down',
+        tunnelKeys: null
+      },
+      $inc: { lifecycleGeneration: 1 }
+    },
+    upsert: false
+  }
+});
+
+const clearTunnelMemoryStatus = (tunnel) => {
+  const { num, deviceA, deviceB, peer } = tunnel;
   const deviceStatus = require('../periodic/deviceStatus')();
   deviceStatus.clearTunnelStatus(deviceA.machineId, num);
   if (!peer) {
     deviceStatus.clearTunnelStatus(deviceB.machineId, num);
   }
-
-  // throw this error after removing from database
-  if (isPending) {
-    throw new Error('Tunnel was in pending state');
-  }
-
-  return tunnelJobs;
 };
 
 /**

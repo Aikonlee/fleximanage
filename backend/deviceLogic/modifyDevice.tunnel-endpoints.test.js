@@ -476,4 +476,89 @@ describe('modifyDevice local tunnel rebuild guard and gateway-only production pa
       }
     }
   });
+
+  it('F2: per-invocation lock ownership token prevents stale finally release from clearing ' +
+     'a reacquired lock owned by another invocation',
+  async () => {
+    const origIfcA = makeWanIfc(ifcAId, '192.168.100.171', '129.203.198.205', '51000');
+    const origIfcB = makeWanIfc(ifcBId, '192.168.100.155', '116.147.67.118', '51001');
+    const origDevA = makeDevice(devAId, 'x4-machine', origIfcA);
+    const origDevB = makeDevice(devBId, 'x1-machine', origIfcB);
+    const newDevA = makeDevice(devAId, 'x4-machine', {
+      ...origIfcA,
+      PublicIP: '129.203.198.206',
+      PublicPort: '52000'
+    });
+
+    setupDbTunnel(newDevA, origDevB, { usePrivateEndpoints: false });
+
+    const liveDbTunnel = {
+      _id: tunnelId.toString(),
+      org: orgId.toString(),
+      pendingTunnelModification: false,
+      pendingTunnelModificationToken: null,
+      endpointReprovision: null
+    };
+
+    const matchesLive = (filter) => {
+      if (filter.pendingTunnelModification?.$ne === true &&
+          liveDbTunnel.pendingTunnelModification === true) {
+        return false;
+      }
+      if (filter.pendingTunnelModification === true &&
+          liveDbTunnel.pendingTunnelModification !== true) {
+        return false;
+      }
+      if ('pendingTunnelModificationToken' in filter &&
+          filter.pendingTunnelModificationToken !== liveDbTunnel.pendingTunnelModificationToken) {
+        return false;
+      }
+      const nin = filter['endpointReprovision.state']?.$nin;
+      if (Array.isArray(nin) && nin.includes(liveDbTunnel.endpointReprovision?.state)) {
+        return false;
+      }
+      return true;
+    };
+
+    mockTunnelsUpdateMany.mockImplementation(async (filter, update) => {
+      if (!matchesLive(filter)) {
+        return { matchedCount: 0, modifiedCount: 0 };
+      }
+      if (update.$set) {
+        Object.assign(liveDbTunnel, update.$set);
+      }
+      return { matchedCount: 1, modifiedCount: 1 };
+    });
+
+    // While Invocation 1 is queueing jobs, simulate external lock recovery + Invocation 2
+    // reacquiring the lock with its own ownership token (non-reprovision state).
+    const otherOwnerToken = 'invocation-2-owner-token';
+    mockAddJob.mockImplementationOnce(async (machineId, username, oId, data, response) => {
+      // Invocation 1 must have persisted a non-empty ownership token on acquire
+      expect(typeof liveDbTunnel.pendingTunnelModificationToken).toBe('string');
+      expect(liveDbTunnel.pendingTunnelModificationToken.length).toBeGreaterThan(0);
+
+      // Simulate reacquire by another owner before Invocation 1 reaches finally
+      liveDbTunnel.pendingTunnelModification = true;
+      liveDbTunnel.pendingTunnelModificationToken = otherOwnerToken;
+      return { id: `${machineId}-job-1`, machineId, data, response };
+    });
+
+    await modifyDevice.apply([origDevA], { username: 'tester' }, {
+      org: orgId.toString(),
+      newDevice: newDevA
+    });
+
+    // Invocation 1's finally MUST NOT have cleared Invocation 2's lock or token!
+    expect(liveDbTunnel.pendingTunnelModification).toBe(true);
+    expect(liveDbTunnel.pendingTunnelModificationToken).toBe(otherOwnerToken);
+
+    // Verify release filter explicitly included Invocation 1's own token
+    const releaseCall = mockTunnelsUpdateMany.mock.calls.find(
+      ([, upd]) => upd.$set?.pendingTunnelModification === false
+    );
+    expect(releaseCall).toBeDefined();
+    expect(releaseCall[0].pendingTunnelModificationToken).toBeTruthy();
+    expect(releaseCall[0].pendingTunnelModificationToken).not.toBe(otherOwnerToken);
+  });
 });

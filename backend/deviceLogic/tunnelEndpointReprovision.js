@@ -133,6 +133,42 @@ function withExpiredPreparingLeaseFilter (filter, now) {
   return { ...filter, $and: [...existingAnd, leaseCondition] };
 }
 
+function withActivePreparingLeaseFilter (filter, now) {
+  const leaseCondition = {
+    'endpointReprovision.leaseExpiresAt': { $gt: now }
+  };
+  const existingAnd = Array.isArray(filter.$and) ? filter.$and : [];
+  return { ...filter, $and: [...existingAnd, leaseCondition] };
+}
+
+async function assertAndRenewPreparingLease ({
+  opBaseFilter,
+  preparingState,
+  side,
+  otherSide = null
+}) {
+  const now = new Date();
+  const nextLease = new Date(now.getTime() + PREPARING_LEASE_MS);
+  const filter = {
+    ...opBaseFilter,
+    'endpointReprovision.state': preparingState,
+    [`endpointReprovision.${side}.status`]: 'pending'
+  };
+  if (otherSide) {
+    filter[`endpointReprovision.${otherSide}.status`] = { $nin: SIDE_FAILURE_STATUSES };
+  }
+  const res = await Tunnels.updateOne(
+    withActivePreparingLeaseFilter(filter, now),
+    {
+      $set: {
+        'endpointReprovision.leaseExpiresAt': nextLease,
+        'endpointReprovision.updatedAt': now
+      }
+    }
+  );
+  return Boolean(res && res.matchedCount > 0);
+}
+
 function scrubTaskPayload (tasks) {
   if (!Array.isArray(tasks)) return [];
   return tasks.map(t => ({
@@ -449,6 +485,7 @@ async function tryCommitOperation (tunnelDoc, operationId, expectedState) {
         ...buildAdvancedOptionsUpdate(tunnelDoc, committedUsePrivate),
         lifecycleGeneration: tunnelGeneration,
         pendingTunnelModification: false,
+        pendingTunnelModificationToken: null,
         'endpointReprovision.tunnelGeneration': tunnelGeneration,
         'endpointReprovision.state': terminalState,
         'endpointReprovision.leaseExpiresAt': null,
@@ -639,7 +676,6 @@ const complete = async (jobId, data) => {
       ? await tryCommitOperation(updated, operationId, opState)
       : updated;
 
-    await scrubQueueJobSecrets(jobIdStr);
     return result;
   } catch (err) {
     logger.error('Tunnel endpoint reprovision complete callback failed', {
@@ -654,6 +690,8 @@ const complete = async (jobId, data) => {
       }
     });
     return null;
+  } finally {
+    await scrubQueueJobSecrets(jobIdStr);
   }
 };
 
@@ -686,9 +724,6 @@ const error = async (jobId, res) => {
       status: 'failed',
       errorMessage: payload.error || 'Device reprovision job failed'
     });
-    if (failedDoc) {
-      await scrubQueueJobSecrets(jobIdStr);
-    }
     return failedDoc;
   } catch (err) {
     logger.error('Tunnel endpoint reprovision error callback failed', {
@@ -702,6 +737,8 @@ const error = async (jobId, res) => {
       }
     });
     return null;
+  } finally {
+    await scrubQueueJobSecrets(jobIdStr);
   }
 };
 
@@ -860,6 +897,7 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
         status: 'failed',
         errorMessage: summary.error || 'Job failed in device queue'
       });
+      await scrubQueueJobSecrets(sideInfo.jobId);
       changed = true;
     } else if (summary.state === 'missing') {
       await markSideFailed({
@@ -927,7 +965,7 @@ async function enqueueSideJob ({
         machineId
       }
     },
-    { priority: 'normal', attempts: 1, removeOnComplete: true },
+    { priority: 'normal', attempts: 1, removeOnComplete: false },
     null
   );
   if (!job || job.id == null) {
@@ -959,15 +997,15 @@ async function finalizeQueuedState ({
     'endpointReprovision.operationId': operationId
   }, tunnelGeneration);
 
-  // 1. Only write deviceB fields if deviceB is still pending (never clobber fast callbacks
-  //    or uncertain state: completed/failed/removed/enqueue_uncertain)
+  // 1. Only write deviceB fields if deviceB is still pending and preparing lease is active
+  //    (never clobber fast callbacks or uncertain state, and refuse expired lease)
   if (sideBUpdate) {
     await Tunnels.findOneAndUpdate(
-      {
+      withActivePreparingLeaseFilter({
         ...baseFilter,
         'endpointReprovision.state': preparingState,
         'endpointReprovision.deviceB.status': 'pending'
-      },
+      }, now),
       {
         $set: {
           'endpointReprovision.deviceB.jobId': sideBUpdate.jobId,
@@ -984,7 +1022,7 @@ async function finalizeQueuedState ({
   // 2. Re-read authoritative state after side B write so concurrent fast callbacks are observed
   let doc = await Tunnels.findOne(baseFilter);
   if (!doc || !doc.endpointReprovision) {
-    throw createHttpError(500, 'Failed to persist queued endpoint reprovision state');
+    throw createHttpError(409, 'Preparing operation ownership lost during finalization');
   }
 
   // Backfill deviceB.jobId ONLY if still null without touching status/error
@@ -1005,21 +1043,23 @@ async function finalizeQueuedState ({
     if (backfilled) doc = backfilled;
   }
 
-  // 3. CAS transition from preparingState ONLY if state is unchanged (and no side failed
-  //    when transitioning to queuedState); re-read/reconcile on CAS miss
+  // 3. CAS transition from preparingState ONLY if state is unchanged and lease is active
+  //    (when transitioning to queuedState); re-read/reconcile on CAS miss
   const op = doc.endpointReprovision;
   if (op.state === preparingState) {
     const anySideFailed = [op.deviceA?.status, op.deviceB?.status].some(
       s => SIDE_FAILURE_STATUSES.includes(s)
     );
     const nextState = anySideFailed ? failedState : queuedState;
-    const casFilter = {
+    const transitionNow = new Date();
+    let casFilter = {
       ...baseFilter,
       'endpointReprovision.state': preparingState
     };
     if (!anySideFailed) {
       casFilter['endpointReprovision.deviceA.status'] = { $nin: SIDE_FAILURE_STATUSES };
       casFilter['endpointReprovision.deviceB.status'] = { $nin: SIDE_FAILURE_STATUSES };
+      casFilter = withActivePreparingLeaseFilter(casFilter, transitionNow);
     }
 
     const transitioned = await Tunnels.findOneAndUpdate(
@@ -1028,7 +1068,7 @@ async function finalizeQueuedState ({
         $set: {
           'endpointReprovision.state': nextState,
           'endpointReprovision.leaseExpiresAt': null,
-          'endpointReprovision.updatedAt': new Date()
+          'endpointReprovision.updatedAt': transitionNow
         }
       },
       { new: true }
@@ -1038,7 +1078,7 @@ async function finalizeQueuedState ({
     } else {
       const refreshed = await Tunnels.findOne(baseFilter);
       if (!refreshed || !refreshed.endpointReprovision) {
-        throw createHttpError(500, 'Failed to persist queued endpoint reprovision state');
+        throw createHttpError(409, 'Preparing operation ownership lost during finalization');
       }
       doc = refreshed;
       const refreshedOp = doc.endpointReprovision;
@@ -1062,6 +1102,8 @@ async function finalizeQueuedState ({
             { new: true }
           );
           if (failedDoc) doc = failedDoc;
+        } else {
+          throw createHttpError(409, 'Preparing lease expired before finalization');
         }
       }
     }
@@ -1106,16 +1148,17 @@ async function executeSideQueueSequence ({
 
   const renewPreparingLease = async () => {
     try {
-      const nextLease = new Date(Date.now() + PREPARING_LEASE_MS);
+      const now = new Date();
+      const nextLease = new Date(now.getTime() + PREPARING_LEASE_MS);
       await Tunnels.updateOne(
-        {
+        withActivePreparingLeaseFilter({
           ...opBaseFilter,
           'endpointReprovision.state': preparingState
-        },
+        }, now),
         {
           $set: {
             'endpointReprovision.leaseExpiresAt': nextLease,
-            'endpointReprovision.updatedAt': new Date()
+            'endpointReprovision.updatedAt': now
           }
         }
       );
@@ -1182,13 +1225,14 @@ async function executeSideQueueSequenceInner ({
   const restorePriorLockBeforeAnyJob = async () => {
     try {
       await Tunnels.updateOne(
-        {
+        withActivePreparingLeaseFilter({
           ...opBaseFilter,
           'endpointReprovision.state': preparingState
-        },
+        }, new Date()),
         {
           $set: {
             pendingTunnelModification: priorPendingFlag === true,
+            pendingTunnelModificationToken: null,
             endpointReprovision: priorEndpointReprovision
           }
         }
@@ -1241,6 +1285,25 @@ async function executeSideQueueSequenceInner ({
   // Enqueue Device A
   let jobAId = null;
   if (needA) {
+    const stillOwnsBeforeA = await assertAndRenewPreparingLease({
+      opBaseFilter,
+      preparingState,
+      side: 'deviceA'
+    });
+    if (!stillOwnsBeforeA) {
+      return {
+        code: 409,
+        body: {
+          status: 'lease_expired',
+          reprovisioned: false,
+          rollbackRequired: false,
+          operationId,
+          ids: jobIds,
+          message: 'Preparing lease expired or operation ownership lost before queueing deviceA'
+        }
+      };
+    }
+
     try {
       jobAId = await enqueueSideJob({
         machineId: deviceA.machineId,
@@ -1268,11 +1331,11 @@ async function executeSideQueueSequenceInner ({
       // Kue saved the job before updateSyncState failed -> keep durable lock without clobbering
       const now = new Date();
       const uncertainRes = await Tunnels.updateOne(
-        {
+        withActivePreparingLeaseFilter({
           ...opBaseFilter,
           'endpointReprovision.state': preparingState,
           'endpointReprovision.deviceA.status': 'pending'
-        },
+        }, now),
         {
           $set: {
             pendingTunnelModification: true,
@@ -1291,10 +1354,10 @@ async function executeSideQueueSequenceInner ({
       );
       if (!uncertainRes || uncertainRes.matchedCount === 0) {
         await Tunnels.updateOne(
-          {
+          withActivePreparingLeaseFilter({
             ...opBaseFilter,
             'endpointReprovision.state': preparingState
-          },
+          }, now),
           {
             $set: {
               pendingTunnelModification: true,
@@ -1323,11 +1386,11 @@ async function executeSideQueueSequenceInner ({
     try {
       const now = new Date();
       let docA = await Tunnels.findOneAndUpdate(
-        {
+        withActivePreparingLeaseFilter({
           ...opBaseFilter,
           'endpointReprovision.state': preparingState,
           'endpointReprovision.deviceA.status': 'pending'
-        },
+        }, now),
         {
           $set: {
             'endpointReprovision.deviceA.jobId': jobAId,
@@ -1343,7 +1406,17 @@ async function executeSideQueueSequenceInner ({
       if (!docA) {
         docA = await Tunnels.findOne(opBaseFilter);
         if (!docA || !docA.endpointReprovision) {
-          throw new Error('Tunnel operation record missing while persisting job A');
+          return {
+            code: 409,
+            body: {
+              status: 'lease_expired',
+              reprovisioned: false,
+              rollbackRequired: true,
+              operationId,
+              ids: jobIds,
+              message: 'Preparing operation ownership lost while persisting deviceA job'
+            }
+          };
         }
         if (docA.endpointReprovision.deviceA?.jobId == null) {
           const backfilledA = await Tunnels.findOneAndUpdate(
@@ -1363,8 +1436,24 @@ async function executeSideQueueSequenceInner ({
         }
         const opA = docA.endpointReprovision;
         const sideAFailed = SIDE_FAILURE_STATUSES.includes(opA.deviceA?.status);
+        const leaseExpiredA = opA.state === preparingState && isPreparingLeaseExpired(opA);
+        if (leaseExpiredA) {
+          return {
+            code: 409,
+            body: {
+              status: 'lease_expired',
+              reprovisioned: false,
+              rollbackRequired: true,
+              operationId,
+              ids: jobIds,
+              message: 'Preparing lease expired while persisting deviceA job',
+              tunnel: sanitizeTunnelSummary(docA),
+              endpointReprovision: sanitizeReprovisionState(opA)
+            }
+          };
+        }
         if (opA.state !== preparingState || sideAFailed) {
-          if (needB && opA.deviceB?.status === 'pending') {
+          if (sideAFailed && needB && opA.deviceB?.status === 'pending') {
             const markedB = await Tunnels.findOneAndUpdate(
               {
                 ...opBaseFilter,
@@ -1381,7 +1470,7 @@ async function executeSideQueueSequenceInner ({
             );
             if (markedB) docA = markedB;
           }
-          if (docA.endpointReprovision?.state === preparingState) {
+          if (sideAFailed && docA.endpointReprovision?.state === preparingState) {
             const failedDocA = await Tunnels.findOneAndUpdate(
               {
                 ...opBaseFilter,
@@ -1399,7 +1488,7 @@ async function executeSideQueueSequenceInner ({
             if (failedDocA) docA = failedDocA;
           }
           return {
-            code: 502,
+            code: sideAFailed ? 502 : 409,
             body: {
               status: docA.endpointReprovision?.state || failedState,
               reprovisioned: false,
@@ -1407,7 +1496,9 @@ async function executeSideQueueSequenceInner ({
               operationId,
               ids: jobIds,
               message: docA.endpointReprovision?.lastError ||
-                'Device A job failed before device B enqueue',
+                (sideAFailed
+                  ? 'Device A job failed before device B enqueue'
+                  : 'Preparing operation state changed before device B enqueue'),
               tunnel: sanitizeTunnelSummary(docA),
               endpointReprovision: sanitizeReprovisionState(docA.endpointReprovision)
             }
@@ -1418,10 +1509,10 @@ async function executeSideQueueSequenceInner ({
       // Do NOT clear pendingTunnelModification; job A is already queued
       try {
         await Tunnels.updateOne(
-          {
+          withActivePreparingLeaseFilter({
             ...opBaseFilter,
             'endpointReprovision.state': preparingState
-          },
+          }, new Date()),
           {
             $set: {
               pendingTunnelModification: true,
@@ -1457,11 +1548,11 @@ async function executeSideQueueSequenceInner ({
       const reason = `Device ${devBLabel} disconnected before job enqueue`;
       const now = new Date();
       let partialDoc = await Tunnels.findOneAndUpdate(
-        {
+        withActivePreparingLeaseFilter({
           ...opBaseFilter,
           'endpointReprovision.state': preparingState,
           'endpointReprovision.deviceB.status': 'pending'
-        },
+        }, now),
         {
           $set: {
             pendingTunnelModification: true,
@@ -1495,6 +1586,26 @@ async function executeSideQueueSequenceInner ({
       };
     }
 
+    const stillOwnsBeforeB = await assertAndRenewPreparingLease({
+      opBaseFilter,
+      preparingState,
+      side: 'deviceB',
+      otherSide: needA ? 'deviceA' : null
+    });
+    if (!stillOwnsBeforeB) {
+      return {
+        code: 409,
+        body: {
+          status: 'lease_expired',
+          reprovisioned: false,
+          rollbackRequired: jobIds.length > 0,
+          operationId,
+          ids: jobIds,
+          message: 'Preparing lease expired or operation ownership lost before queueing deviceB'
+        }
+      };
+    }
+
     try {
       jobBId = await enqueueSideJob({
         machineId: deviceB.machineId,
@@ -1516,11 +1627,11 @@ async function executeSideQueueSequenceInner ({
       if (uncertainBId) jobIds.push(uncertainBId);
       const now = new Date();
       let partialDoc = await Tunnels.findOneAndUpdate(
-        {
+        withActivePreparingLeaseFilter({
           ...opBaseFilter,
           'endpointReprovision.state': preparingState,
           'endpointReprovision.deviceB.status': 'pending'
-        },
+        }, now),
         {
           $set: {
             pendingTunnelModification: true,
@@ -1540,10 +1651,10 @@ async function executeSideQueueSequenceInner ({
       );
       if (!partialDoc) {
         partialDoc = await Tunnels.findOneAndUpdate(
-          {
+          withActivePreparingLeaseFilter({
             ...opBaseFilter,
             'endpointReprovision.state': preparingState
-          },
+          }, now),
           {
             $set: {
               pendingTunnelModification: true,
@@ -1587,17 +1698,30 @@ async function executeSideQueueSequenceInner ({
       sideBUpdate: needB ? { jobId: jobBId, status: 'queued' } : null
     });
   } catch (persistBErr) {
+    if (persistBErr.status === 409) {
+      return {
+        code: 409,
+        body: {
+          status: 'lease_expired',
+          reprovisioned: false,
+          rollbackRequired: true,
+          operationId,
+          ids: jobIds,
+          message: persistBErr.message
+        }
+      };
+    }
     // Best-effort fallback to mark failed state without clobbering progressed side B
     try {
       const now = new Date();
       let updatedFallback = null;
       if (needB && jobBId) {
         updatedFallback = await Tunnels.updateOne(
-          {
+          withActivePreparingLeaseFilter({
             ...opBaseFilter,
             'endpointReprovision.state': preparingState,
             'endpointReprovision.deviceB.status': 'pending'
-          },
+          }, now),
           {
             $set: {
               pendingTunnelModification: true,
@@ -1615,10 +1739,10 @@ async function executeSideQueueSequenceInner ({
       }
       if (!updatedFallback || updatedFallback.matchedCount === 0) {
         await Tunnels.updateOne(
-          {
+          withActivePreparingLeaseFilter({
             ...opBaseFilter,
             'endpointReprovision.state': preparingState
-          },
+          }, now),
           {
             $set: {
               pendingTunnelModification: true,
@@ -1871,6 +1995,7 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
       $set: {
         lifecycleGeneration: tunnelGeneration,
         pendingTunnelModification: true,
+        pendingTunnelModificationToken: null,
         endpointReprovision: {
           operationId,
           tunnelGeneration,
@@ -2106,6 +2231,7 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
       $set: {
         lifecycleGeneration: tunnelGeneration,
         pendingTunnelModification: true,
+        pendingTunnelModificationToken: null,
         endpointReprovision: {
           operationId,
           tunnelGeneration,
@@ -2207,10 +2333,10 @@ async function getReprovisionStatus ({ tunnelId, orgList }) {
   const preparingLeaseExpired = isPreparingLeaseExpired(op);
 
   const effectiveQueueStateA = (op?.deviceA?.status === 'completed' && queueA.state === 'missing')
-    ? 'removed_on_complete'
+    ? 'pruned'
     : queueA.state;
   const effectiveQueueStateB = (op?.deviceB?.status === 'completed' && queueB.state === 'missing')
-    ? 'removed_on_complete'
+    ? 'pruned'
     : queueB.state;
 
   const rollbackRequired = Boolean(

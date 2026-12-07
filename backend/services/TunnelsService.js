@@ -476,6 +476,7 @@ class TunnelsService {
           $set: {
             isActive: false,
             pendingTunnelModification: false,
+            pendingTunnelModificationToken: null,
             endpointReprovision: null
           },
           $inc: { lifecycleGeneration: 1 }

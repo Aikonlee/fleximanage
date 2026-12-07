@@ -273,6 +273,11 @@ const tunnelSchema = new Schema({
     type: Boolean,
     default: false
   },
+  // Per-invocation ownership token for CAS lock release
+  pendingTunnelModificationToken: {
+    type: String,
+    default: null
+  },
   // Durable state machine for single-tunnel in-place endpoint reprovision/rollback
   endpointReprovision: {
     type: endpointReprovisionSchema,

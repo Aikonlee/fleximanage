@@ -106,7 +106,13 @@ const deviceProcessor = async (job) => {
             { params: { sendAttempts }, job: job });
           return resolve(false);
         } else if (remaining <= 1) {
-          dispatcher.error(job.id, job.data.response);
+          try {
+            await dispatcher.error(job.id, job.data.response);
+          } catch (cbErr) {
+            logger.error('Dispatcher error callback failed', {
+              params: { jobId: job.id, err: cbErr.message }
+            });
+          }
         }
         if (error.message === 'Send Timeout') {
           // If the device paused, reject doesn't mark the job as failed
@@ -146,7 +152,13 @@ const deviceProcessor = async (job) => {
           ...job.data.response,
           data: { ...job.data.response.data, agentMessage: results.message }
         };
-        dispatcher.complete(job.id, response);
+        try {
+          await dispatcher.complete(job.id, response);
+        } catch (cbErr) {
+          logger.error('Dispatcher complete callback failed', {
+            params: { jobId: job.id, err: cbErr.message }
+          });
+        }
         // Device configuration hash is included in every job
         // response. Use it to update the device's sync status
         try {

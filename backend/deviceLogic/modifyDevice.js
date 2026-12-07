@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const crypto = require('crypto');
 const configs = require('../configs')();
 const deviceQueues = require('../utils/deviceQueue')(
   configs.get('kuePrefix'),
@@ -544,6 +545,7 @@ const queueModifyDeviceJob = async (
   //
   // For these reasons, we need sometimes to remove or add tunnels.
   const modifiedTunnelIds = [];
+  const lockToken = crypto.randomUUID();
   try {
     const tunnels = await tunnelsModel
       .find({
@@ -759,7 +761,7 @@ const queueModifyDeviceJob = async (
         continue;
       }
 
-      const lockResult = await setTunnelsPendingInDB([tunnel._id], org, true);
+      const lockResult = await setTunnelsPendingInDB([tunnel._id], org, true, lockToken);
       const lockAcquired = Boolean(
         lockResult && (
           (typeof lockResult.modifiedCount === 'number' && lockResult.modifiedCount > 0) ||
@@ -803,7 +805,7 @@ const queueModifyDeviceJob = async (
     });
   } finally {
     if (modifiedTunnelIds.length > 0) {
-      await setTunnelsPendingInDB(modifiedTunnelIds, org, false);
+      await setTunnelsPendingInDB(modifiedTunnelIds, org, false, lockToken);
     }
   }
 
@@ -864,7 +866,10 @@ const setJobPendingInDB = (deviceID, org, flag) => {
  * @param  {boolean} flag     the value of the flag
  * @return {Promise}          a promise for updating the flab in the database
  */
-const setTunnelsPendingInDB = (tunnelIDs, org, flag) => {
+const setTunnelsPendingInDB = (tunnelIDs, org, flag, lockToken = null) => {
+  if (!lockToken || typeof lockToken !== 'string') {
+    return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+  }
   const filter = flag
     ? {
         _id: { $in: tunnelIDs },
@@ -876,11 +881,21 @@ const setTunnelsPendingInDB = (tunnelIDs, org, flag) => {
         _id: { $in: tunnelIDs },
         org: org,
         pendingTunnelModification: true,
+        pendingTunnelModificationToken: lockToken,
         'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+      };
+  const updateSet = flag
+    ? {
+        pendingTunnelModification: true,
+        pendingTunnelModificationToken: lockToken
+      }
+    : {
+        pendingTunnelModification: false,
+        pendingTunnelModificationToken: null
       };
   return tunnelsModel.updateMany(
     filter,
-    { $set: { pendingTunnelModification: flag } },
+    { $set: updateSet },
     { upsert: false }
   );
 };

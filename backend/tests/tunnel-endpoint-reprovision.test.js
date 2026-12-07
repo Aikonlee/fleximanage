@@ -2015,60 +2015,79 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
       expect(tX1X4.endpointReprovision.deviceB.status).toBe('queued');
     });
 
-  it('R5: uses removeOnComplete:true with durable DB terminal status and scrubs PSK on failure',
-    async () => {
-      const startRes = await httpRequest({
-        method: 'POST',
-        urlPath: reprovUrl(),
-        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
-      });
-      expect(startRes.status).toBe(202);
-      expect(mockAddJob).toHaveBeenCalledTimes(2);
-      for (const call of mockAddJob.mock.calls) {
-        expect(call[5].removeOnComplete).toBe(true);
-      }
-
-      const [jobAId, jobBId] = startRes.body.ids;
-      const jobA = jobsById.get(jobAId);
-      const jobB = jobsById.get(jobBId);
-
-      // Simulate Kue removing completed jobs from Redis upon completion
-      await dispatcher.complete(jobAId, jobA.data.response);
-      jobsById.delete(jobAId);
-      await dispatcher.complete(jobBId, jobB.data.response);
-      jobsById.delete(jobBId);
-
-      // Durable terminal status preserved in DB; readback shows converged and no rollbackRequired
-      expect(tX1X4.endpointReprovision.state).toBe('completed');
-      expect(tX1X4.pendingTunnelModification).toBe(false);
-      const doneReadback = await httpRequest({
-        method: 'GET',
-        urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
-      });
-      expect(doneReadback.status).toBe(200);
-      expect(doneReadback.body.readback.converged).toBe(true);
-      expect(doneReadback.body.readback.rollbackRequired).toBe(false);
-      expect(doneReadback.body.readback.deviceA.dbStatus).toBe('completed');
-      expect(doneReadback.body.readback.deviceA.queueJobState).toBe('removed_on_complete');
-      expect(doneReadback.body.readback.deviceB.queueJobState).toBe('removed_on_complete');
-      assertNoKeysLeaked(doneReadback.raw);
-
-      // Start rollback and fail Job B -> failed job remaining in Redis MUST have PSK scrubbed
-      mockAddJob.mockClear();
-      const rbRes = await httpRequest({
-        method: 'POST',
-        urlPath: rollbackUrl(),
-        body: { target: canaryTargetGuard() }
-      });
-      expect(rbRes.status).toBe(202);
-      const [, rbJobBId] = rbRes.body.ids;
-      const rbJobB = jobsById.get(rbJobBId);
-      rbJobB._state = 'failed';
-      await dispatcher.error(rbJobBId, rbJobB.data.response);
-
-      expect(rbJobB.set).toHaveBeenCalledWith('data', expect.any(String), expect.any(Function));
-      assertNoKeysLeaked(rbJobB.data);
+  it('R5: uses bounded retention (removeOnComplete:false) with secret-scrubbed terminal markers ' +
+     'on both completion and failure',
+  async () => {
+    const startRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
     });
+    expect(startRes.status).toBe(202);
+    expect(mockAddJob).toHaveBeenCalledTimes(2);
+    for (const call of mockAddJob.mock.calls) {
+      expect(call[5].removeOnComplete).toBe(false);
+    }
+
+    const [jobAId, jobBId] = startRes.body.ids;
+    const jobA = jobsById.get(jobAId);
+    const jobB = jobsById.get(jobBId);
+
+    // Complete both jobs -> retained in Kue as secret-scrubbed terminal markers (zero PSK keys)
+    jobA._state = 'complete';
+    await dispatcher.complete(jobAId, jobA.data.response);
+    jobB._state = 'complete';
+    await dispatcher.complete(jobBId, jobB.data.response);
+
+    expect(jobA.set).toHaveBeenCalledWith('data', expect.any(String), expect.any(Function));
+    expect(jobB.set).toHaveBeenCalledWith('data', expect.any(String), expect.any(Function));
+    assertNoKeysLeaked(jobA.data);
+    assertNoKeysLeaked(jobB.data);
+
+    // Durable terminal status preserved in DB; readback shows retained complete markers
+    expect(tX1X4.endpointReprovision.state).toBe('completed');
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    const retainedReadback = await httpRequest({
+      method: 'GET',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+    });
+    expect(retainedReadback.status).toBe(200);
+    expect(retainedReadback.body.readback.converged).toBe(true);
+    expect(retainedReadback.body.readback.rollbackRequired).toBe(false);
+    expect(retainedReadback.body.readback.deviceA.dbStatus).toBe('completed');
+    expect(retainedReadback.body.readback.deviceA.queueJobState).toBe('complete');
+    expect(retainedReadback.body.readback.deviceB.queueJobState).toBe('complete');
+    assertNoKeysLeaked(retainedReadback.raw);
+
+    // After periodic bounded retention prunes completed markers, readback still reports converged
+    jobsById.delete(jobAId);
+    jobsById.delete(jobBId);
+    const prunedReadback = await httpRequest({
+      method: 'GET',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+    });
+    expect(prunedReadback.status).toBe(200);
+    expect(prunedReadback.body.readback.converged).toBe(true);
+    expect(prunedReadback.body.readback.rollbackRequired).toBe(false);
+    expect(prunedReadback.body.readback.deviceA.queueJobState).toBe('pruned');
+    expect(prunedReadback.body.readback.deviceB.queueJobState).toBe('pruned');
+
+    // Start rollback and fail Job B -> failed job remaining in Redis MUST have PSK scrubbed
+    mockAddJob.mockClear();
+    const rbRes = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRes.status).toBe(202);
+    const [, rbJobBId] = rbRes.body.ids;
+    const rbJobB = jobsById.get(rbJobBId);
+    rbJobB._state = 'failed';
+    await dispatcher.error(rbJobBId, rbJobB.data.response);
+
+    expect(rbJobB.set).toHaveBeenCalledWith('data', expect.any(String), expect.any(Function));
+    assertNoKeysLeaked(rbJobB.data);
+  });
 
   it('R6: fast side failure during rollback finalize reports 502 rollback_failed, not 202 pending',
     async () => {
@@ -2233,4 +2252,123 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
       assertCanaryIdentityPreserved(false);
       assertOtherFivePairsUntouched();
     });
+
+  it('F4-lease: enforces unexpired lease+operationId CAS before each enqueue and on persist; ' +
+     'stale worker refuses to enqueue after lease expiry or recovery',
+  async () => {
+    const defaultAddJob = mockAddJob.getMockImplementation();
+
+    // Case 1: Lease expires BEFORE Device A enqueue (and recovery has not yet run) ->
+    //         stale worker MUST refuse to enqueue A or B and leave DB untouched
+    const origFindOneAndUpdate = Tunnels.findOneAndUpdate.getMockImplementation();
+    let expiredBeforeA = false;
+    Tunnels.findOneAndUpdate.mockImplementation((filter, update, options) => {
+      const res = origFindOneAndUpdate(filter, update, options);
+      if (!expiredBeforeA && update.$set?.endpointReprovision?.state === 'preparing') {
+        expiredBeforeA = true;
+        // Simulate worker stalling past leaseExpiresAt right after acquiring lock
+        tX1X4.endpointReprovision.leaseExpiresAt = new Date(Date.now() - 5000).toISOString();
+      }
+      return res;
+    });
+
+    const staleBeforeARes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    Tunnels.findOneAndUpdate.mockImplementation(origFindOneAndUpdate);
+
+    expect(staleBeforeARes.status).toBe(409);
+    expect(mockAddJob).not.toHaveBeenCalled();
+    expect(tX1X4.endpointReprovision.state).toBe('preparing');
+
+    // Recover the expired op cleanly via rollback
+    const recover1 = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(recover1.status).toBe(202);
+    for (const jid of recover1.body.ids) {
+      await dispatcher.complete(jid, jobsById.get(jid).data.response);
+    }
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+
+    // Case 2: Worker 1 queues Device A, then stalls -> lease expires -> recovery/rollback
+    //         takes over with new operationId -> stale Worker 1 wakes up before Device B enqueue:
+    //         MUST refuse to enqueue Device B and MUST NOT clobber Worker 2's rollback!
+    mockAddJob.mockClear();
+    let releaseWorker1;
+    const worker1AtPause = new Promise((resolve) => {
+      mockAddJob.mockImplementationOnce(async (...args) => {
+        const jobA = await defaultAddJob(...args);
+        resolve(jobA);
+        await new Promise((resolve) => { releaseWorker1 = resolve; });
+        return jobA;
+      });
+    });
+
+    const worker1Promise = httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+
+    await worker1AtPause;
+    // Expire Worker 1's lease and run rollback recovery (Worker 2)
+    tX1X4.endpointReprovision.leaseExpiresAt = new Date(Date.now() - 5000).toISOString();
+
+    const worker2Rb = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(worker2Rb.status).toBe(202);
+    const worker2OpId = worker2Rb.body.operationId;
+    const worker2Jobs = [...worker2Rb.body.ids];
+    const addJobCallsAfterWorker2 = mockAddJob.mock.calls.length;
+
+    // Now wake stale Worker 1 -> MUST refuse to enqueue Device B and MUST NOT clobber Worker 2!
+    releaseWorker1();
+    const worker1Res = await worker1Promise;
+
+    expect(worker1Res.status).toBe(409);
+    // ZERO additional jobs enqueued by stale Worker 1 after Worker 2 took over!
+    expect(mockAddJob.mock.calls.length).toBe(addJobCallsAfterWorker2);
+    expect(tX1X4.endpointReprovision.operationId).toBe(worker2OpId);
+    expect(tX1X4.endpointReprovision.state).toBe('rollback_queued');
+
+    // Worker 2 completes cleanly
+    for (const jid of worker2Jobs) {
+      await dispatcher.complete(jid, jobsById.get(jid).data.response);
+    }
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+
+    // Case 3: Lease expires AFTER Device B enqueue, BEFORE finalizeQueuedState ->
+    //         finalizeQueuedState MUST refuse stale owner and NOT transition to queued/completed
+    mockAddJob.mockClear();
+    mockAddJob
+      .mockImplementationOnce(defaultAddJob)
+      .mockImplementationOnce(async (...args) => {
+        const jobB = await defaultAddJob(...args);
+        // Lease expires right before finalizeQueuedState runs
+        tX1X4.endpointReprovision.leaseExpiresAt = new Date(Date.now() - 5000).toISOString();
+        return jobB;
+      });
+
+    const staleFinalizeRes = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(staleFinalizeRes.status).toBe(409);
+    expect(tX1X4.endpointReprovision.state).not.toBe('queued');
+    expect(tX1X4.endpointReprovision.state).not.toBe('completed');
+    expect(tX1X4.pendingTunnelModification).toBe(true);
+    expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
+    assertOtherFivePairsUntouched();
+  });
 });

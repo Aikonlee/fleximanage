@@ -237,4 +237,144 @@ describe('applyTunnelDel bulkWrite CAS mismatch fail-closed', () => {
       await expect(run(makeActiveTunnel())).rejects.toThrow('mongo write error');
       expect(mockAddJob).not.toHaveBeenCalled();
     });
+
+  test('F1-delete: queue failure during sendRemoveTunnelsJobs never leaves inactive tunnel ' +
+       'and restores exact original doc, PSK keys, and lifecycleGeneration',
+  async () => {
+    const origKeys = {
+      key1: '11'.repeat(16),
+      key2: '22'.repeat(16),
+      key3: '33'.repeat(16),
+      key4: '44'.repeat(16)
+    };
+    const origEndReprov = { operationId: 'prev-op', state: 'completed', tunnelGeneration: 3 };
+    const dbDoc = makeActiveTunnel({
+      _id: 'tun1',
+      isActive: true,
+      deviceAconf: true,
+      deviceBconf: true,
+      status: 'up',
+      pendingTunnelModification: false,
+      pendingTunnelModificationToken: null,
+      lifecycleGeneration: 3,
+      tunnelKeys: { ...origKeys },
+      endpointReprovision: { ...origEndReprov }
+    });
+
+    const matchesFilter = (doc, filter) => {
+      for (const [k, v] of Object.entries(filter)) {
+        const actual = k.split('.').reduce((a, p) => (a == null ? undefined : a[p]), doc);
+        if (v && typeof v === 'object' && '$ne' in v) {
+          if (actual === v.$ne) return false;
+        } else if (v && typeof v === 'object' && '$nin' in v) {
+          if (v.$nin.includes(actual)) return false;
+        } else if (String(actual) !== String(v)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    tunnelsModel.bulkWrite.mockImplementation(async (ops) => {
+      let matchedCount = 0;
+      let modifiedCount = 0;
+      for (const op of ops) {
+        if (op.updateOne && matchesFilter(dbDoc, op.updateOne.filter)) {
+          if (op.updateOne.update.$set) {
+            Object.assign(dbDoc, op.updateOne.update.$set);
+          }
+          if (op.updateOne.update.$inc) {
+            for (const [k, d] of Object.entries(op.updateOne.update.$inc)) {
+              dbDoc[k] = (dbDoc[k] ?? 0) + d;
+            }
+          }
+          matchedCount += 1;
+          modifiedCount += 1;
+        }
+      }
+      return { matchedCount, modifiedCount };
+    });
+
+    mockAddJob.mockRejectedValueOnce(new Error('Redis ECONNREFUSED'));
+
+    const res = await run({ ...dbDoc, tunnelKeys: { ...origKeys } });
+
+    expect(res.status).not.toBe('completed');
+    expect(res.ids).toEqual([]);
+    expect(dbDoc.isActive).toBe(true);
+    expect(dbDoc.deviceAconf).toBe(true);
+    expect(dbDoc.deviceBconf).toBe(true);
+    expect(dbDoc.status).toBe('up');
+    expect(dbDoc.pendingTunnelModification).toBe(false);
+    expect(dbDoc.pendingTunnelModificationToken).toBeNull();
+    expect(dbDoc.lifecycleGeneration).toBe(3);
+    expect(dbDoc.tunnelKeys).toEqual(origKeys);
+    expect(dbDoc.endpointReprovision).toEqual(origEndReprov);
+  });
+
+  test('F1-delete: partial queue failure (deviceA queued, deviceB fails) preserves active ' +
+       'doc/keys/generation and never reports completed',
+  async () => {
+    const origKeys = {
+      key1: 'aa'.repeat(16),
+      key2: 'bb'.repeat(16),
+      key3: 'cc'.repeat(16),
+      key4: 'dd'.repeat(16)
+    };
+    const dbDoc = makeActiveTunnel({
+      _id: 'tun1',
+      isActive: true,
+      deviceAconf: true,
+      deviceBconf: true,
+      status: 'up',
+      pendingTunnelModification: false,
+      pendingTunnelModificationToken: null,
+      lifecycleGeneration: 5,
+      tunnelKeys: { ...origKeys },
+      endpointReprovision: null
+    });
+
+    tunnelsModel.bulkWrite.mockImplementation(async (ops) => {
+      for (const op of ops) {
+        if (op.updateOne) {
+          if (op.updateOne.update.$set) Object.assign(dbDoc, op.updateOne.update.$set);
+          if (op.updateOne.update.$inc) {
+            for (const [k, d] of Object.entries(op.updateOne.update.$inc)) {
+              dbDoc[k] = (dbDoc[k] ?? 0) + d;
+            }
+          }
+        }
+      }
+      return { matchedCount: ops.length, modifiedCount: ops.length };
+    });
+
+    mockAddJob
+      .mockResolvedValueOnce({
+        id: 'job-A',
+        data: { message: { tasks: [{ params: { 'tunnel-id': 1 } }] } }
+      })
+      .mockRejectedValueOnce(new Error('Redis timeout on B'));
+
+    const res = await run({ ...dbDoc, tunnelKeys: { ...origKeys } });
+
+    expect(res.status).not.toBe('completed');
+    expect(dbDoc.isActive).toBe(true);
+    expect(dbDoc.lifecycleGeneration).toBe(5);
+    expect(dbDoc.tunnelKeys).toEqual(origKeys);
+    expect(dbDoc.pendingTunnelModification).toBe(false);
+  });
+
+  test('F1-delete: unverified rollback failure after queue failure fails closed loudly',
+    async () => {
+      let callIdx = 0;
+      tunnelsModel.bulkWrite.mockImplementation(async (ops) => {
+        callIdx += 1;
+        if (callIdx === 1) return { matchedCount: ops.length, modifiedCount: ops.length };
+        // Rollback CAS mismatch (0 modified)
+        return { matchedCount: 0, modifiedCount: 0 };
+      });
+      mockAddJob.mockRejectedValueOnce(new Error('Redis down'));
+
+      await expect(run(makeActiveTunnel())).rejects.toThrow(/rollback/i);
+    });
 });

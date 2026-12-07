@@ -227,8 +227,13 @@ const Organizations = require('../models/organizations');
 const { devices: DevicesModel } = require('../models/devices');
 const broker = require('../broker/broker');
 const deviceQueues = require('../utils/deviceQueue')('testq', 'redis://127.0.0.1:6379');
+const DeviceDispatchOutbox = require('../models/deviceDispatchOutbox');
+const { createDurableIntent } = require('../broker/dispatchOutbox');
 const preDispatchFence = require('../broker/preDispatchFence');
-const { recoverExpiredDispatchLeases } = require('../broker/outboxRelay');
+const {
+  OutboxRelayWorker,
+  recoverExpiredDispatchLeases
+} = require('../broker/outboxRelay');
 const tunnelEndpointReprovision = require('../deviceLogic/tunnelEndpointReprovision');
 const dispatcher = require('../deviceLogic/dispatcher');
 
@@ -445,6 +450,12 @@ function createInMemoryOutboxStore () {
         completionLastError: '',
         completionAttempts: 0,
         nextCompletionRetryAt: null,
+        completionState: 'pending',
+        completionClaimToken: null,
+        completionLeaseExpiresAt: null,
+        completionLeaseRecoveredAt: null,
+        completionEscalatedAt: null,
+        completionEscalationReason: '',
         lastError: '',
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -1752,5 +1763,661 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       expect(reconciledNoCommit.endpointReprovision.state).toBe('failed');
       expect(reconciledNoCommit.pendingTunnelModification).toBe(true);
       expect(reconciledNoCommit.advancedOptions.usePrivateEndpoints).toBe(false);
+    });
+
+  // --- Review P1 RED->GREEN tests: durable due-retry scan/claim without duplicate Kue,
+  //     atomic per-row projection ownership + attempt-count CAS cap, expired projection
+  //     lease recovery, explicit persistent escalation state, worker restart, & explicit
+  //     schema/index fields ---
+
+  test(
+    'P1 schema/index: DeviceDispatchOutbox declares explicit completion fields and indexes',
+    async () => {
+      expect(DeviceDispatchOutbox.COMPLETION_PROJECTION_STATES).toEqual([
+        'pending',
+        'applied',
+        'escalated'
+      ]);
+
+      const schema = DeviceDispatchOutbox.schema;
+      expect(schema.path('completionAppliedAt')).toBeDefined();
+      expect(schema.path('completionLastError')).toBeDefined();
+      expect(schema.path('completionAttempts')).toBeDefined();
+      expect(schema.path('nextCompletionRetryAt')).toBeDefined();
+      expect(schema.path('completionState')).toBeDefined();
+      expect(schema.path('completionState').enumValues).toEqual([
+        'pending',
+        'applied',
+        'escalated'
+      ]);
+      expect(schema.path('completionState').options.default).toBe('pending');
+      expect(schema.path('completionClaimToken')).toBeDefined();
+      expect(schema.path('completionLeaseExpiresAt')).toBeDefined();
+      expect(schema.path('completionLeaseRecoveredAt')).toBeDefined();
+      expect(schema.path('completionEscalatedAt')).toBeDefined();
+      expect(schema.path('completionEscalationReason')).toBeDefined();
+
+      const indexes = schema.indexes();
+      const hasIndex = (keySpec) =>
+        indexes.some(([keys]) => JSON.stringify(keys) === JSON.stringify(keySpec));
+
+      expect(hasIndex({
+        status: 1,
+        completionAppliedAt: 1,
+        completionEscalatedAt: 1,
+        nextCompletionRetryAt: 1,
+        completionLeaseExpiresAt: 1,
+        updatedAt: 1
+      })).toBe(true);
+      expect(hasIndex({
+        status: 1,
+        completionAppliedAt: 1,
+        completionLeaseExpiresAt: 1
+      })).toBe(true);
+      expect(hasIndex({
+        completionState: 1,
+        completionEscalatedAt: 1
+      })).toBe(true);
+
+      const created = await createDurableIntent({
+        store: outboxStore,
+        org: orgId.toString(),
+        entityType: 'tunnel',
+        entityId: tunnelId.toString(),
+        machineId: MACHINE_A,
+        side: 'deviceA',
+        opId: 'op-schema-init-1',
+        revision: 1,
+        action: 'reprovision',
+        intent: { targetUsePrivateEndpoints: true, lifecycleGeneration: 2 }
+      });
+      expect(created.completionState).toBe('pending');
+      expect(created.completionClaimToken).toBeNull();
+      expect(created.completionLeaseExpiresAt).toBeNull();
+      expect(created.completionLeaseRecoveredAt).toBeNull();
+      expect(created.completionEscalatedAt).toBeNull();
+      expect(created.completionEscalationReason).toBe('');
+    });
+
+  test(
+    'P1 #1: durable due-retry recovers rejected projection WITHOUT duplicate Kue (default-OFF)',
+    async () => {
+      preDispatchFence.configureRuntime({
+        outboxStore,
+        completionRetryBaseMs: 5000,
+        completionRetryMaxMs: 60000,
+        maxCompletionAttempts: 4
+      });
+
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+      const [jobAId, jobBId] = startRes.body.ids;
+      const jobA = createdJobsById.get(jobAId);
+      const jobB = createdJobsById.get(jobBId);
+
+      // Force Tunnels CAS miss on side A during initial broker projection
+      const origImpl = Tunnels.findOneAndUpdate.getMockImplementation();
+      let forceMiss = true;
+      Tunnels.findOneAndUpdate.mockImplementation((filter, update, opts) => {
+        if (
+          forceMiss &&
+          update &&
+          update.$set &&
+          update.$set['endpointReprovision.deviceA.status'] === 'completed'
+        ) {
+          return makeChainableQuery(() => null);
+        }
+        return origImpl(filter, update, opts);
+      });
+
+      expect((await runWorkerJob(jobA)).state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      // Remove all Kue jobs: NO duplicate Kue delivery will ever arrive!
+      mockFakeRedisJobs.clear();
+
+      const afterFirstReject = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(afterFirstReject.status).toBe('completed');
+      expect(afterFirstReject.completionAppliedAt).toBeNull();
+      expect(afterFirstReject.completionAttempts).toBe(1);
+      expect(afterFirstReject.completionState).toBe('pending');
+      expect(afterFirstReject.completionClaimToken).toBeNull();
+      expect(afterFirstReject.nextCompletionRetryAt).toBeTruthy();
+
+      // Default-OFF worker lifecycle stays completely idle
+      const disabledConfigs = {
+        get: (k) => ({
+          brokerPreDispatchFenceEnabled: false,
+          brokerOutboxRelayEnabled: false,
+          mongoUrl: 'mongodb://127.0.0.1:27099/flexi_outbox_test'
+        }[k])
+      };
+      const disabledWorker = new OutboxRelayWorker({
+        configs: disabledConfigs,
+        store: outboxStore,
+        queue: deviceQueues,
+        requireIsolatedLoopback: true
+      });
+      expect(disabledWorker.start()).toBe(false);
+      expect(await disabledWorker.runOnce()).toEqual({
+        skipped: true,
+        reason: 'feature_flag_disabled'
+      });
+      disabledWorker.stop();
+      expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
+
+      // Enabled worker runs attempt 2 while mismatch persists -> schedules future backoff
+      const enabledConfigs = {
+        get: (k) => ({
+          brokerPreDispatchFenceEnabled: true,
+          brokerOutboxRelayEnabled: true,
+          mongoUrl: 'mongodb://127.0.0.1:27099/flexi_outbox_test'
+        }[k])
+      };
+      const worker = new OutboxRelayWorker({
+        configs: enabledConfigs,
+        store: outboxStore,
+        queue: deviceQueues,
+        requireIsolatedLoopback: true
+      });
+
+      const tRetry2 = new Date(new Date(afterFirstReject.nextCompletionRetryAt).getTime() + 10);
+      const cycle2 = await worker.runOnce({ now: tRetry2 });
+      expect(cycle2.completionRetries).toBeDefined();
+      expect(cycle2.completionRetries.retried).toBe(1);
+      expect(cycle2.completionRetries.applied).toBe(0);
+
+      const afterSecondReject = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(afterSecondReject.completionAppliedAt).toBeNull();
+      expect(afterSecondReject.completionAttempts).toBe(2);
+      expect(afterSecondReject.completionState).toBe('pending');
+      expect(new Date(afterSecondReject.nextCompletionRetryAt).getTime())
+        .toBeGreaterThan(tRetry2.getTime());
+
+      // Sweep BEFORE nextCompletionRetryAt must skip without touching Tunnels
+      const callsBeforeDue = Tunnels.findOneAndUpdate.mock.calls.length;
+      const cycleEarly = await worker.runOnce({
+        now: new Date(new Date(afterSecondReject.nextCompletionRetryAt).getTime() - 100)
+      });
+      expect(cycleEarly.completionRetries.scanned).toBe(0);
+      expect(Tunnels.findOneAndUpdate.mock.calls.length).toBe(callsBeforeDue);
+
+      // Transient mismatch clears; due-retry sweep recovers side A WITHOUT any duplicate Kue job!
+      forceMiss = false;
+      const tDue3 = new Date(new Date(afterSecondReject.nextCompletionRetryAt).getTime() + 100);
+      const cycle3 = await worker.runOnce({ now: tDue3 });
+      expect(cycle3.completionRetries.applied).toBe(1);
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+      expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('completed');
+
+      const outAApplied = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outAApplied.completionAppliedAt).toBeTruthy();
+      expect(outAApplied.completionState).toBe('applied');
+      expect(outAApplied.completionClaimToken).toBeNull();
+      expect(outAApplied.completionLeaseExpiresAt).toBeNull();
+      expect(outAApplied.nextCompletionRetryAt).toBeNull();
+      expect(outAApplied.completionLastError).toBe('');
+
+      // Side B completes normally -> tunnel commits cleanly
+      expect((await runWorkerJob(jobB)).state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+      expect(tunnelDoc.endpointReprovision.state).toBe('completed');
+      expect(tunnelDoc.pendingTunnelModification).toBe(false);
+      expect(tunnelDoc.advancedOptions.usePrivateEndpoints).toBe(true);
+    });
+
+  test(
+    'P1 #2: atomic projection CAS prevents double projection and enforces strict cap under races',
+    async () => {
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+      const [jobAId] = startRes.body.ids;
+      const jobA = createdJobsById.get(jobAId);
+
+      // Put side A into terminal completed with unapplied projection (0 attempts)
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_A },
+        {
+          $set: {
+            status: 'completed',
+            completedAt: new Date(),
+            completionAppliedAt: null,
+            completionAttempts: 0,
+            nextCompletionRetryAt: null,
+            completionState: 'pending',
+            completionClaimToken: null,
+            completionLeaseExpiresAt: null,
+            completionEscalatedAt: null
+          }
+        }
+      );
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let totalCalls = 0;
+      let releaseGate = null;
+      const gateEnteredPromises = [];
+      let notifyGateEntered = null;
+
+      const gatedRejectHandler = jest.fn(async () => {
+        totalCalls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        if (notifyGateEntered) notifyGateEntered();
+        await new Promise((resolve) => { releaseGate = resolve; });
+        inFlight -= 1;
+        return { status: 'rejected', retryable: true, reason: 'simulated_db_conflict' };
+      });
+
+      preDispatchFence.configureRuntime({
+        outboxStore,
+        completionHandlers: { tunnel: gatedRejectHandler },
+        completionLeaseMs: 30000,
+        completionRetryBaseMs: 0,
+        completionRetryMaxMs: 0,
+        maxCompletionAttempts: 3
+      });
+
+      const t0 = new Date();
+
+      // Wave 1: 5 concurrent duplicate Kue + sweep racers on attempt 1 -> ONLY 1 claims ownership!
+      const entered1 = new Promise((resolve) => { notifyGateEntered = resolve; });
+      gateEnteredPromises.push(entered1);
+      const wave1 = Promise.all([
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        preDispatchFence.processDueCompletionRetries({ outboxStore, now: t0 }),
+        preDispatchFence.processDueCompletionRetries({ outboxStore, now: t0 })
+      ]);
+      await entered1;
+
+      // While wave 1 winner holds the lease, verify token + lease persisted & only 1 in flight
+      const midDoc = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(midDoc.completionClaimToken).toBeTruthy();
+      expect(midDoc.completionLeaseExpiresAt).toBeTruthy();
+      expect(midDoc.completionAttempts).toBe(1);
+      expect(inFlight).toBe(1);
+
+      releaseGate();
+      await wave1;
+      expect(totalCalls).toBe(1);
+      expect(maxInFlight).toBe(1);
+
+      // Wave 2: 4 concurrent racers on attempt 2 -> ONLY 1 wins
+      const t2 = new Date();
+      const entered2 = new Promise((resolve) => { notifyGateEntered = resolve; });
+      const wave2 = Promise.all([
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        preDispatchFence.processDueCompletionRetries({ outboxStore, now: t2 }),
+        preDispatchFence.processDueCompletionRetries({ outboxStore, now: t2 })
+      ]);
+      await entered2;
+      releaseGate();
+      await wave2;
+      expect(totalCalls).toBe(2);
+      expect(maxInFlight).toBe(1);
+
+      // Wave 3 (attempt 2 of cap 3): 6 racers -> strictly 1 wins attempt 3, cap NEVER exceeded!
+      const t3 = new Date();
+      const entered3 = new Promise((resolve) => { notifyGateEntered = resolve; });
+      const wave3 = Promise.all([
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        runWorkerJob(makeKueJob(MACHINE_A, jobA.data)),
+        preDispatchFence.processDueCompletionRetries({ outboxStore, now: t3 }),
+        preDispatchFence.processDueCompletionRetries({ outboxStore, now: t3 })
+      ]);
+      await entered3;
+      releaseGate();
+      await wave3;
+
+      expect(totalCalls).toBe(3);
+      expect(maxInFlight).toBe(1);
+
+      const finalDoc = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(finalDoc.completionAttempts).toBe(3);
+      expect(finalDoc.completionAppliedAt).toBeNull();
+      expect(finalDoc.completionState).toBe('escalated');
+      expect(finalDoc.completionEscalatedAt).toBeTruthy();
+      expect(finalDoc.completionEscalationReason).toBe('completion_retry_budget_exhausted');
+      expect(finalDoc.completionClaimToken).toBeNull();
+      expect(finalDoc.completionLeaseExpiresAt).toBeNull();
+      expect(finalDoc.nextCompletionRetryAt).toBeNull();
+
+      // Also verify zero double projection on concurrent SUCCEEDING duplicates for side B
+      const [, jobBId] = startRes.body.ids;
+      const jobB = createdJobsById.get(jobBId);
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_B },
+        {
+          $set: {
+            status: 'completed',
+            completedAt: new Date(),
+            completionAppliedAt: null,
+            completionAttempts: 0,
+            nextCompletionRetryAt: null,
+            completionState: 'pending',
+            completionClaimToken: null,
+            completionLeaseExpiresAt: null,
+            completionEscalatedAt: null
+          }
+        }
+      );
+
+      let bInFlight = 0;
+      let bMaxInFlight = 0;
+      let releaseB = null;
+      let notifyBEntered = null;
+      const bEntered = new Promise((resolve) => { notifyBEntered = resolve; });
+      const gatedSuccessHandler = jest.fn(async (args) => {
+        bInFlight += 1;
+        bMaxInFlight = Math.max(bMaxInFlight, bInFlight);
+        notifyBEntered();
+        await new Promise((resolve) => { releaseB = resolve; });
+        bInFlight -= 1;
+        return tunnelEndpointReprovision.handleFencedDispatchOutcome(args);
+      });
+
+      preDispatchFence.configureRuntime({
+        outboxStore,
+        completionHandlers: { tunnel: gatedSuccessHandler },
+        completionLeaseMs: 30000
+      });
+
+      const bRace = Promise.all([
+        runWorkerJob(makeKueJob(MACHINE_B, jobB.data)),
+        runWorkerJob(makeKueJob(MACHINE_B, jobB.data)),
+        runWorkerJob(makeKueJob(MACHINE_B, jobB.data)),
+        preDispatchFence.processDueCompletionRetries({ outboxStore, now: new Date() })
+      ]);
+      await bEntered;
+      releaseB();
+      await bRace;
+
+      expect(gatedSuccessHandler).toHaveBeenCalledTimes(1);
+      expect(bMaxInFlight).toBe(1);
+      expect(tunnelDoc.endpointReprovision.deviceB.status).toBe('completed');
+      const outBFinal = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+      expect(outBFinal.completionAppliedAt).toBeTruthy();
+      expect(outBFinal.completionState).toBe('applied');
+      expect(outBFinal.completionClaimToken).toBeNull();
+    });
+
+  test(
+    'P1 #1: exhausted retry budget persists explicit escalation at cap without duplicate Kue',
+    async () => {
+      const rejectingHandler = jest.fn(async () => ({
+        status: 'rejected',
+        retryable: true,
+        reason: 'permanent_scope_drift'
+      }));
+
+      preDispatchFence.configureRuntime({
+        outboxStore,
+        completionHandlers: { tunnel: rejectingHandler },
+        completionRetryBaseMs: 5000,
+        completionRetryMaxMs: 60000,
+        maxCompletionAttempts: 3
+      });
+
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+      const [jobAId] = startRes.body.ids;
+      const jobA = createdJobsById.get(jobAId);
+
+      // Attempt 1 via broker
+      expect((await runWorkerJob(jobA)).state).toBe('complete');
+      expect(rejectingHandler).toHaveBeenCalledTimes(1);
+      mockFakeRedisJobs.clear();
+
+      let outA = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outA.completionAttempts).toBe(1);
+      expect(outA.completionState).toBe('pending');
+      expect(outA.completionEscalatedAt).toBeNull();
+      expect(outA.nextCompletionRetryAt).toBeTruthy();
+
+      const enabledConfigs = {
+        get: (k) => ({
+          brokerPreDispatchFenceEnabled: true,
+          brokerOutboxRelayEnabled: true,
+          mongoUrl: 'mongodb://127.0.0.1:27099/flexi_outbox_test'
+        }[k])
+      };
+      const worker = new OutboxRelayWorker({
+        configs: enabledConfigs,
+        store: outboxStore,
+        queue: deviceQueues,
+        requireIsolatedLoopback: true
+      });
+
+      // Attempt 2 via durable worker sweep (NO duplicate Kue)
+      const t2 = new Date(new Date(outA.nextCompletionRetryAt).getTime() + 100);
+      const r2 = await worker.runOnce({ now: t2 });
+      expect(r2.completionRetries.retried).toBe(1);
+      expect(r2.completionRetries.escalated).toBe(0);
+      expect(rejectingHandler).toHaveBeenCalledTimes(2);
+
+      outA = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outA.completionAttempts).toBe(2);
+      expect(outA.completionState).toBe('pending');
+      expect(outA.completionEscalatedAt).toBeNull();
+      expect(outA.nextCompletionRetryAt).toBeTruthy();
+
+      // Attempt 3 (hits cap 3) -> immediately persists explicit escalation state!
+      const t3 = new Date(new Date(outA.nextCompletionRetryAt).getTime() + 100);
+      const r3 = await worker.runOnce({ now: t3 });
+      expect(r3.completionRetries.escalated).toBe(1);
+      expect(rejectingHandler).toHaveBeenCalledTimes(3);
+
+      outA = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outA.completionAttempts).toBe(3);
+      expect(outA.completionAppliedAt).toBeNull();
+      expect(outA.completionState).toBe('escalated');
+      expect(outA.completionEscalatedAt).toBeTruthy();
+      expect(outA.completionEscalationReason).toBe('completion_retry_budget_exhausted');
+      expect(outA.nextCompletionRetryAt).toBeNull();
+      expect(outA.completionClaimToken).toBeNull();
+      expect(outA.completionLeaseExpiresAt).toBeNull();
+      expect(outA.completionLastError).toBe('permanent_scope_drift');
+
+      // Further worker sweeps and duplicate Kue deliveries do ZERO extra invocations
+      const r4 = await worker.runOnce({ now: new Date(t3.getTime() + 120000) });
+      expect(r4.completionRetries.scanned).toBe(0);
+      expect((await runWorkerJob(makeKueJob(MACHINE_A, jobA.data))).state).toBe('complete');
+      expect(rejectingHandler).toHaveBeenCalledTimes(3);
+      expect((await outboxStore.findOne({ opId, machineId: MACHINE_A })).completionAttempts)
+        .toBe(3);
+    });
+
+  test(
+    'P1 #2 + worker restart: recovers expired projection lease, fences zombie, escalates at cap',
+    async () => {
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+      const t0 = new Date('2026-12-07T15:00:00.000Z');
+
+      // Side A: terminal completed, unapplied; Worker 1 stalls mid-projection (holding lease)
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_A },
+        {
+          $set: {
+            status: 'completed',
+            completedAt: t0,
+            completionAppliedAt: null,
+            completionAttempts: 0,
+            nextCompletionRetryAt: null,
+            completionState: 'pending',
+            completionClaimToken: null,
+            completionLeaseExpiresAt: null,
+            completionEscalatedAt: null
+          }
+        }
+      );
+
+      let releaseZombieA = null;
+      let notifyZombieEntered = null;
+      const zombieEntered = new Promise((resolve) => { notifyZombieEntered = resolve; });
+      let callNum = 0;
+
+      const zombieThenSucceedHandler = jest.fn(async (args) => {
+        callNum += 1;
+        if (callNum === 1) {
+          notifyZombieEntered();
+          await new Promise((resolve) => { releaseZombieA = resolve; });
+          // Zombie wakes up late after lease expired and returns rejected
+          return { status: 'rejected', retryable: true, reason: 'stale_zombie_timeout' };
+        }
+        return tunnelEndpointReprovision.handleFencedDispatchOutcome(args);
+      });
+
+      preDispatchFence.configureRuntime({
+        outboxStore,
+        completionHandlers: { tunnel: zombieThenSucceedHandler },
+        completionLeaseMs: 5000,
+        completionRetryBaseMs: 0,
+        completionRetryMaxMs: 0,
+        maxCompletionAttempts: 3
+      });
+
+      const enabledConfigs = {
+        get: (k) => ({
+          brokerPreDispatchFenceEnabled: true,
+          brokerOutboxRelayEnabled: true,
+          mongoUrl: 'mongodb://127.0.0.1:27099/flexi_outbox_test'
+        }[k])
+      };
+
+      // Worker 1 starts and stalls inside completionHandler
+      const worker1 = new OutboxRelayWorker({
+        configs: enabledConfigs,
+        store: outboxStore,
+        queue: deviceQueues,
+        requireIsolatedLoopback: true,
+        completionLeaseMs: 5000
+      });
+      const worker1Promise = worker1.runOnce({ now: t0 });
+      await zombieEntered;
+
+      const docDuringLease = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(docDuringLease.completionClaimToken).toBeTruthy();
+      expect(docDuringLease.completionAttempts).toBe(1);
+      const zombieToken = docDuringLease.completionClaimToken;
+
+      // Restarted Worker 2 (fresh instance, zero in-memory state)
+      const worker2 = new OutboxRelayWorker({
+        configs: enabledConfigs,
+        store: outboxStore,
+        queue: deviceQueues,
+        requireIsolatedLoopback: true,
+        completionLeaseMs: 5000
+      });
+
+      // Before lease expires: Worker 2 MUST NOT steal or double-project!
+      const earlyCycle = await worker2.runOnce({ now: new Date(t0.getTime() + 2500) });
+      expect(earlyCycle.completionRetries.leaseRecovery.recovered).toBe(0);
+      expect(zombieThenSucceedHandler).toHaveBeenCalledTimes(1);
+
+      // After lease expiry: Worker 2 recovers expired lease & projects without duplicate Kue!
+      const tAfterLease = new Date(t0.getTime() + 6000);
+      const recoveryCycle = await worker2.runOnce({ now: tAfterLease });
+      expect(recoveryCycle.completionRetries.leaseRecovery.recovered).toBe(1);
+      expect(recoveryCycle.completionRetries.applied).toBe(1);
+      expect(zombieThenSucceedHandler).toHaveBeenCalledTimes(2);
+      expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('completed');
+
+      const docAfterRecovery = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(docAfterRecovery.completionAppliedAt).toBeTruthy();
+      expect(docAfterRecovery.completionState).toBe('applied');
+      expect(docAfterRecovery.completionLeaseRecoveredAt).toBeTruthy();
+      expect(docAfterRecovery.completionClaimToken).toBeNull();
+      expect(docAfterRecovery.completionClaimToken).not.toBe(zombieToken);
+      expect(docAfterRecovery.completionAttempts).toBe(2);
+
+      // Zombie Worker 1 wakes up late with stale token -> MUST NOT clobber applied state!
+      releaseZombieA();
+      await worker1Promise;
+
+      const docAfterZombieWake = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(docAfterZombieWake.completionAppliedAt).toBeTruthy();
+      expect(docAfterZombieWake.completionState).toBe('applied');
+      expect(docAfterZombieWake.completionLastError).toBe('');
+      expect(docAfterZombieWake.completionEscalatedAt).toBeNull();
+
+      // Subtest B: Worker crashes while holding lease on FINAL allowed attempt (at cap 3) ->
+      // Restarted Worker 3 recovers expired lease directly into persistent 'escalated' state!
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_B },
+        {
+          $set: {
+            status: 'completed',
+            completedAt: t0,
+            completionAppliedAt: null,
+            completionAttempts: 3,
+            nextCompletionRetryAt: null,
+            completionState: 'pending',
+            completionClaimToken: 'crashed-final-attempt-token',
+            completionLeaseExpiresAt: new Date(t0.getTime() + 5000),
+            completionEscalatedAt: null
+          }
+        }
+      );
+
+      const worker3 = new OutboxRelayWorker({
+        configs: enabledConfigs,
+        store: outboxStore,
+        queue: deviceQueues,
+        requireIsolatedLoopback: true,
+        completionLeaseMs: 5000,
+        maxCompletionAttempts: 3
+      });
+
+      const callsBeforeB = zombieThenSucceedHandler.mock.calls.length;
+      const capCycle = await worker3.runOnce({ now: new Date(t0.getTime() + 10000) });
+      expect(capCycle.completionRetries.leaseRecovery.escalated).toBe(1);
+      // Zero extra handler calls beyond cap!
+      expect(zombieThenSucceedHandler.mock.calls.length).toBe(callsBeforeB);
+
+      const outB = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+      expect(outB.completionAttempts).toBe(3);
+      expect(outB.completionAppliedAt).toBeNull();
+      expect(outB.completionClaimToken).toBeNull();
+      expect(outB.completionLeaseExpiresAt).toBeNull();
+      expect(outB.completionLeaseRecoveredAt).toBeTruthy();
+      expect(outB.completionState).toBe('escalated');
+      expect(outB.completionEscalatedAt).toBeTruthy();
+      expect(outB.completionEscalationReason)
+        .toBe('completion_retry_budget_exhausted_after_lease_expiry');
+      expect(outB.nextCompletionRetryAt).toBeNull();
     });
 });

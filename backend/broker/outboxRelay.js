@@ -14,9 +14,14 @@ const DEFAULT_RELAY_INTERVAL_MS = 5000;
 const DEFAULT_RELAY_LEASE_MS = 30000;
 const DEFAULT_RELAY_BATCH_SIZE = 50;
 const DEFAULT_RECOVERY_BATCH_SIZE = 50;
+const DEFAULT_COMPLETION_BATCH_SIZE = 50;
 const DEFAULT_ENQUEUE_BASE_BACKOFF_MS = 1000;
 const DEFAULT_ENQUEUE_MAX_BACKOFF_MS = 60000;
 const DEFAULT_FALLBACK_DISPATCH_LEASE_MS = 60000;
+
+function getPreDispatchFence () {
+  return require('./preDispatchFence');
+}
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const PRODUCTION_DATABASE_NAMES = new Set([
@@ -712,22 +717,31 @@ async function relayPendingEnqueues ({
 }
 
 /**
- * Runs one full outbox recovery + relay sweep.
+ * Runs one full outbox recovery + completion-retry + relay sweep.
  * Lease recovery ALWAYS runs before pending_enqueue relay so an expired dispatching lease
  * opens its sync barrier before any newer revision for the same entity+device is enqueued.
+ * Due completion projection retries (and expired completion lease recovery/escalation) run
+ * durably in the same cycle without requiring duplicate Kue deliveries.
  */
 async function runOutboxRelayCycle ({
   store,
   queue,
   authoritativeRevisionProvider = null,
   queuedJobStateResolver = null,
+  completionHandlerResolver = null,
   now = new Date(),
   batchSize = DEFAULT_RELAY_BATCH_SIZE,
   recoveryBatchSize = DEFAULT_RECOVERY_BATCH_SIZE,
+  completionBatchSize = DEFAULT_COMPLETION_BATCH_SIZE,
   relayLeaseMs = DEFAULT_RELAY_LEASE_MS,
   baseBackoffMs = DEFAULT_ENQUEUE_BASE_BACKOFF_MS,
   maxBackoffMs = DEFAULT_ENQUEUE_MAX_BACKOFF_MS,
   fallbackDispatchLeaseMs = DEFAULT_FALLBACK_DISPATCH_LEASE_MS,
+  completionLeaseMs = null,
+  fallbackCompletionLeaseMs = null,
+  completionRetryBaseMs = null,
+  completionRetryMaxMs = null,
+  maxCompletionAttempts = null,
   username = 'outbox-relay',
   queueOptions = { priority: 'high', attempts: 1, removeOnComplete: true },
   logger = null
@@ -737,6 +751,19 @@ async function runOutboxRelayCycle ({
     now,
     batchSize: recoveryBatchSize,
     fallbackDispatchLeaseMs,
+    logger
+  });
+  const { processDueCompletionRetries } = getPreDispatchFence();
+  const completionRetries = await processDueCompletionRetries({
+    outboxStore: store,
+    now,
+    batchSize: completionBatchSize,
+    completionLeaseMs,
+    fallbackCompletionLeaseMs,
+    completionRetryBaseMs,
+    completionRetryMaxMs,
+    maxCompletionAttempts,
+    completionHandlerResolver,
     logger
   });
   const orphanedQueued = await recoverOrphanedQueuedJobs({
@@ -759,7 +786,7 @@ async function runOutboxRelayCycle ({
     queueOptions,
     logger
   });
-  return { recovery, orphanedQueued, relay };
+  return { recovery, completionRetries, orphanedQueued, relay };
 }
 
 class OutboxRelayWorker {
@@ -772,13 +799,20 @@ class OutboxRelayWorker {
     expectedDatabaseName = null,
     authoritativeRevisionProvider = null,
     queuedJobStateResolver = null,
+    completionHandlerResolver = null,
     intervalMs = DEFAULT_RELAY_INTERVAL_MS,
     relayLeaseMs = DEFAULT_RELAY_LEASE_MS,
     batchSize = DEFAULT_RELAY_BATCH_SIZE,
     recoveryBatchSize = DEFAULT_RECOVERY_BATCH_SIZE,
+    completionBatchSize = DEFAULT_COMPLETION_BATCH_SIZE,
     baseBackoffMs = DEFAULT_ENQUEUE_BASE_BACKOFF_MS,
     maxBackoffMs = DEFAULT_ENQUEUE_MAX_BACKOFF_MS,
     fallbackDispatchLeaseMs = DEFAULT_FALLBACK_DISPATCH_LEASE_MS,
+    completionLeaseMs = null,
+    fallbackCompletionLeaseMs = null,
+    completionRetryBaseMs = null,
+    completionRetryMaxMs = null,
+    maxCompletionAttempts = null,
     username = 'outbox-relay',
     logger = null
   } = {}) {
@@ -790,13 +824,20 @@ class OutboxRelayWorker {
     this.expectedDatabaseName = expectedDatabaseName;
     this.authoritativeRevisionProvider = authoritativeRevisionProvider;
     this.queuedJobStateResolver = queuedJobStateResolver;
+    this.completionHandlerResolver = completionHandlerResolver;
     this.intervalMs = intervalMs;
     this.relayLeaseMs = relayLeaseMs;
     this.batchSize = batchSize;
     this.recoveryBatchSize = recoveryBatchSize;
+    this.completionBatchSize = completionBatchSize;
     this.baseBackoffMs = baseBackoffMs;
     this.maxBackoffMs = maxBackoffMs;
     this.fallbackDispatchLeaseMs = fallbackDispatchLeaseMs;
+    this.completionLeaseMs = completionLeaseMs;
+    this.fallbackCompletionLeaseMs = fallbackCompletionLeaseMs;
+    this.completionRetryBaseMs = completionRetryBaseMs;
+    this.completionRetryMaxMs = completionRetryMaxMs;
+    this.maxCompletionAttempts = maxCompletionAttempts;
     this.username = username;
     this.logger = logger;
     this.handle = null;
@@ -868,13 +909,20 @@ class OutboxRelayWorker {
         queue: this.queue,
         authoritativeRevisionProvider: this.authoritativeRevisionProvider,
         queuedJobStateResolver: this.queuedJobStateResolver,
+        completionHandlerResolver: this.completionHandlerResolver,
         now,
         batchSize: this.batchSize,
         recoveryBatchSize: this.recoveryBatchSize,
+        completionBatchSize: this.completionBatchSize,
         relayLeaseMs: this.relayLeaseMs,
         baseBackoffMs: this.baseBackoffMs,
         maxBackoffMs: this.maxBackoffMs,
         fallbackDispatchLeaseMs: this.fallbackDispatchLeaseMs,
+        completionLeaseMs: this.completionLeaseMs,
+        fallbackCompletionLeaseMs: this.fallbackCompletionLeaseMs,
+        completionRetryBaseMs: this.completionRetryBaseMs,
+        completionRetryMaxMs: this.completionRetryMaxMs,
+        maxCompletionAttempts: this.maxCompletionAttempts,
         username: this.username,
         logger: this.logger
       });
@@ -896,6 +944,7 @@ module.exports = {
   DEFAULT_RELAY_LEASE_MS,
   DEFAULT_RELAY_BATCH_SIZE,
   DEFAULT_RECOVERY_BATCH_SIZE,
+  DEFAULT_COMPLETION_BATCH_SIZE,
   DEFAULT_ENQUEUE_BASE_BACKOFF_MS,
   DEFAULT_ENQUEUE_MAX_BACKOFF_MS,
   DEFAULT_FALLBACK_DISPATCH_LEASE_MS,

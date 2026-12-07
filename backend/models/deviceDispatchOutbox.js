@@ -22,6 +22,12 @@ const OUTBOX_STATUSES = [
 
 const OUTBOX_SIDES = ['single', 'deviceA', 'deviceB'];
 
+const COMPLETION_PROJECTION_STATES = [
+  'pending',
+  'applied',
+  'escalated'
+];
+
 const deviceDispatchOutboxSchema = new Schema({
   opId: {
     type: String,
@@ -172,6 +178,32 @@ const deviceDispatchOutboxSchema = new Schema({
     type: Date,
     default: null
   },
+  completionState: {
+    type: String,
+    enum: COMPLETION_PROJECTION_STATES,
+    default: 'pending',
+    required: true
+  },
+  completionClaimToken: {
+    type: String,
+    default: null
+  },
+  completionLeaseExpiresAt: {
+    type: Date,
+    default: null
+  },
+  completionLeaseRecoveredAt: {
+    type: Date,
+    default: null
+  },
+  completionEscalatedAt: {
+    type: Date,
+    default: null
+  },
+  completionEscalationReason: {
+    type: String,
+    default: ''
+  },
   lastError: {
     type: String,
     default: ''
@@ -200,11 +232,29 @@ deviceDispatchOutboxSchema.index({
   relayLeaseExpiresAt: 1,
   createdAt: 1
 });
+deviceDispatchOutboxSchema.index({
+  status: 1,
+  completionAppliedAt: 1,
+  completionEscalatedAt: 1,
+  nextCompletionRetryAt: 1,
+  completionLeaseExpiresAt: 1,
+  updatedAt: 1
+});
+deviceDispatchOutboxSchema.index({
+  status: 1,
+  completionAppliedAt: 1,
+  completionLeaseExpiresAt: 1
+});
+deviceDispatchOutboxSchema.index({
+  completionState: 1,
+  completionEscalatedAt: 1
+});
 
 const DeviceDispatchOutbox = mainDB.models.DeviceDispatchOutbox ||
   mainDB.model('DeviceDispatchOutbox', deviceDispatchOutboxSchema);
 
 DeviceDispatchOutbox.OUTBOX_STATUSES = OUTBOX_STATUSES;
 DeviceDispatchOutbox.OUTBOX_SIDES = OUTBOX_SIDES;
+DeviceDispatchOutbox.COMPLETION_PROJECTION_STATES = COMPLETION_PROJECTION_STATES;
 
 module.exports = DeviceDispatchOutbox;

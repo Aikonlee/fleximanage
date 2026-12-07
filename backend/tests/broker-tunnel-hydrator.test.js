@@ -203,14 +203,47 @@ const {
 function createInMemoryOutboxStore () {
   const docs = [];
 
+  const toComparable = (v) => {
+    if (v instanceof Date) return v.getTime();
+    if (typeof v === 'string' && !Number.isNaN(Date.parse(v))) return Date.parse(v);
+    return v;
+  };
+
   const matches = (doc, filter = {}) => {
     for (const [k, cond] of Object.entries(filter)) {
+      if (k === '$and') {
+        if (!Array.isArray(cond) || !cond.every((sub) => matches(doc, sub))) return false;
+        continue;
+      }
+      if (k === '$or') {
+        if (!Array.isArray(cond) || !cond.some((sub) => matches(doc, sub))) return false;
+        continue;
+      }
       const actual = doc[k];
       if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+        if ('$exists' in cond && (actual !== undefined) !== cond.$exists) return false;
         if ('$in' in cond && !cond.$in.includes(actual)) return false;
-        if ('$gt' in cond && !(actual > cond.$gt)) return false;
-        if ('$lt' in cond && !(actual < cond.$lt)) return false;
+        if ('$gt' in cond && (actual == null || !(toComparable(actual) > toComparable(cond.$gt)))) {
+          return false;
+        }
+        if (
+          '$gte' in cond &&
+          (actual == null || !(toComparable(actual) >= toComparable(cond.$gte)))
+        ) {
+          return false;
+        }
+        if ('$lt' in cond && (actual == null || !(toComparable(actual) < toComparable(cond.$lt)))) {
+          return false;
+        }
+        if (
+          '$lte' in cond &&
+          (actual == null || !(toComparable(actual) <= toComparable(cond.$lte)))
+        ) {
+          return false;
+        }
         if ('$ne' in cond && actual === cond.$ne) return false;
+      } else if (cond === null) {
+        if (actual !== null && actual !== undefined) return false;
       } else if (actual !== cond) {
         return false;
       }

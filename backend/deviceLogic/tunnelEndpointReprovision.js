@@ -1471,8 +1471,13 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
                 {
                   $set: {
                     completionAppliedAt: appliedAt,
+                    completionState: 'applied',
+                    completionClaimToken: null,
+                    completionLeaseExpiresAt: null,
                     completionLastError: '',
                     nextCompletionRetryAt: null,
+                    completionEscalatedAt: null,
+                    completionEscalationReason: '',
                     updatedAt: appliedAt
                   }
                 }
@@ -1521,8 +1526,13 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
                 {
                   $set: {
                     completionAppliedAt: appliedAt,
+                    completionState: 'applied',
+                    completionClaimToken: null,
+                    completionLeaseExpiresAt: null,
                     completionLastError: '',
                     nextCompletionRetryAt: null,
+                    completionEscalatedAt: null,
+                    completionEscalationReason: '',
                     updatedAt: appliedAt
                   }
                 }

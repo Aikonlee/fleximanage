@@ -465,6 +465,12 @@ async function createDurableIntent ({
     completionLastError: '',
     completionAttempts: 0,
     nextCompletionRetryAt: null,
+    completionState: 'pending',
+    completionClaimToken: null,
+    completionLeaseExpiresAt: null,
+    completionLeaseRecoveredAt: null,
+    completionEscalatedAt: null,
+    completionEscalationReason: '',
     lastError: '',
     createdAt: now,
     updatedAt: now

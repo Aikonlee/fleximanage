@@ -244,6 +244,7 @@ function createInMemoryOutboxStore () {
       }
       const actual = doc[k];
       if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+        if ('$exists' in cond && (actual !== undefined) !== cond.$exists) return false;
         if ('$in' in cond && !cond.$in.includes(actual)) return false;
         if ('$gt' in cond) {
           if (actual === null || actual === undefined) return false;
@@ -262,6 +263,8 @@ function createInMemoryOutboxStore () {
           if (!(toComparable(actual) <= toComparable(cond.$lte))) return false;
         }
         if ('$ne' in cond && actual === cond.$ne) return false;
+      } else if (cond === null) {
+        if (actual !== null && actual !== undefined) return false;
       } else if (cond instanceof Date || actual instanceof Date) {
         if (toComparable(actual) !== toComparable(cond)) return false;
       } else if (actual !== cond) {

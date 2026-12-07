@@ -2130,5 +2130,428 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
       }
     );
+
+    test(
+      'initializeCutoverState fails closed when marker is missing after advanced draining or ' +
+      'fenced_only state (never recreates marker or erases partial-restore evidence) and startup ' +
+      'still blocks',
+      async () => {
+        // --- Case 1: advanced draining (epoch 1) with missing marker ---
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'baseline'
+        });
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          markerStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops-admin',
+          reason: 'advance to draining'
+        });
+
+        // Simulate missing marker (deletion or partial backup restore)
+        markerStore._docs.length = 0;
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'attempt init while marker missing after draining'
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING_AFTER_ADVANCE', status: 409 });
+
+        // Partial-restore / missing-marker evidence MUST NOT be erased
+        expect(markerStore._docs).toHaveLength(0);
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(cutoverStore._docs[0].mode).toBe('draining');
+
+        // Startup MUST still block
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-missing-marker-draining');
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-missing-marker-draining');
+
+        // --- Case 2: advanced fenced_only (epoch 2) with missing marker ---
+        // Restore marker cleanly in test fixture so we can legitimately transition to fenced_only
+        markerStore._docs.push({
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          highestMode: 'draining',
+          highestEpoch: 1,
+          highestRank: 1,
+          baselineInitialized: true,
+          baselineInitializedAt: new Date(),
+          lastAdvancedAt: new Date(),
+          updatedBy: 'ops-admin',
+          lastTransitionReason: 'fixture restore before fenced_only'
+        });
+        await cutoverGuard.registerWorkerCapability({
+          workerStore,
+          workerId: 'worker-new-1',
+          configs: {
+            get: (k) => ({
+              brokerCutoverGuardEnabled: true,
+              brokerPreDispatchFenceEnabled: true,
+              brokerOutboxRelayEnabled: true
+            }[k])
+          },
+          supportsCutoverGuard: true,
+          guardVersion: 1
+        });
+        await cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'advance to fenced_only',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-201',
+            drainingEpoch: 1,
+            oldWorkerEvidence: [{
+              workerId: 'worker-old-1',
+              verifiedRetired: true,
+              verificationMethod: 'systemd-stop-and-host-ps-audit',
+              evidenceRef: 'CHG-201:host-1:ps-empty',
+              verifiedAt: new Date()
+            }]
+          }
+        });
+
+        // Delete marker after fenced_only
+        markerStore._docs.length = 0;
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'attempt init while marker missing after fenced_only'
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING_AFTER_ADVANCE', status: 409 });
+
+        expect(markerStore._docs).toHaveLength(0);
+        expect(cutoverStore._docs[0].mode).toBe('fenced_only');
+
+        // Startup MUST still block even with guard flag ON
+        const guardOnConfigs = {
+          get: (k) => ({
+            brokerCutoverGuardEnabled: true,
+            brokerPreDispatchFenceEnabled: true,
+            brokerOutboxRelayEnabled: true
+          }[k])
+        };
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: guardOnConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+
+        // --- Case 3: advanced state with stale epoch-0 marker also fails closed ---
+        markerStore._docs.push({
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          highestMode: 'legacy',
+          highestEpoch: 0,
+          highestRank: 0,
+          baselineInitialized: true,
+          baselineInitializedAt: new Date(),
+          lastAdvancedAt: null,
+          updatedBy: 'ops-admin',
+          lastTransitionReason: 'stale epoch-0 marker'
+        });
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'attempt init with advanced state and epoch-0 marker'
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_ALREADY_ADVANCED', status: 409 });
+        expect(markerStore._docs[0].highestEpoch).toBe(0);
+      }
+    );
+
+    test(
+      'initializeCutoverState fails closed without self-heal when crash leaves marker missing ' +
+      'during initial partial write, and startup remains blocked',
+      async () => {
+        expect(cutoverStore._docs).toHaveLength(0);
+        expect(markerStore._docs).toHaveLength(0);
+
+        // Simulate crash / DB error between DispatchCutoverState and DispatchCutoverMarker writes
+        const markerCreateSpy = jest.spyOn(markerStore, 'create')
+          .mockRejectedValueOnce(new Error('Simulated process crash before marker write'));
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'initial baseline write'
+        })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_PARTIAL_WRITE', status: 503 });
+
+        markerCreateSpy.mockRestore();
+
+        // State doc remains without live DB repair/rollback; marker is still missing
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(cutoverStore._docs[0].mode).toBe('legacy');
+        expect(cutoverStore._docs[0].epoch).toBe(0);
+        expect(markerStore._docs).toHaveLength(0);
+
+        // Fresh process startup MUST block on missing marker
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+
+        // Re-running initializeCutoverState MUST NOT self-heal the missing marker
+        const retryMarkerCreateSpy = jest.spyOn(markerStore, 'create');
+        const retryMarkerUpdateSpy = jest.spyOn(markerStore, 'findOneAndUpdate');
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'retry after partial write'
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING', status: 409 });
+
+        expect(retryMarkerCreateSpy).not.toHaveBeenCalled();
+        expect(retryMarkerUpdateSpy).not.toHaveBeenCalled();
+        expect(markerStore._docs).toHaveLength(0);
+
+        // Startup STILL blocks until separate manually authorized recovery
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-partial-init-blocked');
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-partial-init-blocked');
+
+        // Concurrent duplicate-key race (E11000) when another writer left state without marker
+        // MUST also fail closed without self-healing the marker
+        const findOneSpy = jest.spyOn(cutoverStore, 'findOne')
+          .mockResolvedValueOnce(null);
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'concurrent E11000 race with missing marker'
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING', status: 409 });
+        findOneSpy.mockRestore();
+        expect(retryMarkerCreateSpy).not.toHaveBeenCalled();
+        expect(retryMarkerUpdateSpy).not.toHaveBeenCalled();
+        expect(markerStore._docs).toHaveLength(0);
+      }
+    );
+
+    test(
+      'initializeCutoverState fails closed when state is missing while marker exists (epoch-0 ' +
+      'or advanced) and startup remains blocked',
+      async () => {
+        // Seed paired baseline then delete DispatchCutoverState leaving epoch-0 marker
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'baseline'
+        });
+        cutoverStore._docs.length = 0;
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        const stateCreateSpy = jest.spyOn(cutoverStore, 'create');
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'retry with missing state and epoch-0 marker'
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_INIT', status: 409 });
+
+        expect(stateCreateSpy).not.toHaveBeenCalled();
+        expect(cutoverStore._docs).toHaveLength(0);
+        expect(markerStore._docs).toHaveLength(1);
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_INIT' });
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+
+        // Now test with advanced marker (fenced_only epoch 2) and missing state
+        markerStore._docs[0].highestMode = 'fenced_only';
+        markerStore._docs[0].highestEpoch = 2;
+        markerStore._docs[0].highestRank = 2;
+        markerStore._docs[0].lastAdvancedAt = new Date();
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'retry with missing state and advanced marker'
+        })).rejects.toMatchObject({ code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 });
+
+        expect(stateCreateSpy).not.toHaveBeenCalled();
+        expect(cutoverStore._docs).toHaveLength(0);
+
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_ADVANCE' });
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+      }
+    );
+
+    test(
+      'initializeCutoverState is idempotent on an intact paired epoch-0 legacy baseline without ' +
+      'extra writes and allows startup',
+      async () => {
+        const first = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'initial baseline'
+        });
+        expect(first.mode).toBe('legacy');
+        expect(first.epoch).toBe(0);
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+        expect(markerStore._docs[0]).toMatchObject({
+          highestMode: 'legacy',
+          highestEpoch: 0,
+          highestRank: 0,
+          baselineInitialized: true
+        });
+
+        const stateCreateSpy = jest.spyOn(cutoverStore, 'create');
+        const stateUpdateSpy = jest.spyOn(cutoverStore, 'findOneAndUpdate');
+        const markerCreateSpy = jest.spyOn(markerStore, 'create');
+        const markerUpdateSpy = jest.spyOn(markerStore, 'findOneAndUpdate');
+
+        // Same-process idempotent call
+        const second = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'idempotent re-run'
+        });
+        expect(second.mode).toBe('legacy');
+        expect(second.epoch).toBe(0);
+
+        // Fresh-process idempotent call
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+        const third = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'idempotent re-run fresh process'
+        });
+        expect(third.mode).toBe('legacy');
+        expect(third.epoch).toBe(0);
+
+        expect(stateCreateSpy).not.toHaveBeenCalled();
+        expect(stateUpdateSpy).not.toHaveBeenCalled();
+        expect(markerCreateSpy).not.toHaveBeenCalled();
+        expect(markerUpdateSpy).not.toHaveBeenCalled();
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+
+        // Startup succeeds cleanly on intact paired epoch-0 baseline
+        await expect(cutoverGuard.validateStartupCompatibility({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        })).resolves.toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(true);
+      }
+    );
   });
 });

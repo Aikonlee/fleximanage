@@ -183,6 +183,16 @@ function createInMemoryCutoverStore (initialDocs = []) {
     findOne: jest.fn(async (filter = {}) => {
       const found = docs.find((d) => d.scope === filter.scope);
       return found ? JSON.parse(JSON.stringify(found)) : null;
+    }),
+    create: jest.fn(async (doc) => {
+      if (docs.some((d) => d.scope === doc.scope)) {
+        const err = new Error('E11000 duplicate key error: scope');
+        err.code = 11000;
+        throw err;
+      }
+      const stored = JSON.parse(JSON.stringify(doc));
+      docs.push(stored);
+      return JSON.parse(JSON.stringify(stored));
     })
   };
 }
@@ -194,6 +204,16 @@ function createInMemoryMarkerStore (initialDocs = []) {
     findOne: jest.fn(async (filter = {}) => {
       const found = docs.find((d) => d.scope === filter.scope);
       return found ? JSON.parse(JSON.stringify(found)) : null;
+    }),
+    create: jest.fn(async (doc) => {
+      if (docs.some((d) => d.scope === doc.scope)) {
+        const err = new Error('E11000 duplicate key error: scope');
+        err.code = 11000;
+        throw err;
+      }
+      const stored = JSON.parse(JSON.stringify(doc));
+      docs.push(stored);
+      return JSON.parse(JSON.stringify(stored));
     })
   };
 }
@@ -644,6 +664,75 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
       expect(periodicIdx).toBeGreaterThan(cutoverCheckIdx);
       expect(periodicIdx).toBeGreaterThan(markerCheckIdx);
       expect(listenIdx).toBeGreaterThan(cutoverCheckIdx);
+    }
+  );
+
+  test(
+    'initializeCutoverState refuses to recreate missing marker after advanced fenced_only state ' +
+    'or partial initial write, and real ExpressServer startup remains blocked with zero tasks',
+    async () => {
+      // 1. Advanced fenced_only state with missing marker (partial restore / deleted marker)
+      const advancedCutoverStore = createInMemoryCutoverStore([makeFencedOnlyDoc()]);
+      const emptyMarkerStore = createInMemoryMarkerStore([]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      cutoverGuard.resetRuntime();
+      cutoverGuard.configureRuntime({
+        cutoverStore: advancedCutoverStore,
+        markerStore: emptyMarkerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await expect(cutoverGuard.initializeCutoverState({
+        cutoverStore: advancedCutoverStore,
+        markerStore: emptyMarkerStore,
+        workerStore,
+        updatedBy: 'ops-admin',
+        reason: 'should fail closed on missing marker after fenced_only'
+      })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING_AFTER_ADVANCE' });
+      expect(emptyMarkerStore._docs).toHaveLength(0);
+
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+      expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
+
+      // 2. Partial initial write (legacy epoch-0 state exists, marker missing)
+      const partialCutoverStore = createInMemoryCutoverStore([makeLegacyBaselineDoc()]);
+      const partialMarkerStore = createInMemoryMarkerStore([]);
+
+      cutoverGuard.resetRuntime();
+      cutoverGuard.configureRuntime({
+        cutoverStore: partialCutoverStore,
+        markerStore: partialMarkerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await expect(cutoverGuard.initializeCutoverState({
+        cutoverStore: partialCutoverStore,
+        markerStore: partialMarkerStore,
+        workerStore,
+        updatedBy: 'ops-admin',
+        reason: 'should fail closed without self-heal after partial write'
+      })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+      expect(partialMarkerStore._docs).toHaveLength(0);
+
+      await expect(constructRealServerAndAwaitStartup(openApiPath))
+        .rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
+      expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
+      expectZeroPeriodicTasksAndListeners({
+        httpCreateSpy,
+        httpsCreateSpy,
+        fakeHttpServer,
+        fakeHttpsServer
+      });
     }
   );
 });

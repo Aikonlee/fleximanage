@@ -1196,6 +1196,110 @@ async function assertAllWorkersSupportGuard ({
   };
 }
 
+async function createInitialBaselineMarker ({
+  markerStore,
+  scope,
+  updatedBy,
+  reason,
+  now
+}) {
+  const markerDoc = {
+    scope,
+    highestMode: CUTOVER_MODES.LEGACY,
+    highestEpoch: 0,
+    highestRank: CUTOVER_MODE_RANK.legacy,
+    baselineInitialized: true,
+    baselineInitializedAt: now,
+    lastAdvancedAt: null,
+    updatedBy,
+    lastTransitionReason: reason,
+    updatedAt: now
+  };
+  try {
+    let created;
+    if (typeof markerStore.create === 'function') {
+      created = await markerStore.create(markerDoc);
+    } else if (typeof markerStore.findOneAndUpdate === 'function') {
+      created = await markerStore.findOneAndUpdate(
+        { scope },
+        { $setOnInsert: markerDoc },
+        { upsert: true, new: true }
+      );
+    } else {
+      throw new CutoverTransitionError(
+        'Durable cutover marker store requires create() or findOneAndUpdate()',
+        { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE', status: 503 }
+      );
+    }
+    const validatedMarker = validateMarkerRecord(created, scope, { updateHighWater: true });
+    if (
+      validatedMarker.highestMode !== CUTOVER_MODES.LEGACY ||
+      validatedMarker.highestEpoch !== 0 ||
+      validatedMarker.highestRank !== 0 ||
+      validatedMarker.baselineInitialized !== true
+    ) {
+      throw new CutoverTransitionError(
+        `Refusing baseline marker creation for "${scope}": durable monotonic marker has ` +
+        `already advanced to ${validatedMarker.highestMode} ` +
+        `(epoch=${validatedMarker.highestEpoch}); ` +
+        'separate manually authorized recovery is required',
+        { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+      );
+    }
+    return validatedMarker;
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const concurrent = await readCutoverMarker({
+        markerStore,
+        scope,
+        updateHighWater: true
+      });
+      if (concurrent) {
+        if (
+          concurrent.highestMode === CUTOVER_MODES.LEGACY &&
+          concurrent.highestEpoch === 0 &&
+          concurrent.highestRank === 0 &&
+          concurrent.baselineInitialized === true
+        ) {
+          return concurrent;
+        }
+        throw new CutoverTransitionError(
+          `Refusing baseline marker creation for "${scope}": durable monotonic marker has ` +
+          `already advanced to ${concurrent.highestMode} (epoch=${concurrent.highestEpoch}); ` +
+          'separate manually authorized recovery is required',
+          { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+        );
+      }
+    }
+    if (err instanceof CutoverTransitionError || err instanceof CutoverAdmissionError) {
+      throw err;
+    }
+    const errMsg = err && err.message ? err.message : err;
+    throw new CutoverTransitionError(
+      `Failed to write paired durable monotonic marker for "${scope}" after writing ` +
+      `DispatchCutoverState (legacy, epoch=0): ${errMsg}. Failing closed without self-heal ` +
+      'or live DB repair; separate manually authorized recovery is required',
+      { code: 'CUTOVER_BASELINE_PARTIAL_WRITE', status: 503 }
+    );
+  }
+}
+
+/**
+ * Explicit one-time baseline initialization for pre-cutover legacy clusters.
+ *
+ * STRICT PREREQUISITES & FAIL-CLOSED INVARIANTS:
+ * - ONLY creates the paired epoch-0 legacy baseline (`DispatchCutoverState` at
+ *   `mode: 'legacy', epoch: 0` AND `DispatchCutoverMarker` at
+ *   `highestMode: 'legacy', highestEpoch: 0, highestRank: 0, baselineInitialized: true`)
+ *   when BOTH records are absent, in-process high-water marks have not advanced, and
+ *   no `DispatchWorkerCapability` records exist for the scope.
+ * - Idempotent ONLY when BOTH records already exist and form an intact epoch-0 legacy pair.
+ * - If EITHER record is missing while the other exists (including a crash between state and
+ *   marker writes or a partial restore / marker deletion), or if either record has already
+ *   advanced beyond legacy (epoch 0), this function FAILS CLOSED without recreating,
+ *   repairing, or rolling back any database record. Separate manually authorized operational
+ *   recovery is required.
+ */
 async function initializeCutoverState ({
   cutoverStore = null,
   markerStore = null,
@@ -1217,7 +1321,24 @@ async function initializeCutoverState ({
   }
 
   const store = getCutoverStore(cutoverStore);
+  if (!store || typeof store.findOne !== 'function' || typeof store.create !== 'function') {
+    throw new CutoverTransitionError(
+      'Durable cutover store with findOne() and create() is required',
+      { code: 'CUTOVER_STORE_UNAVAILABLE', status: 503 }
+    );
+  }
   const mStore = getMarkerStore(markerStore);
+  if (
+    !mStore ||
+    typeof mStore.findOne !== 'function' ||
+    (typeof mStore.create !== 'function' && typeof mStore.findOneAndUpdate !== 'function')
+  ) {
+    throw new CutoverTransitionError(
+      'Durable cutover marker store with findOne() and create()/findOneAndUpdate() is required',
+      { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE', status: 503 }
+    );
+  }
+
   const existingMarker = await readCutoverMarker({
     markerStore: mStore,
     scope,
@@ -1226,7 +1347,8 @@ async function initializeCutoverState ({
   if (existingMarker && (existingMarker.highestEpoch > 0 || existingMarker.highestRank > 0)) {
     throw new CutoverTransitionError(
       `Refusing to initialize legacy baseline for "${scope}": durable monotonic marker has ` +
-      `already advanced to ${existingMarker.highestMode} (epoch=${existingMarker.highestEpoch})`,
+      `already advanced to ${existingMarker.highestMode} (epoch=${existingMarker.highestEpoch}); ` +
+      'separate manually authorized recovery is required',
       { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
     );
   }
@@ -1235,36 +1357,81 @@ async function initializeCutoverState ({
   if (existing) {
     const validated = validateCutoverRecord(existing, scope);
     if (
-      existingMarker &&
-      (validated.epoch < existingMarker.highestEpoch ||
-        validated.rank < existingMarker.highestRank)
+      validated.mode !== CUTOVER_MODES.LEGACY ||
+      validated.epoch !== 0 ||
+      validated.rank !== 0
+    ) {
+      if (!existingMarker) {
+        throw new CutoverTransitionError(
+          `Refusing baseline initialization for "${scope}": DispatchCutoverState is already ` +
+          `advanced (${validated.mode}, epoch=${validated.epoch}) while durable monotonic ` +
+          'marker is missing (possible marker deletion or partial restore); failing closed ' +
+          'without recreating marker — separate manually authorized recovery is required',
+          { code: 'CUTOVER_MARKER_MISSING_AFTER_ADVANCE', status: 409 }
+        );
+      }
+      throw new CutoverTransitionError(
+        `Refusing baseline initialization for "${scope}": DispatchCutoverState has already ` +
+        `advanced to ${validated.mode} (epoch=${validated.epoch}); baseline initialization only ` +
+        'creates or verifies paired legacy (epoch=0) baseline — separate manually authorized ' +
+        'recovery is required',
+        { code: 'CUTOVER_STATE_ALREADY_ADVANCED', status: 409 }
+      );
+    }
+
+    if (!existingMarker) {
+      throw new CutoverTransitionError(
+        `Refusing baseline initialization for "${scope}": DispatchCutoverState exists ` +
+        '(legacy, epoch=0) while durable monotonic marker is missing (partial initial write, ' +
+        'marker deletion, or partial restore); failing closed without self-heal — separate ' +
+        'manually authorized recovery is required',
+        { code: 'CUTOVER_MARKER_MISSING', status: 409 }
+      );
+    }
+
+    if (
+      existingMarker.highestMode !== CUTOVER_MODES.LEGACY ||
+      existingMarker.highestEpoch !== 0 ||
+      existingMarker.highestRank !== 0 ||
+      existingMarker.baselineInitialized !== true
     ) {
       throw new CutoverTransitionError(
-        `Refusing baseline initialization for "${scope}": existing DispatchCutoverState ` +
-        `(${validated.mode}, epoch=${validated.epoch}) regressed below durable marker ` +
-        `(${existingMarker.highestMode}, epoch=${existingMarker.highestEpoch})`,
+        `Refusing baseline initialization for "${scope}": durable monotonic marker ` +
+        `(${existingMarker.highestMode}, epoch=${existingMarker.highestEpoch}) does not match ` +
+        'intact legacy (epoch=0) baseline — separate manually authorized recovery is required',
         { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
       );
     }
-    if (!existingMarker) {
-      await advanceDurableMarker({
-        markerStore: mStore,
-        scope,
-        mode: validated.mode,
-        epoch: validated.epoch,
-        updatedBy: actor,
-        reason: safeReason,
-        now
-      });
-    }
+
+    // Intact paired epoch-0 legacy baseline (state + marker both present at epoch 0): idempotent
     return validated;
   }
 
   if (existingMarker) {
     throw new CutoverTransitionError(
-      `Refusing silent baseline recreation for "${scope}": durable monotonic marker already ` +
-      'exists while DispatchCutoverState is missing (possible deletion or partial restore)',
+      `Refusing baseline initialization for "${scope}": durable monotonic marker already ` +
+      'exists while DispatchCutoverState is missing (possible deletion or partial restore); ' +
+      'failing closed without recreating state — separate manually authorized recovery is required',
       { code: 'CUTOVER_STATE_MISSING_AFTER_INIT', status: 409 }
+    );
+  }
+
+  const prevStateHighWater = highWaterByScope.get(scope);
+  if (prevStateHighWater && (prevStateHighWater.epoch > 0 || prevStateHighWater.rank > 0)) {
+    throw new CutoverTransitionError(
+      `Refusing baseline initialization for "${scope}": process previously observed advanced ` +
+      `cutover state ${prevStateHighWater.mode} (epoch=${prevStateHighWater.epoch}); ` +
+      'separate manually authorized recovery is required',
+      { code: 'CUTOVER_MONOTONICITY_VIOLATION', status: 409 }
+    );
+  }
+  const prevMarkerHighWater = markerHighWaterByScope.get(scope);
+  if (prevMarkerHighWater && (prevMarkerHighWater.epoch > 0 || prevMarkerHighWater.rank > 0)) {
+    throw new CutoverTransitionError(
+      `Refusing baseline initialization for "${scope}": process previously observed advanced ` +
+      `durable marker ${prevMarkerHighWater.mode} (epoch=${prevMarkerHighWater.epoch}); ` +
+      'separate manually authorized recovery is required',
+      { code: 'CUTOVER_MONOTONICITY_VIOLATION', status: 409 }
     );
   }
 
@@ -1273,11 +1440,13 @@ async function initializeCutoverState ({
   if (Array.isArray(existingWorkers) && existingWorkers.length > 0) {
     throw new CutoverTransitionError(
       `Refusing baseline initialization for "${scope}": ${existingWorkers.length} ` +
-      'DispatchWorkerCapability record(s) already exist while DispatchCutoverState is missing',
+      'DispatchWorkerCapability record(s) already exist while DispatchCutoverState is missing; ' +
+      'separate manually authorized recovery is required',
       { code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS', status: 409 }
     );
   }
 
+  let validated;
   try {
     const created = await store.create({
       scope,
@@ -1305,36 +1474,59 @@ async function initializeCutoverState ({
       createdAt: now,
       updatedAt: now
     });
-    const validated = validateCutoverRecord(created, scope);
-    await advanceDurableMarker({
-      markerStore: mStore,
-      scope,
-      mode: CUTOVER_MODES.LEGACY,
-      epoch: 0,
-      updatedBy: actor,
-      reason: safeReason,
-      now
-    });
-    return validated;
+    validated = validateCutoverRecord(created, scope);
   } catch (err) {
     if (err && err.code === 11000) {
-      const concurrent = await store.findOne({ scope });
+      const [concurrent, concurrentMarker] = await Promise.all([
+        store.findOne({ scope }),
+        readCutoverMarker({ markerStore: mStore, scope, updateHighWater: true })
+      ]);
       if (concurrent) {
-        const validated = validateCutoverRecord(concurrent, scope);
-        await advanceDurableMarker({
-          markerStore: mStore,
-          scope,
-          mode: validated.mode,
-          epoch: validated.epoch,
-          updatedBy: actor,
-          reason: safeReason,
-          now
-        });
-        return validated;
+        const concurrentValidated = validateCutoverRecord(concurrent, scope);
+        if (
+          concurrentValidated.mode === CUTOVER_MODES.LEGACY &&
+          concurrentValidated.epoch === 0 &&
+          concurrentValidated.rank === 0 &&
+          concurrentMarker &&
+          concurrentMarker.highestMode === CUTOVER_MODES.LEGACY &&
+          concurrentMarker.highestEpoch === 0 &&
+          concurrentMarker.highestRank === 0 &&
+          concurrentMarker.baselineInitialized === true
+        ) {
+          return concurrentValidated;
+        }
+        const concurrentAdvanced =
+          concurrentValidated.mode !== CUTOVER_MODES.LEGACY ||
+          concurrentValidated.epoch !== 0 ||
+          concurrentValidated.rank !== 0;
+        const code = !concurrentMarker
+          ? (concurrentAdvanced ? 'CUTOVER_MARKER_MISSING_AFTER_ADVANCE' : 'CUTOVER_MARKER_MISSING')
+          : (concurrentAdvanced
+              ? 'CUTOVER_STATE_ALREADY_ADVANCED'
+              : 'CUTOVER_MONOTONICITY_MARKER_VIOLATION');
+        const markerSummary = concurrentMarker
+          ? `${concurrentMarker.highestMode} (epoch=${concurrentMarker.highestEpoch})`
+          : 'missing';
+        throw new CutoverTransitionError(
+          `Refusing baseline initialization for "${scope}" after concurrent state write: ` +
+          `state=${concurrentValidated.mode} (epoch=${concurrentValidated.epoch}), ` +
+          `marker=${markerSummary}; failing closed without self-heal — separate manually ` +
+          'authorized recovery is required',
+          { code, status: 409 }
+        );
       }
     }
     throw err;
   }
+
+  await createInitialBaselineMarker({
+    markerStore: mStore,
+    scope,
+    updatedBy: actor,
+    reason: safeReason,
+    now
+  });
+  return validated;
 }
 
 async function transitionToDraining ({

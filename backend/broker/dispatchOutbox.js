@@ -448,6 +448,11 @@ async function createDurableIntent ({
     kueJobId: null,
     enqueueAttempts: 0,
     lastEnqueueError: '',
+    relayToken: null,
+    relayLeaseExpiresAt: null,
+    nextEnqueueAt: null,
+    lastRelayAt: null,
+    leaseRecoveredAt: null,
     dispatchToken: null,
     dispatchLeaseExpiresAt: null,
     dispatchedAt: null,
@@ -475,6 +480,9 @@ async function createDurableIntent ({
       {
         $set: {
           status: 'superseded',
+          relayToken: null,
+          relayLeaseExpiresAt: null,
+          nextEnqueueAt: null,
           updatedAt: now
         }
       }
@@ -493,7 +501,9 @@ async function enqueueFromOutbox ({
   username = 'system',
   response = { method: 'fencedOutbox', data: {} },
   queueOptions = { priority: 'high', attempts: 1, removeOnComplete: true },
-  now = new Date()
+  now = new Date(),
+  expectedRelayToken = null,
+  nextEnqueueAtOnFailure = null
 }) {
   if (!store || typeof store.findOne !== 'function') {
     throw new Error('Durable outbox store is required');
@@ -506,7 +516,11 @@ async function enqueueFromOutbox ({
   if (!record) {
     throw new Error(`Outbox intent not found for opId=${opId}, machineId=${machineId}`);
   }
-  if (!CLAIMABLE_STATUSES.includes(record.status)) {
+  if (expectedRelayToken !== null) {
+    if (record.status !== 'pending_enqueue' || record.relayToken !== expectedRelayToken) {
+      throw new Error(`Outbox relay lease lost for opId=${opId}, machineId=${machineId}`);
+    }
+  } else if (!CLAIMABLE_STATUSES.includes(record.status)) {
     throw new Error(`Outbox intent ${opId} is not enqueueable in status "${record.status}"`);
   }
 
@@ -543,18 +557,34 @@ async function enqueueFromOutbox ({
     );
   } catch (err) {
     const errMsg = err && err.message ? String(err.message) : String(err);
+    const failureFilter = expectedRelayToken !== null
+      ? {
+          opId: record.opId,
+          machineId: record.machineId,
+          status: 'pending_enqueue',
+          relayToken: expectedRelayToken
+        }
+      : {
+          opId: record.opId,
+          machineId: record.machineId,
+          status: { $in: CLAIMABLE_STATUSES }
+        };
+    const failureSet = {
+      lastEnqueueError: errMsg,
+      updatedAt: now
+    };
+    if (expectedRelayToken !== null) {
+      failureSet.relayToken = null;
+      failureSet.relayLeaseExpiresAt = null;
+    }
+    if (nextEnqueueAtOnFailure instanceof Date) {
+      failureSet.nextEnqueueAt = nextEnqueueAtOnFailure;
+    }
     await store.updateOne(
-      {
-        opId: record.opId,
-        machineId: record.machineId,
-        status: { $in: CLAIMABLE_STATUSES }
-      },
+      failureFilter,
       {
         $inc: { enqueueAttempts: 1 },
-        $set: {
-          lastEnqueueError: errMsg,
-          updatedAt: now
-        }
+        $set: failureSet
       }
     );
     throw new EnqueueFailedError(
@@ -569,20 +599,32 @@ async function enqueueFromOutbox ({
   }
 
   const jobIdStr = job && job.id !== undefined && job.id !== null ? String(job.id) : null;
-  // CAS on pending_enqueue so a fast broker that already transitioned the record to
-  // dispatching/completed is never regressed back to queued.
+  // CAS on pending_enqueue (and relayToken when relayed) so a fast broker that already
+  // transitioned the record to dispatching/completed, or a newer relay worker that took over
+  // an expired relay lease, is never regressed or clobbered.
+  const successFilter = expectedRelayToken !== null
+    ? {
+        opId: record.opId,
+        machineId: record.machineId,
+        status: 'pending_enqueue',
+        relayToken: expectedRelayToken
+      }
+    : {
+        opId: record.opId,
+        machineId: record.machineId,
+        status: 'pending_enqueue'
+      };
   await store.updateOne(
-    {
-      opId: record.opId,
-      machineId: record.machineId,
-      status: 'pending_enqueue'
-    },
+    successFilter,
     {
       $inc: { enqueueAttempts: 1 },
       $set: {
         status: 'queued',
         kueJobId: jobIdStr,
         lastEnqueueError: '',
+        relayToken: null,
+        relayLeaseExpiresAt: null,
+        nextEnqueueAt: null,
         updatedAt: now
       }
     }

@@ -101,6 +101,26 @@ const deviceDispatchOutboxSchema = new Schema({
     type: String,
     default: ''
   },
+  relayToken: {
+    type: String,
+    default: null
+  },
+  relayLeaseExpiresAt: {
+    type: Date,
+    default: null
+  },
+  nextEnqueueAt: {
+    type: Date,
+    default: null
+  },
+  lastRelayAt: {
+    type: Date,
+    default: null
+  },
+  leaseRecoveredAt: {
+    type: Date,
+    default: null
+  },
   dispatchToken: {
     type: String,
     default: null
@@ -156,6 +176,13 @@ deviceDispatchOutboxSchema.index(
 );
 deviceDispatchOutboxSchema.index({ entityType: 1, entityId: 1, machineId: 1, status: 1 });
 deviceDispatchOutboxSchema.index({ status: 1, updatedAt: 1 });
+deviceDispatchOutboxSchema.index({ status: 1, dispatchLeaseExpiresAt: 1 });
+deviceDispatchOutboxSchema.index({
+  status: 1,
+  nextEnqueueAt: 1,
+  relayLeaseExpiresAt: 1,
+  createdAt: 1
+});
 
 const DeviceDispatchOutbox = mainDB.models.DeviceDispatchOutbox ||
   mainDB.model('DeviceDispatchOutbox', deviceDispatchOutboxSchema);

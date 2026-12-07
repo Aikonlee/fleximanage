@@ -82,6 +82,17 @@ async function hasUnresolvedSyncBarrier (outboxStore, fence) {
   return Boolean(barrier);
 }
 
+async function hasInFlightDispatch (outboxStore, fence) {
+  const inFlight = await outboxStore.findOne({
+    entityType: fence.entityType,
+    entityId: fence.entityId,
+    machineId: fence.machineId,
+    status: 'dispatching',
+    opId: { $ne: fence.opId }
+  });
+  return Boolean(inFlight);
+}
+
 async function matchesAuthoritativeRevision (authoritativeRevisionProvider, fence) {
   if (typeof authoritativeRevisionProvider !== 'function') {
     return true;
@@ -110,9 +121,6 @@ async function verifyPreSendFence ({
   if (!(await matchesAuthoritativeRevision(authoritativeRevisionProvider, fence))) {
     return { allowed: false, reason: 'authoritative_revision_mismatch_before_send' };
   }
-  if (await hasUnresolvedSyncBarrier(outboxStore, fence)) {
-    return { allowed: false, reason: 'sync_barrier_required' };
-  }
   const owned = await outboxStore.findOne({
     opId: fence.opId,
     machineId: fence.machineId,
@@ -130,6 +138,12 @@ async function verifyPreSendFence ({
     new Date(owned.dispatchLeaseExpiresAt).getTime() <= now.getTime()
   ) {
     return { allowed: false, reason: 'dispatch_lease_expired_before_send' };
+  }
+  if (await hasUnresolvedSyncBarrier(outboxStore, fence)) {
+    return { allowed: false, reason: 'sync_barrier_required' };
+  }
+  if (await hasInFlightDispatch(outboxStore, fence)) {
+    return { allowed: false, reason: 'in_flight_dispatch_active' };
   }
   return { allowed: true };
 }
@@ -175,9 +189,14 @@ async function claimForDispatch ({
     return { allowed: false, reason: 'stale_revision' };
   }
 
-  // Step 1b: Block new operations if an earlier partial dispatch requires a sync barrier.
+  // Step 1b: Block new operations if an earlier partial dispatch requires a sync barrier,
+  // or if another op for the same entity+device is still in-flight (including an un-reaped
+  // expired dispatching lease).
   if (await hasUnresolvedSyncBarrier(outboxStore, fence)) {
     return { allowed: false, reason: 'sync_barrier_required' };
+  }
+  if (await hasInFlightDispatch(outboxStore, fence)) {
+    return { allowed: false, reason: 'in_flight_dispatch_active' };
   }
 
   // Step 2: Single-document MongoDB CAS claim on (opId, machineId, entity, revision)
@@ -252,6 +271,26 @@ async function claimForDispatch ({
     return { allowed: false, reason: 'sync_barrier_required' };
   }
 
+  if (await hasInFlightDispatch(outboxStore, fence)) {
+    await outboxStore.updateOne(
+      {
+        opId: fence.opId,
+        machineId: fence.machineId,
+        status: 'dispatching',
+        dispatchToken
+      },
+      {
+        $set: {
+          status: 'queued',
+          dispatchToken: null,
+          dispatchLeaseExpiresAt: null,
+          updatedAt: new Date()
+        }
+      }
+    );
+    return { allowed: false, reason: 'in_flight_dispatch_active' };
+  }
+
   return {
     allowed: true,
     record: claimed,
@@ -318,21 +357,25 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
   });
 
   if (!claim.allowed) {
-    if (claim.reason === 'sync_barrier_required') {
+    if (
+      claim.reason === 'sync_barrier_required' ||
+      claim.reason === 'in_flight_dispatch_active'
+    ) {
       if (logger && typeof logger.warn === 'function') {
-        logger.warn('Pre-dispatch fence blocked job pending sync barrier', {
+        logger.warn('Pre-dispatch fence blocked job pending barrier or in-flight dispatch', {
           params: {
             jobId: job.id,
             opId: fence.opId,
             revision: fence.revision,
             entityType: fence.entityType,
-            entityId: fence.entityId
+            entityId: fence.entityId,
+            reason: claim.reason
           }
         });
       }
       throw new Error(
-        `Sync barrier required before dispatching opId=${fence.opId} ` +
-        `for ${fence.entityType}:${fence.entityId}`
+        `Dispatch blocked (${claim.reason}) for opId=${fence.opId} ` +
+        `on ${fence.entityType}:${fence.entityId}`
       );
     }
     if (logger && typeof logger.info === 'function') {
@@ -361,6 +404,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
       {
         $set: {
           status: 'failed',
+          dispatchToken: null,
+          dispatchLeaseExpiresAt: null,
           lastError: `No in-memory hydrator registered for entityType=${fence.entityType}`,
           updatedAt: new Date()
         }
@@ -395,7 +440,10 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
       if (!preSend.allowed) {
         const now = new Date();
         if (sentTaskCount === 0) {
-          if (preSend.reason === 'sync_barrier_required') {
+          if (
+            preSend.reason === 'sync_barrier_required' ||
+            preSend.reason === 'in_flight_dispatch_active'
+          ) {
             await outboxStore.updateOne(
               {
                 opId: fence.opId,
@@ -413,10 +461,41 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
               }
             );
             const barrierErr = new Error(
-              `Sync barrier required before sending opId=${fence.opId}`
+              `Dispatch blocked (${preSend.reason}) before sending opId=${fence.opId}`
             );
             barrierErr.alreadyFinalized = true;
             throw barrierErr;
+          }
+          if (
+            preSend.reason === 'dispatch_lease_expired_before_send' ||
+            preSend.reason === 'dispatch_claim_lost_before_send'
+          ) {
+            const leaseErrMsg =
+              `Pre-send fence aborted before task 1 (${preSend.reason}); ` +
+              'marked ambiguous, sync barrier required';
+            await outboxStore.updateOne(
+              {
+                opId: fence.opId,
+                machineId: fence.machineId,
+                status: 'dispatching',
+                dispatchToken
+              },
+              {
+                $set: {
+                  status: 'ambiguous',
+                  requiresSyncBarrier: true,
+                  completedTaskCount: 0,
+                  totalTaskCount,
+                  dispatchToken: null,
+                  dispatchLeaseExpiresAt: null,
+                  lastError: leaseErrMsg,
+                  updatedAt: now
+                }
+              }
+            );
+            const leaseErr = new Error(leaseErrMsg);
+            leaseErr.alreadyFinalized = true;
+            throw leaseErr;
           }
           await outboxStore.updateOne(
             {
@@ -490,7 +569,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     }
 
     const completedAt = new Date();
-    await outboxStore.updateOne(
+    const finalizeRes = await outboxStore.updateOne(
       {
         opId: fence.opId,
         machineId: fence.machineId,
@@ -503,11 +582,23 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
           completedAt,
           completedTaskCount: sentTaskCount,
           totalTaskCount,
+          dispatchToken: null,
+          dispatchLeaseExpiresAt: null,
           lastError: '',
           updatedAt: completedAt
         }
       }
     );
+    if (finalizeRes && finalizeRes.modifiedCount === 0 &&
+        logger && typeof logger.warn === 'function') {
+      logger.warn('Broker completion CAS missed; dispatch lease already recovered or lost', {
+        params: {
+          jobId: job.id,
+          opId: fence.opId,
+          revision: fence.revision
+        }
+      });
+    }
 
     if (typeof job.error === 'function') {
       job.error('');

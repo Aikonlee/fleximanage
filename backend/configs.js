@@ -284,7 +284,13 @@ const configEnv = {
     jwtInSessionStorage: false,
     // Phase 1 broker pre-dispatch fence (Mongo authoritative opId/revision CAS + metadata-only Kue
     // payloads). Strictly OFF by default until subsequent phases complete acceptance gates.
-    brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true'
+    brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true',
+    // Phase 2 durable outbox relay & expired-lease recovery worker. Strictly OFF by default;
+    // requires both brokerPreDispatchFenceEnabled and brokerOutboxRelayEnabled to be true.
+    brokerOutboxRelayEnabled: process.env.BROKER_OUTBOX_RELAY_ENABLED === 'true',
+    brokerOutboxRelayIntervalMs: parseInt(process.env.BROKER_OUTBOX_RELAY_INTERVAL_MS || '5000', 10),
+    brokerOutboxRelayLeaseMs: parseInt(process.env.BROKER_OUTBOX_RELAY_LEASE_MS || '30000', 10),
+    brokerOutboxRelayBatchSize: parseInt(process.env.BROKER_OUTBOX_RELAY_BATCH_SIZE || '50', 10)
   },
   // Override for development environment, default environment if not specified
   development: {

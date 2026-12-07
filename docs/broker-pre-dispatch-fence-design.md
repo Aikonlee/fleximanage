@@ -132,9 +132,33 @@ Phase 2 builds directly on Phase 1 without wiring tunnel HTTP endpoints, `expres
 
 ---
 
-## Remaining Acceptance Gates (Post-Phase 2)
+## Phase 3: Production Tunnel Operation Hydrator (Broker Memory-Only)
+
+Phase 3 wires the production in-memory tunnel operation hydrator (`backend/broker/tunnelOperationHydrator.js`) into `backend/broker/preDispatchFence.js` without migrating tunnel HTTP callers, `deviceLogic/sync.js`, `expressserver.js`, or `flexiEdge` yet:
+
+- **Feature gates remain OFF by default**:
+  - `brokerPreDispatchFenceEnabled` (`BROKER_PRE_DISPATCH_FENCE_ENABLED`, default `false`)
+  - `brokerOutboxRelayEnabled` (`BROKER_OUTBOX_RELAY_ENABLED`, default `false`)
+  - When `brokerPreDispatchFenceEnabled` is `false`, legacy non-fenced Kue jobs continue along the exact legacy broker path with zero hydrator/outbox interaction, and fenced jobs fail closed before resolving or invoking any hydrator.
+- **Lazy default wiring in `preDispatchFence.js`**:
+  - `resolveHydrator('tunnel')` lazily loads `hydrateTunnelOperation` from `backend/broker/tunnelOperationHydrator.js` unless overridden via `configureRuntime({ hydrators })`.
+  - Requiring `broker.js` or `preDispatchFence.js` with flags OFF incurs zero eager `models/tunnels` or `deviceLogic/tunnels` side effects.
+- **Authoritative MongoDB validation & memory-only task materialization**:
+  - Validates fence/outbox identity (`entityType === 'tunnel'`, valid ObjectId `entityId` & `org`, `side` in `deviceA` / `deviceB`, supported actions `reprovision` / `rollback` / `add` / `remove`).
+  - Re-verifies authoritative outbox revision (`DeviceDispatchOutbox` higher-revision check, `dispatchToken` claim ownership, and optional `authoritativeRevisionProvider`) both **before** loading Mongo secrets and **after** materializing tasks (in addition to `preDispatchFence.verifyPreSendFence` immediately before socket send).
+  - Loads the authoritative `Tunnels` document from MongoDB scoped by `{ _id, org }` with populated `deviceA`, `deviceB`, `peer`, and `org`, verifying:
+    - entity existence, org/id match, `isActive`/`isPending`, `lifecycleGeneration`, `tunnelNum`, `encryptionMethod`, and `side` -> `device.machineId` binding;
+    - for `reprovision` and `rollback`: authoritative `tunnel.endpointReprovision` presence, `tunnelGeneration === lifecycleGeneration`, `operationId === fence.opId`, matching `action`, dispatchable (non-terminal) state, side `machineId`/status not already satisfied, intent alignment (`targetUsePrivateEndpoints`/`previousUsePrivateEndpoints`), WAN interface presence, and same-LAN private endpoint invariants when `targetUsePrivateEndpoints === true`;
+    - for `psk` tunnels: all 4 stored `tunnelKeys` (`key1`–`key4`) MUST already exist in MongoDB (fails closed BEFORE calling `prepareTunnelAddJob` so keys are **never** silently regenerated or written back to MongoDB) and post-checks that hydrated `add-tunnel` SAs preserve the exact stored PSKs for `deviceA` and `deviceB`;
+    - for `ikev2` tunnels: validates stored peer PSK or device certificates.
+  - Materializes tasks strictly into ephemeral local broker memory via `prepareTunnelRemoveJob` / `prepareTunnelAddJob` (never mutating `job.data`, never calling `job.set()` / `job.save()`, and sanitizing any secret-like hex/PEM/JWT tokens from error messages and `lastError`).
+  - Superseded revisions, superseded `endpointReprovision.operationId`, stale `lifecycleGeneration`, or terminal/already-satisfied operations abort pre-send as `status: 'stale_rejected'` (clean fenced no-op, no socket send). Missing entities, inactive/incomplete tunnels, missing keys, broken invariants, or DB read errors fail closed as `status: 'failed'` without raising a sync barrier (0 bytes sent) and without calling `deviceSendMessage`.
+
+---
+
+## Remaining Acceptance Gates (Post-Phase 3)
 
 1. **Real MongoDB replica-set integration run**: execute `backend/tests/broker-outbox-relay.mongo.test.js` (`MONGO_OUTBOX_TEST_URL=mongodb://127.0.0.1:<non-default-port>/flexi_outbox_test`) against an isolated local MongoDB instance (`mongod` was not installed on this local host) to verify live `E11000` unique index enforcement and concurrent CAS races on real MongoDB.
-2. **Production hydrator & caller migration (Phase 3)**: wire tunnel reprovision/tunnel mutations to emit durable outbox intents and hydrate PSKs in broker memory via `prepareTunnelAddJob` / `prepareTunnelRemoveJob` under the feature gate.
-3. **Sync & status reconciliation integration (Phase 4)**: coordinate fenced outbox completion, `OutboxRelayWorker` lifecycle wiring, and `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
+2. **Tunnel HTTP caller migration (Phase 3b)**: wire tunnel reprovision/rollback and tunnel mutation callers (`tunnelEndpointReprovision.js`, `tunnels.js` / `TunnelsService.js`) under the feature gate to persist durable `DeviceDispatchOutbox` intents and enqueue metadata-only Kue envelopes instead of embedding PSKs in Redis/Kue.
+3. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: coordinate fenced outbox completion, `OutboxRelayWorker` lifecycle wiring in `expressserver.js`, and `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
 4. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window.

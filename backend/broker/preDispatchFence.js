@@ -14,6 +14,18 @@ const {
 } = require('./dispatchOutbox');
 
 const DEFAULT_DISPATCH_LEASE_MS = 60000;
+const PEM_BLOCK_PATTERN =
+  /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----|-----BEGIN [A-Z0-9 ]+-----/gi;
+const JWT_PATTERN = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const HEX_SECRET_PATTERN = /[0-9a-f]{32,}/gi;
+
+function sanitizeErrorMessage (message) {
+  if (message === null || message === undefined) return '';
+  return String(message)
+    .replace(PEM_BLOCK_PATTERN, '[REDACTED]')
+    .replace(JWT_PATTERN, '[REDACTED]')
+    .replace(HEX_SECRET_PATTERN, '[REDACTED]');
+}
 
 const runtime = {
   outboxStore: null,
@@ -43,6 +55,17 @@ function resetRuntime () {
 
 function getOutboxStore () {
   return runtime.outboxStore || DeviceDispatchOutbox;
+}
+
+function resolveHydrator (entityType) {
+  if (Object.prototype.hasOwnProperty.call(runtime.hydrators, entityType)) {
+    return runtime.hydrators[entityType];
+  }
+  if (entityType === 'tunnel') {
+    const { hydrateTunnelOperation } = require('./tunnelOperationHydrator');
+    return hydrateTunnelOperation;
+  }
+  return null;
 }
 
 function isFencedJob (job) {
@@ -398,7 +421,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
   }
 
   const { record, dispatchToken } = claim;
-  const hydrator = runtime.hydrators[fence.entityType];
+  const hydrator = resolveHydrator(fence.entityType);
   if (typeof hydrator !== 'function') {
     await outboxStore.updateOne(
       {
@@ -426,7 +449,11 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
   let totalTaskCount = 0;
   let sendAttempted = false;
   try {
-    hydratedTasks = await hydrator(record, fence);
+    hydratedTasks = await hydrator(record, fence, {
+      outboxStore,
+      dispatchToken,
+      authoritativeRevisionProvider: runtime.authoritativeRevisionProvider
+    });
     if (!Array.isArray(hydratedTasks) || hydratedTasks.length === 0) {
       throw new Error(`Hydrator returned no tasks for opId=${fence.opId}`);
     }
@@ -615,8 +642,44 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
       throw err;
     }
 
-    const errMsg = err && err.message ? String(err.message) : String(err);
+    const rawErrMsg = err && err.message ? String(err.message) : String(err);
+    const errMsg = sanitizeErrorMessage(rawErrMsg);
     const failedAt = new Date();
+
+    if (!sendAttempted && sentTaskCount === 0 && err && err.staleRevision === true) {
+      // Hydrator proved operation revision/generation was superseded before any socket send:
+      // mark stale_rejected via dispatchToken CAS and resolve cleanly as a fenced no-op.
+      await outboxStore.updateOne(
+        {
+          opId: fence.opId,
+          machineId: fence.machineId,
+          status: 'dispatching',
+          dispatchToken
+        },
+        {
+          $set: {
+            status: 'stale_rejected',
+            completedTaskCount: 0,
+            totalTaskCount,
+            dispatchToken: null,
+            dispatchLeaseExpiresAt: null,
+            lastError: errMsg,
+            updatedAt: failedAt
+          }
+        }
+      );
+      if (logger && typeof logger.info === 'function') {
+        logger.info('Hydrator aborted stale or superseded operation before socket send', {
+          params: {
+            jobId: job.id,
+            opId: fence.opId,
+            revision: fence.revision,
+            code: err.code || 'STALE_REVISION'
+          }
+        });
+      }
+      return true;
+    }
 
     if (isProvenPreSocketFailure(err, errMsg, { sendAttempted, sentTaskCount })) {
       // Proven pre-socket error before any task reached socket.send (Connections.js 1611-1616):

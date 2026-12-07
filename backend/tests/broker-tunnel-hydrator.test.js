@@ -22,6 +22,12 @@ jest.mock('../mongoConns', () => {
   });
 });
 
+// Offline fresh-legacy cutover store stub (no durable cutover initialized).
+jest.mock('../models/dispatchCutoverState', () => ({
+  DispatchCutoverState: { findOne: jest.fn(async () => null) },
+  DispatchWorkerCapability: { find: jest.fn(async () => []) }
+}));
+
 const CANARY_PSKS = {
   key1: 'aa11bb22cc33dd44ee55ff6677889900',
   key2: '11223344556677889900aabbccddeeff',

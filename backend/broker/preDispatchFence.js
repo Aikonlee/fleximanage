@@ -1543,10 +1543,7 @@ async function verifyPreSendFence ({
     return { allowed: false, reason: 'in_flight_dispatch_active' };
   }
 
-  if (
-    cutoverGuard.isScopedFencedReprovisionFence(fence) &&
-    cutoverGuard.isCutoverGuardEngaged(configs)
-  ) {
+  if (cutoverGuard.isScopedFencedReprovisionFence(fence)) {
     try {
       await cutoverGuard.assertFencedConsumerAdmission({
         configs,

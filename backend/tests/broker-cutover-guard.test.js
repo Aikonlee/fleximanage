@@ -448,7 +448,8 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
   describe('Default-OFF legacy preservation', () => {
     test(
-      'flag OFF executes legacy reprovision broker path with zero cutover store queries',
+      'flag OFF loads durable cutover state and preserves fresh legacy reprovision behavior ' +
+      'when cutover has not advanced (missing doc or legacy epoch 0)',
       async () => {
         const findSpy = jest.spyOn(cutoverStore, 'findOne');
         await broker.deviceConnectionOpened('dev-a-machine');
@@ -458,7 +459,23 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         const result = await processor(job);
 
         expect(result).toBe(true);
-        expect(findSpy).not.toHaveBeenCalled();
+        // Must always check durable cutover state even when local flag is OFF
+        expect(findSpy).toHaveBeenCalled();
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+        expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
+
+        // Also works identically when durable state is initialized at legacy (epoch 0)
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          updatedBy: 'ops',
+          reason: 'baseline'
+        });
+        mockDeviceSendMessage.mockClear();
+        mockDispatcherComplete.mockClear();
+
+        const job2 = makeLegacyJob({ id: 'legacy-job-epoch-0' });
+        const result2 = await processor(job2);
+        expect(result2).toBe(true);
         expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
         expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
       });
@@ -551,19 +568,28 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           }
         })).rejects.toThrow(/infer|expired|empty/i);
 
-        // Explicit quiescence attestation + all workers compatible -> fenced_only (epoch 2)
+        // Explicit quiescence attestation + complete old+new inventory + evidence -> fenced_only
         const fencedDoc = await cutoverGuard.transitionToFencedOnly({
           cutoverStore,
           workerStore,
           expectedEpoch: 1,
           updatedBy: 'ops-admin',
           reason: 'All pre-guard processes confirmed stopped and drained',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-1'],
           attestation: {
             oldWorkersTerminatedConfirmed: true,
             kueDrainVerifiedConfirmed: true,
             attestedBy: 'ops-admin',
             attestationTicket: 'CHG-103',
-            drainingEpoch: 1
+            drainingEpoch: 1,
+            oldWorkerEvidence: [{
+              workerId: 'worker-old-1',
+              verifiedRetired: true,
+              verificationMethod: 'systemd-stop-and-host-ps-audit',
+              evidenceRef: 'CHG-103:host-1:ps-empty',
+              verifiedAt: new Date()
+            }]
           }
         });
         expect(fencedDoc.mode).toBe('fenced_only');
@@ -600,6 +626,14 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           reason: 'drain'
         });
 
+        const pausedOldEvidence = [{
+          workerId: 'worker-old-paused',
+          verifiedRetired: true,
+          verificationMethod: 'systemd-stop-and-host-ps-audit',
+          evidenceRef: 'CHG-201:host-paused:audit',
+          verifiedAt: new Date()
+        }];
+
         // Empty worker fleet -> MUST refuse (no vacuous truth)
         await expect(cutoverGuard.transitionToFencedOnly({
           cutoverStore,
@@ -607,12 +641,15 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           expectedEpoch: 1,
           updatedBy: 'ops',
           reason: 'no workers registered',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-paused'],
           attestation: {
             oldWorkersTerminatedConfirmed: true,
             kueDrainVerifiedConfirmed: true,
             attestedBy: 'ops',
             attestationTicket: 'CHG-200',
-            drainingEpoch: 1
+            drainingEpoch: 1,
+            oldWorkerEvidence: pausedOldEvidence
           }
         })).rejects.toThrow(/worker/i);
 
@@ -640,14 +677,17 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           expectedEpoch: 1,
           updatedBy: 'ops',
           reason: 'stale worker present',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-paused'],
           attestation: {
             oldWorkersTerminatedConfirmed: true,
             kueDrainVerifiedConfirmed: true,
             attestedBy: 'ops',
             attestationTicket: 'CHG-201',
-            drainingEpoch: 1
+            drainingEpoch: 1,
+            oldWorkerEvidence: pausedOldEvidence
           }
-        })).rejects.toThrow(/worker-old-paused|incompatible/i);
+        })).rejects.toThrow(/worker-old-paused|incompatible|non-stopped/i);
 
         // Force durable fenced_only state and verify startup refuses with non-stopped old worker
         cutoverStore._docs[0].mode = 'fenced_only';
@@ -660,14 +700,18 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           oldWorkersTerminatedConfirmed: true,
           kueDrainVerifiedConfirmed: true,
           attestationTicket: 'CHG-201',
-          notes: ''
+          notes: '',
+          expectedNewWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-paused'],
+          oldWorkerEvidence: pausedOldEvidence,
+          operatorEvidenceUnverifiableByDb: true
         };
 
         await expect(cutoverGuard.validateStartupCompatibility({
           cutoverStore,
           workerStore,
           configs: mockConfigs
-        })).rejects.toThrow(/worker-old-paused|incompatible/i);
+        })).rejects.toThrow(/worker-old-paused|incompatible|non-stopped/i);
 
         // Once old worker is explicitly marked stopped, startup compatibility succeeds
         workerStore._docs.find((w) => w.workerId === 'worker-old-paused').status = 'stopped';
@@ -1089,12 +1133,21 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           expectedEpoch: 1,
           updatedBy: 'ops',
           reason: 'cutover complete',
+          expectedWorkerIds: ['worker-1'],
+          expectedOldWorkerIds: ['worker-old-1'],
           attestation: {
             oldWorkersTerminatedConfirmed: true,
             kueDrainVerifiedConfirmed: true,
             attestedBy: 'ops',
             attestationTicket: 'CHG-400',
-            drainingEpoch: 1
+            drainingEpoch: 1,
+            oldWorkerEvidence: [{
+              workerId: 'worker-old-1',
+              verifiedRetired: true,
+              verificationMethod: 'systemd-stop-and-host-ps-audit',
+              evidenceRef: 'CHG-400:host-1:ps-empty',
+              verifiedAt: new Date()
+            }]
           }
         });
 
@@ -1313,5 +1366,462 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           job: makeLegacyJob()
         })).rejects.toThrow(/not initialized/i);
       });
+  });
+
+  describe('Finding 1: Complete old+new worker inventory & independent evidence', () => {
+    async function setupDrainingWithActiveNewWorker (newIds = ['worker-new-1']) {
+      await cutoverGuard.initializeCutoverState({
+        cutoverStore,
+        updatedBy: 'ops-admin',
+        reason: 'init'
+      });
+      await cutoverGuard.transitionToDraining({
+        cutoverStore,
+        expectedEpoch: 0,
+        updatedBy: 'ops-admin',
+        reason: 'drain'
+      });
+      for (const workerId of newIds) {
+        await cutoverGuard.registerWorkerCapability({
+          workerStore,
+          workerId,
+          configs: {
+            get: (k) => ({
+              brokerCutoverGuardEnabled: true,
+              brokerPreDispatchFenceEnabled: true,
+              brokerOutboxRelayEnabled: true
+            }[k])
+          },
+          supportsCutoverGuard: true,
+          guardVersion: 1
+        });
+      }
+    }
+
+    test(
+      'refuses draining -> fenced_only when expectedWorkerIds or expectedOldWorkerIds is omitted',
+      async () => {
+        await setupDrainingWithActiveNewWorker(['worker-new-1']);
+
+        // Omitting expectedWorkerIds (previously optional) MUST fail closed
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'missing expected new workers',
+          expectedOldWorkerIds: ['worker-old-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-601',
+            drainingEpoch: 1,
+            oldWorkerEvidence: [{
+              workerId: 'worker-old-1',
+              verifiedRetired: true,
+              verificationMethod: 'systemd-stop-and-host-ps-check',
+              evidenceRef: 'CHG-601:host-1:ps-empty',
+              verifiedAt: new Date()
+            }]
+          }
+        })).rejects.toThrow(/expected.*worker|inventory/i);
+
+        // Omitting expectedOldWorkerIds MUST fail closed
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'missing expected old workers',
+          expectedWorkerIds: ['worker-new-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-602',
+            drainingEpoch: 1
+          }
+        })).rejects.toThrow(/expected.*old.*worker|inventory/i);
+
+        // assertAllWorkersSupportGuard itself MUST require explicit expectedWorkerIds
+        await expect(cutoverGuard.assertAllWorkersSupportGuard({
+          workerStore,
+          minGuardVersion: 1,
+          requireFencedFlags: true
+        })).rejects.toThrow(/expected.*worker|inventory/i);
+      }
+    );
+
+    test(
+      'registry absence of an old worker NEVER implies termination without independent evidence',
+      async () => {
+        await setupDrainingWithActiveNewWorker(['worker-new-1']);
+        // worker-old-1 is NOT in DispatchWorkerCapability at all (e.g. pre-guard process)
+
+        // Missing oldWorkerEvidence -> MUST refuse
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'old worker not in registry',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-603',
+            drainingEpoch: 1
+          }
+        })).rejects.toThrow(/evidence|retired|quiescence/i);
+
+        // Claiming verificationMethod=registry_absence or inferredFromRegistryAbsence -> refuse
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'inferred from registry absence',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            inferredFromRegistryAbsence: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-604',
+            drainingEpoch: 1,
+            oldWorkerEvidence: [{
+              workerId: 'worker-old-1',
+              verifiedRetired: true,
+              verificationMethod: 'registry_absence',
+              evidenceRef: 'CHG-604:not-found-in-mongo',
+              verifiedAt: new Date()
+            }]
+          }
+        })).rejects.toThrow(/registry|infer|unsafe/i);
+
+        // Partial evidence covering only 1 of 2 expected old workers -> MUST refuse
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'incomplete old worker evidence',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-1', 'worker-old-2'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-605',
+            drainingEpoch: 1,
+            oldWorkerEvidence: [{
+              workerId: 'worker-old-1',
+              verifiedRetired: true,
+              verificationMethod: 'systemd-stop-and-host-ps-check',
+              evidenceRef: 'CHG-605:host-1:ps-empty',
+              verifiedAt: new Date()
+            }]
+          }
+        })).rejects.toThrow(/worker-old-2|incomplete|evidence/i);
+      }
+    );
+
+    test(
+      'refuses missing expected new worker, unexpected active worker, and overlapping inventory',
+      async () => {
+        await setupDrainingWithActiveNewWorker(['worker-new-1', 'worker-rogue-9']);
+
+        const validOldEvidence = [{
+          workerId: 'worker-old-1',
+          verifiedRetired: true,
+          verificationMethod: 'k8s-pod-terminated-and-node-ps-check',
+          evidenceRef: 'CHG-606:node-a:terminated',
+          verifiedAt: new Date()
+        }];
+
+        // Missing expected new worker (worker-new-2 not registered) -> MUST refuse
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'missing expected new worker',
+          expectedWorkerIds: ['worker-new-1', 'worker-new-2'],
+          expectedOldWorkerIds: ['worker-old-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-606',
+            drainingEpoch: 1,
+            oldWorkerEvidence: validOldEvidence
+          }
+        })).rejects.toThrow(/worker-new-2|missing/i);
+
+        // Unexpected active worker (worker-rogue-9 not in expectedWorkerIds) -> MUST refuse
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'unexpected active worker in registry',
+          expectedWorkerIds: ['worker-new-1'],
+          expectedOldWorkerIds: ['worker-old-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-607',
+            drainingEpoch: 1,
+            oldWorkerEvidence: validOldEvidence
+          }
+        })).rejects.toThrow(/worker-rogue-9|unexpected|inventory/i);
+
+        // Overlapping old & new worker IDs -> MUST refuse
+        await expect(cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'overlap',
+          expectedWorkerIds: ['worker-new-1', 'worker-rogue-9'],
+          expectedOldWorkerIds: ['worker-new-1'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-608',
+            drainingEpoch: 1,
+            oldWorkerEvidence: [{
+              workerId: 'worker-new-1',
+              verifiedRetired: true,
+              verificationMethod: 'systemd-stop-and-host-ps-check',
+              evidenceRef: 'CHG-608:overlap',
+              verifiedAt: new Date()
+            }]
+          }
+        })).rejects.toThrow(/overlap|disjoint/i);
+      }
+    );
+
+    test(
+      'succeeds with complete old+new inventory + independent operator evidence and records ' +
+      'that MongoDB cannot prove operator evidence',
+      async () => {
+        await setupDrainingWithActiveNewWorker(['worker-new-1', 'worker-new-2']);
+
+        const fencedDoc = await cutoverGuard.transitionToFencedOnly({
+          cutoverStore,
+          workerStore,
+          expectedEpoch: 1,
+          updatedBy: 'ops-admin',
+          reason: 'Complete inventory verified and old processes confirmed retired out-of-band',
+          expectedWorkerIds: ['worker-new-1', 'worker-new-2'],
+          expectedOldWorkerIds: ['worker-old-1', 'worker-old-2'],
+          attestation: {
+            oldWorkersTerminatedConfirmed: true,
+            kueDrainVerifiedConfirmed: true,
+            attestedBy: 'ops-admin',
+            attestationTicket: 'CHG-610',
+            drainingEpoch: 1,
+            oldWorkerEvidence: [
+              {
+                workerId: 'worker-old-1',
+                verifiedRetired: true,
+                verificationMethod: 'systemd-stop-and-host-ps-audit',
+                evidenceRef: 'CHG-610:host-1:ps-empty',
+                verifiedAt: new Date()
+              },
+              {
+                workerId: 'worker-old-2',
+                verifiedRetired: true,
+                verificationMethod: 'systemd-stop-and-host-ps-audit',
+                evidenceRef: 'CHG-610:host-2:ps-empty',
+                verifiedAt: new Date()
+              }
+            ]
+          }
+        });
+
+        expect(fencedDoc.mode).toBe('fenced_only');
+        expect(fencedDoc.epoch).toBe(2);
+        expect(fencedDoc.quiescenceGate.expectedNewWorkerIds)
+          .toEqual(['worker-new-1', 'worker-new-2']);
+        expect(fencedDoc.quiescenceGate.expectedOldWorkerIds)
+          .toEqual(['worker-old-1', 'worker-old-2']);
+        expect(fencedDoc.quiescenceGate.oldWorkerEvidence).toHaveLength(2);
+        expect(fencedDoc.quiescenceGate.operatorEvidenceUnverifiableByDb).toBe(true);
+      }
+    );
+  });
+
+  describe('Finding 2 P0: Fresh-process OFF restart & DB failure after durable cutover', () => {
+    async function advanceDurableStateToFencedOnly () {
+      await cutoverGuard.initializeCutoverState({
+        cutoverStore,
+        updatedBy: 'ops-admin',
+        reason: 'init'
+      });
+      await cutoverGuard.transitionToDraining({
+        cutoverStore,
+        expectedEpoch: 0,
+        updatedBy: 'ops-admin',
+        reason: 'drain'
+      });
+      await cutoverGuard.registerWorkerCapability({
+        workerStore,
+        workerId: 'worker-new-1',
+        configs: {
+          get: (k) => ({
+            brokerCutoverGuardEnabled: true,
+            brokerPreDispatchFenceEnabled: true,
+            brokerOutboxRelayEnabled: true
+          }[k])
+        },
+        supportsCutoverGuard: true,
+        guardVersion: 1
+      });
+      await cutoverGuard.transitionToFencedOnly({
+        cutoverStore,
+        workerStore,
+        expectedEpoch: 1,
+        updatedBy: 'ops-admin',
+        reason: 'complete cutover',
+        expectedWorkerIds: ['worker-new-1'],
+        expectedOldWorkerIds: ['worker-old-1'],
+        attestation: {
+          oldWorkersTerminatedConfirmed: true,
+          kueDrainVerifiedConfirmed: true,
+          attestedBy: 'ops-admin',
+          attestationTicket: 'CHG-700',
+          drainingEpoch: 1,
+          oldWorkerEvidence: [{
+            workerId: 'worker-old-1',
+            verifiedRetired: true,
+            verificationMethod: 'systemd-stop-and-host-ps-audit',
+            evidenceRef: 'CHG-700:host-1:ps-empty',
+            verifiedAt: new Date()
+          }]
+        }
+      });
+    }
+
+    test(
+      'simulated fresh-process OFF restart after fenced_only blocks broker connection, ' +
+      'direct job dispatch, and legacy producer with zero socket sends or enqueues',
+      async () => {
+        // First capture a processor reference from an earlier legacy connection before cutover
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const capturedProcessor = queueProcessors['dev-a-machine'];
+        expect(typeof capturedProcessor).toBe('function');
+
+        await advanceDurableStateToFencedOnly();
+
+        // Simulate a brand-new fresh process restarting with ALL cutover/fence flags OFF
+        // (empty in-process high-water mark, empty startup state)
+        cutoverGuard.resetRuntime();
+        mockConfigState.brokerCutoverGuardEnabled = false;
+        mockConfigState.brokerPreDispatchFenceEnabled = false;
+        mockConfigState.brokerOutboxRelayEnabled = false;
+        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+
+        expect(cutoverGuard.getObservedHighWater()).toBeNull();
+
+        // 1. broker.deviceConnectionOpened MUST refuse to start queue and disconnect device
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-fresh-off');
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-fresh-off');
+
+        // Reset again so high-water mark is completely empty before direct processor check
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+        expect(cutoverGuard.getObservedHighWater()).toBeNull();
+
+        // 2. Direct broker deviceProcessor invocation MUST fail closed with zero socket sends
+        mockDeviceSendMessage.mockClear();
+        await expect(capturedProcessor(makeLegacyJob({ id: 'fresh-off-legacy-job' })))
+          .rejects.toThrow(/cutover|fenced_only|disabled|blocked/i);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        // Reset again so high-water mark is completely empty before producer check
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({ cutoverStore, workerStore, configs: mockConfigs });
+        expect(cutoverGuard.getObservedHighWater()).toBeNull();
+
+        // 3. Producer startReprovision MUST fail closed with zero Kue enqueues
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(tunnel));
+        mockQueueAddJob.mockClear();
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/cutover|fenced_only|disabled|blocked/i);
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+      }
+    );
+
+    test(
+      'simulated fresh-process OFF restart fails closed when durable cutover DB is unavailable',
+      async () => {
+        // Capture processor before simulating fresh restart against a failed DB
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const capturedProcessor = queueProcessors['dev-a-machine'];
+
+        const failingStore = {
+          findOne: jest.fn(async () => {
+            throw new Error('MongoServerSelectionError: connection refused');
+          })
+        };
+
+        cutoverGuard.resetRuntime();
+        mockConfigState.brokerCutoverGuardEnabled = false;
+        mockConfigState.brokerPreDispatchFenceEnabled = false;
+        mockConfigState.brokerOutboxRelayEnabled = false;
+        cutoverGuard.configureRuntime({
+          cutoverStore: failingStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        // 1. Startup compatibility fails closed on DB unavailability even with flag OFF
+        await expect(broker.validateStartupCompatibility())
+          .rejects.toThrow(/Failed to read durable cutover state|Mongo/i);
+
+        // 2. deviceConnectionOpened fails closed without starting queue
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-db-down');
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-db-down');
+
+        // 3. Direct deviceProcessor fails closed with zero socket sends
+        mockDeviceSendMessage.mockClear();
+        await expect(capturedProcessor(makeLegacyJob({ id: 'db-down-legacy-job' })))
+          .rejects.toThrow(/Failed to read durable cutover state|Mongo/i);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        // 4. Producer fails closed with zero queue enqueues
+        const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
+        mockTunnelFindOne.mockImplementation(() => makeQueryChain(tunnel));
+        mockQueueAddJob.mockClear();
+        await expect(tunnelEndpointReprovision.startReprovision({
+          tunnelId,
+          orgList: [orgId],
+          usePrivateEndpoints: true,
+          target,
+          user: { username: 'admin' }
+        })).rejects.toThrow(/Failed to read durable cutover state|Mongo/i);
+        expect(mockQueueAddJob).not.toHaveBeenCalled();
+      }
+    );
   });
 });

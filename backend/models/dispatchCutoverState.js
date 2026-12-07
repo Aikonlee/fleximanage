@@ -13,6 +13,32 @@ const CUTOVER_MODES = Object.freeze(['legacy', 'draining', 'fenced_only']);
 const WORKER_ROLES = Object.freeze(['all', 'producer', 'broker']);
 const WORKER_STATUSES = Object.freeze(['active', 'draining', 'stopped']);
 
+const oldWorkerEvidenceSchema = new Schema({
+  workerId: {
+    type: String,
+    required: true,
+    trim: true
+  },
+  verifiedRetired: {
+    type: Boolean,
+    required: true
+  },
+  verificationMethod: {
+    type: String,
+    required: true,
+    trim: true
+  },
+  evidenceRef: {
+    type: String,
+    required: true,
+    trim: true
+  },
+  verifiedAt: {
+    type: Date,
+    required: true
+  }
+}, { _id: false });
+
 const quiescenceGateSchema = new Schema({
   attested: {
     type: Boolean,
@@ -55,6 +81,25 @@ const quiescenceGateSchema = new Schema({
     type: String,
     default: '',
     trim: true
+  },
+  expectedNewWorkerIds: {
+    type: [String],
+    default: []
+  },
+  expectedOldWorkerIds: {
+    type: [String],
+    default: []
+  },
+  oldWorkerEvidence: {
+    type: [oldWorkerEvidenceSchema],
+    default: []
+  },
+  // Honest disclosure: MongoDB only stores and structurally validates operator-supplied
+  // inventory/evidence metadata; it CANNOT prove OS process termination out-of-band.
+  operatorEvidenceUnverifiableByDb: {
+    type: Boolean,
+    default: true,
+    required: true
   }
 }, { _id: false });
 

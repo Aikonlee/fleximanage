@@ -20,6 +20,12 @@ jest.mock('../mongoConns', () => {
   });
 });
 
+// Offline fresh-legacy cutover store stub (no durable cutover initialized).
+jest.mock('../models/dispatchCutoverState', () => ({
+  DispatchCutoverState: { findOne: jest.fn(async () => null) },
+  DispatchWorkerCapability: { find: jest.fn(async () => []) }
+}));
+
 jest.mock('redis', () => ({
   createClient: jest.fn(() => ({
     on: jest.fn(),

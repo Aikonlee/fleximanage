@@ -54,9 +54,9 @@ exports.validateStartupCompatibility = async (options = {}) => {
 exports.deviceConnectionOpened = async (deviceId) => {
   logger.debug('Broker: device connection opened', { params: { deviceID: deviceId } });
   try {
-    if (cutoverGuard.isCutoverGuardEngaged(configs)) {
-      await cutoverGuard.validateStartupCompatibility({ configs });
-    }
+    // Always load durable cutover state and validate startup compatibility before
+    // admitting any device queue, even when local guard flag is OFF.
+    await cutoverGuard.validateStartupCompatibility({ configs });
     await deviceQueues.startQueue(deviceId, deviceProcessor);
   } catch (err) {
     logger.error('Broker starting queue error', { params: { err: err.message } });
@@ -90,6 +90,10 @@ const deviceProcessor = async (job) => {
   // Job is passed twice - for event data and event header.
   logger.info('Processing job', { params: { job: job }, job: job });
 
+  // Fail closed before admitting any job if durable cutover startup compatibility
+  // has not been validated for this process (or if cutover guard is engaged).
+  await cutoverGuard.ensureStartupCompatibilityValidated({ configs });
+
   if (preDispatchFence.isFencedJob(job)) {
     return preDispatchFence.processFencedJob(job, {
       configs,
@@ -99,9 +103,8 @@ const deviceProcessor = async (job) => {
   }
 
   const isScopedLegacy = cutoverGuard.isScopedLegacyReprovisionJob(job);
-  const enforceCutover = isScopedLegacy && cutoverGuard.isCutoverGuardEngaged(configs);
   let preDispatchEpoch = null;
-  if (enforceCutover) {
+  if (isScopedLegacy) {
     try {
       const admission = await cutoverGuard.assertLegacyConsumerAdmission({
         configs,
@@ -151,7 +154,7 @@ const deviceProcessor = async (job) => {
     operations.push((callback) => { callback(null, 'Start Job Tasks, job ID=' + job.id); });
     tasks.forEach((task) => {
       const taskIndex = ++curTask;
-      if (enforceCutover) {
+      if (isScopedLegacy) {
         operations.push((inp, done) => {
           cutoverGuard.assertLegacyConsumerAdmission({
             configs,

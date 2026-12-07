@@ -27,6 +27,13 @@ const PEM_BLOCK_PATTERN =
   /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/gi;
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const HEX_SECRET_PATTERN = /[0-9a-f]{32,}/gi;
+const UNSAFE_VERIFICATION_METHOD_PATTERN = new RegExp(
+  '(registry[\\s_-]*absen|absen[\\s_-]*.*registry|not[\\s_-]*in[\\s_-]*registry|' +
+  'missing[\\s_-]*from[\\s_-]*registry|capability[\\s_-]*absen|empty[\\s_-]*kue|' +
+  'kue[\\s_-]*empty|expired[\\s_-]*(heartbeat|permit|lease)|stale[\\s_-]*heartbeat|' +
+  'heartbeat[\\s_-]*timeout|ttl[\\s_-]*expir)',
+  'i'
+);
 
 function sanitizeMessage (message) {
   return String(message || '')
@@ -35,16 +42,21 @@ function sanitizeMessage (message) {
     .replace(HEX_SECRET_PATTERN, '[REDACTED_HEX]');
 }
 
-function assertSafeOperatorString (value, fieldName, maxLength = 128) {
+function assertSafeOperatorString (
+  value,
+  fieldName,
+  maxLength = 128,
+  { ErrorClass = CutoverTransitionError } = {}
+) {
   if (typeof value !== 'string') {
-    throw new CutoverTransitionError(`${fieldName} must be a non-empty string`, {
+    throw new ErrorClass(`${fieldName} must be a non-empty string`, {
       code: 'INVALID_OPERATOR_FIELD',
       status: 400
     });
   }
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > maxLength) {
-    throw new CutoverTransitionError(
+    throw new ErrorClass(
       `${fieldName} must be a non-empty string up to ${maxLength} characters`,
       { code: 'INVALID_OPERATOR_FIELD', status: 400 }
     );
@@ -57,7 +69,7 @@ function assertSafeOperatorString (value, fieldName, maxLength = 128) {
     PEM_BLOCK_PATTERN.lastIndex = 0;
     JWT_PATTERN.lastIndex = 0;
     HEX_SECRET_PATTERN.lastIndex = 0;
-    throw new CutoverTransitionError(`${fieldName} must not contain secret-like values`, {
+    throw new ErrorClass(`${fieldName} must not contain secret-like values`, {
       code: 'SECRET_LIKE_VALUE_REJECTED',
       status: 400
     });
@@ -66,6 +78,162 @@ function assertSafeOperatorString (value, fieldName, maxLength = 128) {
   JWT_PATTERN.lastIndex = 0;
   HEX_SECRET_PATTERN.lastIndex = 0;
   return trimmed;
+}
+
+function normalizeWorkerIdList (
+  ids,
+  fieldName,
+  {
+    ErrorClass = CutoverTransitionError,
+    code = 'EXPECTED_WORKER_INVENTORY_REQUIRED',
+    status = 400
+  } = {}
+) {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    throw new ErrorClass(
+      `Explicit non-empty ${fieldName} inventory is required`,
+      { code, status }
+    );
+  }
+  const normalized = [];
+  const seen = new Set();
+  for (let i = 0; i < ids.length; i += 1) {
+    const safeId = assertSafeOperatorString(ids[i], `${fieldName}[${i}]`, 128, { ErrorClass });
+    if (seen.has(safeId)) {
+      throw new ErrorClass(
+        `Duplicate workerId "${safeId}" in ${fieldName} inventory`,
+        { code: 'DUPLICATE_WORKER_INVENTORY', status }
+      );
+    }
+    seen.add(safeId);
+    normalized.push(safeId);
+  }
+  return normalized;
+}
+
+function assertDisjointWorkerInventories (
+  expectedNewWorkerIds,
+  expectedOldWorkerIds,
+  { ErrorClass = CutoverTransitionError, status = 409 } = {}
+) {
+  const newSet = new Set(expectedNewWorkerIds);
+  const overlap = expectedOldWorkerIds.filter((id) => newSet.has(id));
+  if (overlap.length > 0) {
+    throw new ErrorClass(
+      `Worker inventory overlap between expected old and new workers (${overlap.join(', ')}); ` +
+      'old and new worker inventories must be disjoint',
+      { code: 'OVERLAPPING_WORKER_INVENTORY', status }
+    );
+  }
+}
+
+function validateOldWorkerEvidence (
+  evidenceList,
+  expectedOldWorkerIds,
+  { ErrorClass = CutoverTransitionError } = {}
+) {
+  if (!Array.isArray(evidenceList) || evidenceList.length === 0) {
+    throw new ErrorClass(
+      'Independent operator evidence (attestation.oldWorkerEvidence) is required for every ' +
+      'expected old worker; registry absence alone must never imply termination',
+      { code: 'OLD_WORKER_EVIDENCE_INCOMPLETE', status: 409 }
+    );
+  }
+
+  const expectedSet = new Set(expectedOldWorkerIds);
+  const seen = new Set();
+  const normalized = [];
+
+  for (let i = 0; i < evidenceList.length; i += 1) {
+    const entry = evidenceList[i];
+    if (!entry || typeof entry !== 'object') {
+      throw new ErrorClass(
+        `attestation.oldWorkerEvidence[${i}] must be an object`,
+        { code: 'OLD_WORKER_EVIDENCE_INVALID', status: 400 }
+      );
+    }
+    if (
+      entry.inferredFromRegistryAbsence === true ||
+      entry.inferredFromEmptyKue === true ||
+      entry.inferredFromExpiredPermit === true
+    ) {
+      throw new ErrorClass(
+        'Refusing fenced_only: old-worker retirement must never be inferred from registry ' +
+        'absence, an empty Kue list, or an expired permit',
+        { code: 'UNSAFE_QUIESCENCE_INFERENCE_REJECTED', status: 400 }
+      );
+    }
+    const workerId = assertSafeOperatorString(
+      entry.workerId,
+      `attestation.oldWorkerEvidence[${i}].workerId`,
+      128,
+      { ErrorClass }
+    );
+    if (!expectedSet.has(workerId)) {
+      throw new ErrorClass(
+        `Evidence workerId "${workerId}" is not in expectedOldWorkerIds inventory`,
+        { code: 'OLD_WORKER_INVENTORY_MISMATCH', status: 400 }
+      );
+    }
+    if (seen.has(workerId)) {
+      throw new ErrorClass(
+        `Duplicate oldWorkerEvidence entry for "${workerId}"`,
+        { code: 'OLD_WORKER_EVIDENCE_DUPLICATE', status: 400 }
+      );
+    }
+    if (entry.verifiedRetired !== true) {
+      throw new ErrorClass(
+        `Expected old worker "${workerId}" is not confirmed verifiedRetired=true`,
+        { code: 'OLD_WORKER_QUIESCENCE_UNPROVEN', status: 409 }
+      );
+    }
+    const verificationMethod = assertSafeOperatorString(
+      entry.verificationMethod,
+      `attestation.oldWorkerEvidence[${i}].verificationMethod`,
+      128,
+      { ErrorClass }
+    );
+    if (UNSAFE_VERIFICATION_METHOD_PATTERN.test(verificationMethod)) {
+      throw new ErrorClass(
+        `Refusing unsafe verificationMethod "${verificationMethod}" for "${workerId}": ` +
+        'registry absence, empty Kue, or expired heartbeats/permits must never imply termination',
+        { code: 'UNSAFE_QUIESCENCE_INFERENCE_REJECTED', status: 400 }
+      );
+    }
+    const evidenceRef = assertSafeOperatorString(
+      entry.evidenceRef,
+      `attestation.oldWorkerEvidence[${i}].evidenceRef`,
+      256,
+      { ErrorClass }
+    );
+    const verifiedDate = entry.verifiedAt ? new Date(entry.verifiedAt) : null;
+    if (!verifiedDate || Number.isNaN(verifiedDate.getTime())) {
+      throw new ErrorClass(
+        `attestation.oldWorkerEvidence[${i}].verifiedAt must be a valid timestamp`,
+        { code: 'OLD_WORKER_EVIDENCE_INVALID', status: 400 }
+      );
+    }
+    seen.add(workerId);
+    normalized.push({
+      workerId,
+      verifiedRetired: true,
+      verificationMethod,
+      evidenceRef,
+      verifiedAt: verifiedDate
+    });
+  }
+
+  const missingEvidence = expectedOldWorkerIds.filter((id) => !seen.has(id));
+  if (missingEvidence.length > 0) {
+    throw new ErrorClass(
+      'Incomplete independent operator evidence for retired old workers; missing verified ' +
+      `evidence for: ${missingEvidence.join(', ')} ` +
+      '(registry absence alone never proves retirement)',
+      { code: 'OLD_WORKER_EVIDENCE_INCOMPLETE', status: 409 }
+    );
+  }
+
+  return normalized;
 }
 
 class CutoverAdmissionError extends Error {
@@ -133,6 +301,8 @@ const runtime = {
 // Monotonic per-process high-water mark: once a process observes epoch >= 1 (draining/fenced_only),
 // flipping BROKER_CUTOVER_GUARD_ENABLED back OFF in-process can NEVER revert to legacy dispatch.
 const highWaterByScope = new Map();
+// Tracks whether this process has loaded durable cutover state and passed startup compatibility.
+const startupCompatibilityByScope = new Map();
 
 function configureRuntime ({
   cutoverStore = null,
@@ -161,6 +331,7 @@ function resetRuntime () {
   runtime.supportsCutoverGuard = true;
   runtime.guardVersion = CUTOVER_GUARD_VERSION;
   highWaterByScope.clear();
+  startupCompatibilityByScope.clear();
 }
 
 function resolveConfigs (configsObj) {
@@ -208,6 +379,10 @@ function isFencedOutboxFlagsEnabled (configsObj = null) {
 function getObservedHighWater (scope = SCOPED_REPROVISION_SCOPE) {
   const entry = highWaterByScope.get(scope);
   return entry ? { ...entry } : null;
+}
+
+function isStartupCompatibilityValidated (scope = SCOPED_REPROVISION_SCOPE) {
+  return startupCompatibilityByScope.has(scope);
 }
 
 function isCutoverGuardEngaged (configsObj = null, scope = SCOPED_REPROVISION_SCOPE) {
@@ -260,13 +435,38 @@ function isValidQuiescenceGate (gate, currentEpoch) {
   if (gate.attested !== true) return false;
   if (gate.oldWorkersTerminatedConfirmed !== true) return false;
   if (gate.kueDrainVerifiedConfirmed !== true) return false;
+  if (gate.operatorEvidenceUnverifiableByDb === false) return false;
   if (typeof gate.attestedBy !== 'string' || !gate.attestedBy.trim()) return false;
   if (typeof gate.attestationTicket !== 'string' || !gate.attestationTicket.trim()) return false;
   if (!Number.isInteger(gate.drainingEpoch) || gate.drainingEpoch < 1) return false;
   if (!Number.isInteger(currentEpoch) || gate.drainingEpoch >= currentEpoch) return false;
   const attestedDate = gate.attestedAt ? new Date(gate.attestedAt) : null;
   if (!attestedDate || Number.isNaN(attestedDate.getTime())) return false;
+  try {
+    const newIds = normalizeWorkerIdList(gate.expectedNewWorkerIds, 'expectedNewWorkerIds');
+    const oldIds = normalizeWorkerIdList(gate.expectedOldWorkerIds, 'expectedOldWorkerIds');
+    assertDisjointWorkerInventories(newIds, oldIds);
+    validateOldWorkerEvidence(gate.oldWorkerEvidence, oldIds);
+  } catch {
+    return false;
+  }
   return true;
+}
+
+function cloneQuiescenceGate (gate) {
+  if (!gate || typeof gate !== 'object') return null;
+  return {
+    ...gate,
+    expectedNewWorkerIds: Array.isArray(gate.expectedNewWorkerIds)
+      ? [...gate.expectedNewWorkerIds]
+      : [],
+    expectedOldWorkerIds: Array.isArray(gate.expectedOldWorkerIds)
+      ? [...gate.expectedOldWorkerIds]
+      : [],
+    oldWorkerEvidence: Array.isArray(gate.oldWorkerEvidence)
+      ? gate.oldWorkerEvidence.map((item) => ({ ...item }))
+      : []
+  };
 }
 
 function validateCutoverRecord (doc, scope = SCOPED_REPROVISION_SCOPE, {
@@ -364,7 +564,7 @@ function validateCutoverRecord (doc, scope = SCOPED_REPROVISION_SCOPE, {
     epoch: doc.epoch,
     rank,
     minGuardVersion,
-    quiescenceGate: doc.quiescenceGate ? { ...doc.quiescenceGate } : null
+    quiescenceGate: cloneQuiescenceGate(doc.quiescenceGate)
   };
 }
 
@@ -432,19 +632,52 @@ async function queryWorkers (workerStore, filter) {
 }
 
 /**
- * Verifies ALL non-stopped worker records for `scope` support the cutover guard.
- * IMPORTANT: NEVER filters out stale/expired heartbeats as "safe" — a paused old process
- * may still resume and send over WebSocket, so only explicitly `status === 'stopped'` workers
- * are excluded, and empty worker fleets are refused (no vacuous truth).
+ * Verifies ALL non-stopped worker records for `scope` match the EXPLICIT complete expected
+ * active worker inventory (`expectedWorkerIds`, required) and support the cutover guard.
+ *
+ * IMPORTANT:
+ * - `expectedWorkerIds` is REQUIRED (never optional): checking only whichever workers happen
+ *   to be registered in `DispatchWorkerCapability` cannot detect missing new workers or
+ *   unregistered pre-guard processes.
+ * - NEVER filters out stale/expired heartbeats as "safe" — a paused old process may still
+ *   resume and send over WebSocket.
+ * - Absence from `DispatchWorkerCapability` NEVER implies termination of an old worker.
  */
 async function assertAllWorkersSupportGuard ({
   workerStore = null,
   scope = SCOPED_REPROVISION_SCOPE,
   minGuardVersion = CUTOVER_GUARD_VERSION,
   requireFencedFlags = true,
-  expectedWorkerIds = null
+  expectedWorkerIds = null,
+  expectedOldWorkerIds = null
 } = {}) {
   assertValidScope(scope);
+  const normalizedExpectedNew = normalizeWorkerIdList(
+    expectedWorkerIds,
+    'expectedWorkerIds',
+    {
+      ErrorClass: CutoverCompatibilityError,
+      code: 'EXPECTED_WORKER_INVENTORY_REQUIRED',
+      status: 503
+    }
+  );
+  let normalizedExpectedOld = null;
+  if (expectedOldWorkerIds !== null && expectedOldWorkerIds !== undefined) {
+    normalizedExpectedOld = normalizeWorkerIdList(
+      expectedOldWorkerIds,
+      'expectedOldWorkerIds',
+      {
+        ErrorClass: CutoverCompatibilityError,
+        code: 'EXPECTED_OLD_WORKERS_REQUIRED',
+        status: 503
+      }
+    );
+    assertDisjointWorkerInventories(normalizedExpectedNew, normalizedExpectedOld, {
+      ErrorClass: CutoverCompatibilityError,
+      status: 503
+    });
+  }
+
   const store = getWorkerStore(workerStore);
   let workers;
   try {
@@ -464,13 +697,20 @@ async function assertAllWorkersSupportGuard ({
   }
 
   const incompatible = [];
+  const activeOldWorkers = [];
   const seenIds = new Set();
+  const expectedNewSet = new Set(normalizedExpectedNew);
+  const expectedOldSet = normalizedExpectedOld ? new Set(normalizedExpectedOld) : null;
 
   for (const w of workers) {
     const id = w && typeof w.workerId === 'string' && w.workerId.trim()
       ? w.workerId.trim()
       : '<unknown-worker>';
     seenIds.add(id);
+
+    if (expectedOldSet && expectedOldSet.has(id)) {
+      activeOldWorkers.push({ workerId: id, status: w.status || 'unknown' });
+    }
 
     const reasons = [];
     if (w.supportsCutoverGuard !== true) reasons.push('supportsCutoverGuard!=true');
@@ -487,6 +727,18 @@ async function assertAllWorkersSupportGuard ({
     }
   }
 
+  if (activeOldWorkers.length > 0) {
+    const list = activeOldWorkers.map((w) => `${w.workerId}(${w.status})`).join(', ');
+    throw new CutoverCompatibilityError(
+      `Refusing fenced_only for "${scope}": retired old workers are still non-stopped in ` +
+      `capability registry (${list})`,
+      {
+        code: 'RETIRED_OLD_WORKER_STILL_ACTIVE',
+        details: { scope, activeOldWorkers }
+      }
+    );
+  }
+
   if (incompatible.length > 0) {
     const summary = incompatible
       .map((item) => `${item.workerId}[${item.reasons.join(',')}]`)
@@ -500,23 +752,34 @@ async function assertAllWorkersSupportGuard ({
     );
   }
 
-  if (Array.isArray(expectedWorkerIds) && expectedWorkerIds.length > 0) {
-    const missingExpected = expectedWorkerIds.filter((id) => !seenIds.has(id));
-    if (missingExpected.length > 0) {
-      throw new CutoverCompatibilityError(
-        `Refusing fenced_only for "${scope}": expected workers missing from capability registry ` +
-        `(${missingExpected.join(', ')})`,
-        {
-          code: 'MISSING_EXPECTED_WORKERS',
-          details: { scope, missingExpected }
-        }
-      );
-    }
+  const missingExpected = normalizedExpectedNew.filter((id) => !seenIds.has(id));
+  if (missingExpected.length > 0) {
+    throw new CutoverCompatibilityError(
+      `Refusing fenced_only for "${scope}": expected workers missing from capability registry ` +
+      `(${missingExpected.join(', ')})`,
+      {
+        code: 'MISSING_EXPECTED_WORKERS',
+        details: { scope, missingExpected }
+      }
+    );
+  }
+
+  const unexpectedActive = Array.from(seenIds).filter((id) => !expectedNewSet.has(id));
+  if (unexpectedActive.length > 0) {
+    throw new CutoverCompatibilityError(
+      `Refusing fenced_only for "${scope}": unexpected non-stopped workers outside complete ` +
+      `expectedWorkerIds inventory (${unexpectedActive.join(', ')})`,
+      {
+        code: 'UNEXPECTED_ACTIVE_WORKERS_PRESENT',
+        details: { scope, unexpectedActive }
+      }
+    );
   }
 
   return {
     verifiedCount: workers.length,
-    workerIds: Array.from(seenIds)
+    workerIds: Array.from(seenIds),
+    expectedWorkerIds: normalizedExpectedNew
   };
 }
 
@@ -560,7 +823,11 @@ async function initializeCutoverState ({
         oldWorkersTerminatedConfirmed: false,
         kueDrainVerifiedConfirmed: false,
         attestationTicket: '',
-        notes: ''
+        notes: '',
+        expectedNewWorkerIds: [],
+        expectedOldWorkerIds: [],
+        oldWorkerEvidence: [],
+        operatorEvidenceUnverifiableByDb: true
       },
       updatedBy: actor,
       lastTransitionReason: safeReason,
@@ -639,8 +906,22 @@ async function transitionToDraining ({
 
 /**
  * Explicit, operator-attested monotonic transition `draining -> fenced_only`.
- * NEVER called automatically. Refuses empty-Kue / expired-permit shortcuts and refuses
- * transition unless ALL non-stopped workers support the cutover guard and fenced flags.
+ * NEVER called automatically.
+ *
+ * Requires:
+ * 1. Complete explicit inventory of expected new (active guard-capable) AND expected old
+ *    (retired/quiesced) workers; old and new inventories must be non-empty and disjoint.
+ * 2. Independent operator evidence (`attestation.oldWorkerEvidence`) for EVERY expected old
+ *    worker proving retirement/quiescence out-of-band. Absence from `DispatchWorkerCapability`,
+ *    an empty Kue list, or expired heartbeats/permits MUST NEVER imply termination.
+ * 3. Exact match of all non-stopped capability registry workers to `expectedWorkerIds` with
+ *    guard support and fenced flags enabled.
+ *
+ * HONEST OPERATIONAL LIMITATION:
+ * MongoDB only stores and structurally validates the operator-supplied inventory and evidence
+ * metadata. MongoDB CANNOT mechanically prove that operator evidence is truthful or that no
+ * unregistered/SIGSTOP-paused pre-guard OS process still exists on any host; the hard
+ * operational gate remains.
  */
 async function transitionToFencedOnly ({
   cutoverStore = null,
@@ -651,6 +932,9 @@ async function transitionToFencedOnly ({
   updatedBy = '',
   reason = '',
   expectedWorkerIds = null,
+  expectedNewWorkerIds = null,
+  expectedOldWorkerIds = null,
+  workerInventory = null,
   now = new Date()
 } = {}) {
   assertValidScope(scope);
@@ -671,11 +955,12 @@ async function transitionToFencedOnly ({
   }
   if (
     attestation.inferredFromEmptyKue === true ||
-    attestation.inferredFromExpiredPermit === true
+    attestation.inferredFromExpiredPermit === true ||
+    attestation.inferredFromRegistryAbsence === true
   ) {
     throw new CutoverTransitionError(
-      'Refusing fenced_only: safety must never be inferred from an empty Kue list ' +
-      'or expired permit',
+      'Refusing fenced_only: safety must never be inferred from an empty Kue list, ' +
+      'an expired permit, or absence from the worker capability registry',
       { code: 'UNSAFE_QUIESCENCE_INFERENCE_REJECTED', status: 400 }
     );
   }
@@ -699,6 +984,32 @@ async function transitionToFencedOnly ({
       { code: 'ATTESTATION_EPOCH_MISMATCH', status: 409 }
     );
   }
+
+  const rawExpectedNew = expectedWorkerIds ??
+    expectedNewWorkerIds ??
+    (workerInventory && workerInventory.expectedNewWorkerIds) ??
+    null;
+  const rawExpectedOld = expectedOldWorkerIds ??
+    (workerInventory && workerInventory.expectedOldWorkerIds) ??
+    attestation.expectedOldWorkerIds ??
+    null;
+
+  const normalizedExpectedNew = normalizeWorkerIdList(
+    rawExpectedNew,
+    'expectedWorkerIds',
+    { code: 'EXPECTED_NEW_WORKERS_REQUIRED', status: 400 }
+  );
+  const normalizedExpectedOld = normalizeWorkerIdList(
+    rawExpectedOld,
+    'expectedOldWorkerIds',
+    { code: 'EXPECTED_OLD_WORKERS_REQUIRED', status: 400 }
+  );
+  assertDisjointWorkerInventories(normalizedExpectedNew, normalizedExpectedOld);
+
+  const normalizedOldEvidence = validateOldWorkerEvidence(
+    attestation.oldWorkerEvidence,
+    normalizedExpectedOld
+  );
 
   const attestedBy = assertSafeOperatorString(attestation.attestedBy, 'attestation.attestedBy');
   const attestationTicket = assertSafeOperatorString(
@@ -724,7 +1035,8 @@ async function transitionToFencedOnly ({
     scope,
     minGuardVersion: current.minGuardVersion,
     requireFencedFlags: true,
-    expectedWorkerIds
+    expectedWorkerIds: normalizedExpectedNew,
+    expectedOldWorkerIds: normalizedExpectedOld
   });
 
   const nextEpoch = expectedEpoch + 1;
@@ -743,7 +1055,11 @@ async function transitionToFencedOnly ({
           oldWorkersTerminatedConfirmed: true,
           kueDrainVerifiedConfirmed: true,
           attestationTicket,
-          notes
+          notes,
+          expectedNewWorkerIds: normalizedExpectedNew,
+          expectedOldWorkerIds: normalizedExpectedOld,
+          oldWorkerEvidence: normalizedOldEvidence,
+          operatorEvidenceUnverifiableByDb: true
         },
         updatedBy: actor,
         lastTransitionReason: safeReason,
@@ -840,13 +1156,23 @@ async function validateStartupCompatibility ({
     : runtime.guardVersion;
 
   if (!guardEnabled) {
-    const existing = await readCutoverState({
-      cutoverStore,
-      scope,
-      allowMissing: true,
-      updateHighWater: true
-    });
+    let existing;
+    try {
+      existing = await readCutoverState({
+        cutoverStore,
+        scope,
+        allowMissing: true,
+        updateHighWater: true
+      });
+    } catch (err) {
+      startupCompatibilityByScope.delete(scope);
+      throw new CutoverCompatibilityError(err.message, {
+        code: err.code || 'CUTOVER_STATE_INVALID',
+        details: { scope, guardEnabled: false }
+      });
+    }
     if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+      startupCompatibilityByScope.delete(scope);
       throw new CutoverCompatibilityError(
         `Refusing startup for "${scope}": durable cutover state is already ` +
         `${existing.mode} (epoch=${existing.epoch}), but brokerCutoverGuardEnabled is false`,
@@ -856,24 +1182,28 @@ async function validateStartupCompatibility ({
         }
       );
     }
-    return {
+    const result = {
       compatible: true,
       guardActive: false,
       mode: existing ? existing.mode : CUTOVER_MODES.LEGACY,
       epoch: existing ? existing.epoch : 0
     };
+    startupCompatibilityByScope.set(scope, { ...result, validated: true });
+    return result;
   }
 
   let state;
   try {
     state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
   } catch (err) {
+    startupCompatibilityByScope.delete(scope);
     throw new CutoverCompatibilityError(err.message, {
       code: err.code || 'CUTOVER_STATE_INVALID'
     });
   }
 
   if (supportsGuard !== true || localGuardVersion < state.minGuardVersion) {
+    startupCompatibilityByScope.delete(scope);
     throw new CutoverCompatibilityError(
       `Refusing startup for "${scope}": worker does not satisfy required cutover guard ` +
       `version (supports=${supportsGuard}, version=${localGuardVersion}, ` +
@@ -887,6 +1217,7 @@ async function validateStartupCompatibility ({
 
   if (state.mode === CUTOVER_MODES.FENCED_ONLY) {
     if (!isFencedOutboxFlagsEnabled(cfg)) {
+      startupCompatibilityByScope.delete(scope);
       throw new CutoverCompatibilityError(
         `Refusing startup for "${scope}" in fenced_only (epoch=${state.epoch}): ` +
         'both brokerPreDispatchFenceEnabled and brokerOutboxRelayEnabled must be true',
@@ -905,29 +1236,69 @@ async function validateStartupCompatibility ({
       );
     }
 
-    const fleet = await assertAllWorkersSupportGuard({
-      workerStore,
-      scope,
-      minGuardVersion: state.minGuardVersion,
-      requireFencedFlags: true,
-      expectedWorkerIds
-    });
+    const effectiveExpectedWorkerIds = expectedWorkerIds !== null && expectedWorkerIds !== undefined
+      ? expectedWorkerIds
+      : (state.quiescenceGate ? state.quiescenceGate.expectedNewWorkerIds : null);
+    const effectiveExpectedOldWorkerIds =
+      state.quiescenceGate ? state.quiescenceGate.expectedOldWorkerIds : null;
 
-    return {
+    let fleet;
+    try {
+      fleet = await assertAllWorkersSupportGuard({
+        workerStore,
+        scope,
+        minGuardVersion: state.minGuardVersion,
+        requireFencedFlags: true,
+        expectedWorkerIds: effectiveExpectedWorkerIds,
+        expectedOldWorkerIds: effectiveExpectedOldWorkerIds
+      });
+    } catch (err) {
+      startupCompatibilityByScope.delete(scope);
+      throw err;
+    }
+
+    const result = {
       compatible: true,
       guardActive: true,
       mode: state.mode,
       epoch: state.epoch,
       verifiedWorkers: fleet.verifiedCount
     };
+    startupCompatibilityByScope.set(scope, { ...result, validated: true });
+    return result;
   }
 
-  return {
+  const result = {
     compatible: true,
     guardActive: true,
     mode: state.mode,
     epoch: state.epoch
   };
+  startupCompatibilityByScope.set(scope, { ...result, validated: true });
+  return result;
+}
+
+async function ensureStartupCompatibilityValidated ({
+  cutoverStore = null,
+  workerStore = null,
+  configs = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  localWorker = null,
+  expectedWorkerIds = null
+} = {}) {
+  assertValidScope(scope);
+  const cfg = resolveConfigs(configs);
+  if (!startupCompatibilityByScope.has(scope) || isCutoverGuardEngaged(cfg, scope)) {
+    return validateStartupCompatibility({
+      cutoverStore,
+      workerStore,
+      configs: cfg,
+      scope,
+      localWorker,
+      expectedWorkerIds
+    });
+  }
+  return { ...startupCompatibilityByScope.get(scope) };
 }
 
 async function assertProducerAdmission ({
@@ -938,8 +1309,35 @@ async function assertProducerAdmission ({
 } = {}) {
   assertValidScope(scope);
   const cfg = resolveConfigs(configs);
-  if (!isCutoverGuardEngaged(cfg, scope)) {
-    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  const guardFlagOn = isCutoverGuardFlagEnabled(cfg);
+  const engaged = isCutoverGuardEngaged(cfg, scope);
+
+  if (!engaged) {
+    const existing = await readCutoverState({
+      cutoverStore,
+      scope,
+      allowMissing: true,
+      updateHighWater: true
+    });
+    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+      throw new CutoverAdmissionError(
+        `Producer (${mode}) for "${scope}" blocked: durable cutover state already advanced to ` +
+        `${existing.mode} (epoch=${existing.epoch}), but brokerCutoverGuardEnabled is false`,
+        {
+          code: 'CUTOVER_GUARD_DISABLED_AFTER_CUTOVER',
+          status: 409,
+          cutoverMode: existing.mode,
+          cutoverEpoch: existing.epoch,
+          phase: 'producer_start'
+        }
+      );
+    }
+    return {
+      allowed: true,
+      guardActive: false,
+      cutoverMode: existing ? existing.mode : null,
+      epoch: existing ? existing.epoch : null
+    };
   }
 
   const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
@@ -962,6 +1360,19 @@ async function assertProducerAdmission ({
   }
 
   if (mode === 'fenced') {
+    if (!guardFlagOn) {
+      throw new CutoverAdmissionError(
+        `Fenced ${scope} producer blocked: brokerCutoverGuardEnabled reversed OFF after cutover ` +
+        `(mode=${state.mode}, epoch=${state.epoch})`,
+        {
+          code: 'CUTOVER_GUARD_DISABLED_AFTER_CUTOVER',
+          status: 409,
+          cutoverMode: state.mode,
+          cutoverEpoch: state.epoch,
+          phase: 'producer_start'
+        }
+      );
+    }
     if (state.mode !== CUTOVER_MODES.FENCED_ONLY) {
       throw new CutoverAdmissionError(
         `Fenced ${scope} producer blocked until cutover completes draining/quiescence gate ` +
@@ -1008,8 +1419,35 @@ async function assertLegacyProducerPreEnqueue ({
 } = {}) {
   assertValidScope(scope);
   const cfg = resolveConfigs(configs);
-  if (!isCutoverGuardEngaged(cfg, scope)) {
-    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  const engaged = isCutoverGuardEngaged(cfg, scope);
+
+  if (!engaged) {
+    const existing = await readCutoverState({
+      cutoverStore,
+      scope,
+      allowMissing: true,
+      updateHighWater: true
+    });
+    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+      throw new CutoverAdmissionError(
+        `Legacy ${scope} queue save blocked by monotonic cutover barrier ` +
+        `(mode=${existing.mode}, epoch=${existing.epoch}, tunnelId=${tunnelId || 'n/a'}, ` +
+        `opId=${operationId || 'n/a'}, side=${side || 'n/a'})`,
+        {
+          code: 'CUTOVER_LEGACY_PRE_ENQUEUE_BLOCKED',
+          status: 409,
+          cutoverMode: existing.mode,
+          cutoverEpoch: existing.epoch,
+          phase: 'pre_queue_save'
+        }
+      );
+    }
+    return {
+      allowed: true,
+      guardActive: false,
+      cutoverMode: existing ? existing.mode : null,
+      epoch: existing ? existing.epoch : null
+    };
   }
 
   const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
@@ -1046,8 +1484,37 @@ async function assertLegacyConsumerAdmission ({
 } = {}) {
   assertValidScope(scope);
   const cfg = resolveConfigs(configs);
-  if (!isCutoverGuardEngaged(cfg, scope)) {
-    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  const engaged = isCutoverGuardEngaged(cfg, scope);
+
+  if (!engaged) {
+    const existing = await readCutoverState({
+      cutoverStore,
+      scope,
+      allowMissing: true,
+      updateHighWater: true
+    });
+    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+      const jobId = job && job.id != null ? String(job.id) : 'n/a';
+      throw new CutoverAdmissionError(
+        `Legacy ${scope} broker dispatch blocked by monotonic cutover barrier ` +
+        `(phase=${phase}, mode=${existing.mode}, epoch=${existing.epoch}, ` +
+        `jobId=${jobId}, taskIndex=${taskIndex}, sentTaskCount=${sentTaskCount})`,
+        {
+          code: 'CUTOVER_LEGACY_CONSUMER_BLOCKED',
+          status: 409,
+          cutoverMode: existing.mode,
+          cutoverEpoch: existing.epoch,
+          phase,
+          sentTaskCount
+        }
+      );
+    }
+    return {
+      allowed: true,
+      guardActive: false,
+      cutoverMode: existing ? existing.mode : CUTOVER_MODES.LEGACY,
+      epoch: existing ? existing.epoch : 0
+    };
   }
 
   const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
@@ -1089,11 +1556,53 @@ async function assertFencedConsumerAdmission ({
     return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
   }
   const cfg = resolveConfigs(configs);
-  if (!isCutoverGuardEngaged(cfg, scope)) {
-    return { allowed: true, guardActive: false, cutoverMode: null, epoch: null };
+  const guardFlagOn = isCutoverGuardFlagEnabled(cfg);
+  const engaged = isCutoverGuardEngaged(cfg, scope);
+
+  if (!engaged) {
+    const existing = await readCutoverState({
+      cutoverStore,
+      scope,
+      allowMissing: true,
+      updateHighWater: true
+    });
+    if (existing && (existing.mode !== CUTOVER_MODES.LEGACY || existing.epoch > 0)) {
+      throw new CutoverAdmissionError(
+        `Fenced ${scope} broker dispatch blocked: durable cutover state already advanced to ` +
+        `${existing.mode} (epoch=${existing.epoch}), but brokerCutoverGuardEnabled is false`,
+        {
+          code: 'CUTOVER_GUARD_DISABLED_AFTER_CUTOVER',
+          status: 409,
+          cutoverMode: existing.mode,
+          cutoverEpoch: existing.epoch,
+          phase,
+          sentTaskCount
+        }
+      );
+    }
+    return {
+      allowed: true,
+      guardActive: false,
+      cutoverMode: existing ? existing.mode : null,
+      epoch: existing ? existing.epoch : null
+    };
   }
 
   const state = await readCutoverState({ cutoverStore, scope, allowMissing: false });
+  if (!guardFlagOn) {
+    throw new CutoverAdmissionError(
+      `Fenced ${scope} broker dispatch blocked: brokerCutoverGuardEnabled reversed OFF ` +
+      `(phase=${phase}, mode=${state.mode}, epoch=${state.epoch}, taskIndex=${taskIndex})`,
+      {
+        code: 'CUTOVER_GUARD_DISABLED_AFTER_CUTOVER',
+        status: 409,
+        cutoverMode: state.mode,
+        cutoverEpoch: state.epoch,
+        phase,
+        sentTaskCount
+      }
+    );
+  }
   if (state.mode !== CUTOVER_MODES.FENCED_ONLY) {
     throw new CutoverAdmissionError(
       `Fenced ${scope} broker dispatch blocked until cutover reaches fenced_only ` +
@@ -1141,6 +1650,7 @@ module.exports = {
   isCutoverGuardFlagEnabled,
   isFencedOutboxFlagsEnabled,
   getObservedHighWater,
+  isStartupCompatibilityValidated,
   isCutoverGuardEngaged,
   hasMalformedOrFencedIndicator,
   isScopedLegacyReprovisionJob,
@@ -1153,6 +1663,7 @@ module.exports = {
   transitionToFencedOnly,
   registerWorkerCapability,
   validateStartupCompatibility,
+  ensureStartupCompatibilityValidated,
   assertProducerAdmission,
   assertLegacyProducerPreEnqueue,
   assertLegacyConsumerAdmission,

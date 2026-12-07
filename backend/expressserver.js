@@ -581,12 +581,9 @@ class ExpressServer {
   async launch () {
     this.addErrorHandler();
 
-    if (
-      configs.get('brokerCutoverGuardEnabled', 'boolean') === true &&
-      typeof broker.validateStartupCompatibility === 'function'
-    ) {
-      await broker.validateStartupCompatibility();
-    }
+    // Always load durable cutover state and validate startup compatibility before
+    // binding listeners or registering broker callbacks, even when local guard flag is OFF.
+    await broker.validateStartupCompatibility();
 
     try {
       this.server = http.createServer(this.app);

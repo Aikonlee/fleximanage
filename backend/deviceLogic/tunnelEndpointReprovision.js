@@ -21,8 +21,53 @@ const {
   getSameReachableLanSubnet,
   shouldUsePrivateTunnelIps
 } = require('./tunnelEndpointSelection');
+const {
+  createDurableIntent,
+  enqueueFromOutbox,
+  validateFenceFields,
+  validateOutboxIntent
+} = require('../broker/dispatchOutbox');
 
 const DISPATCHER_METHOD = 'tunnelEndpointReprovision';
+
+const outboxRuntime = {
+  outboxStore: null,
+  configs: null,
+  queue: null
+};
+
+function configureOutboxRuntime ({
+  outboxStore = null,
+  configs: configsOverride = null,
+  queue = null
+} = {}) {
+  outboxRuntime.outboxStore = outboxStore;
+  outboxRuntime.configs = configsOverride;
+  outboxRuntime.queue = queue;
+}
+
+function resetOutboxRuntime () {
+  outboxRuntime.outboxStore = null;
+  outboxRuntime.configs = null;
+  outboxRuntime.queue = null;
+}
+
+function isDurableOutboxEnabled (configsObj = outboxRuntime.configs || configs) {
+  if (!configsObj || typeof configsObj.get !== 'function') return false;
+  return (
+    configsObj.get('brokerPreDispatchFenceEnabled', 'boolean') === true &&
+    configsObj.get('brokerOutboxRelayEnabled', 'boolean') === true
+  );
+}
+
+function getOutboxStore () {
+  if (outboxRuntime.outboxStore) return outboxRuntime.outboxStore;
+  return require('../models/deviceDispatchOutbox');
+}
+
+function getActiveQueue () {
+  return outboxRuntime.queue || deviceQueues;
+}
 
 const IN_FLIGHT_STATES = new Set([
   'preparing',
@@ -56,8 +101,30 @@ function isValidGeneration (value) {
   return Number.isInteger(value) && value >= 0;
 }
 
+function isValidRevision (value) {
+  return Number.isInteger(value) && value >= 1;
+}
+
 function getTunnelGeneration (tunnel) {
   return isValidGeneration(tunnel?.lifecycleGeneration) ? tunnel.lifecycleGeneration : 0;
+}
+
+function getAuthoritativeTunnelGeneration (tunnel) {
+  if (!tunnel || tunnel.lifecycleGeneration === undefined || tunnel.lifecycleGeneration === null) {
+    return 0;
+  }
+  return isValidGeneration(tunnel.lifecycleGeneration) ? tunnel.lifecycleGeneration : null;
+}
+
+function getTunnelDispatchRevision (tunnel) {
+  if (!tunnel || tunnel.dispatchRevision === undefined || tunnel.dispatchRevision === null) {
+    return 0;
+  }
+  return isValidGeneration(tunnel.dispatchRevision) ? tunnel.dispatchRevision : null;
+}
+
+function withDispatchRevisionMatch (filter, dispatchRevision) {
+  return withFieldGenerationMatch(filter, 'dispatchRevision', dispatchRevision);
 }
 
 function getOpGeneration (op) {
@@ -310,6 +377,7 @@ function sanitizeReprovisionState (op) {
   return {
     operationId: plain.operationId || '',
     tunnelGeneration: isValidGeneration(plain.tunnelGeneration) ? plain.tunnelGeneration : 0,
+    ...(isValidRevision(plain.revision) ? { revision: plain.revision } : {}),
     action: plain.action || '',
     state: plain.state || '',
     previousUsePrivateEndpoints: plain.previousUsePrivateEndpoints === true,
@@ -974,6 +1042,160 @@ async function enqueueSideJob ({
   return String(job.id);
 }
 
+/**
+ * Derives an immutable, strictly allowlisted per-side durable outbox intent from the
+ * authoritative locked Tunnel document. Never reads or embeds PSK keys or task payloads.
+ */
+function buildSideOutboxIntent ({ tunnel, side }) {
+  if (!tunnel || typeof tunnel !== 'object') {
+    throw createHttpError(500, 'Authoritative tunnel document is required to build outbox intent');
+  }
+  if (!['deviceA', 'deviceB'].includes(side)) {
+    throw createHttpError(500, `Invalid tunnel outbox side "${side}"`);
+  }
+
+  const op = tunnel.endpointReprovision;
+  if (!op || typeof op !== 'object') {
+    throw createHttpError(500, 'Authoritative tunnel endpointReprovision state is missing');
+  }
+
+  const orgId = toIdString(tunnel.org);
+  const entityId = toIdString(tunnel._id);
+  const tunnelGeneration = getAuthoritativeTunnelGeneration(tunnel);
+  const opGeneration = getOpGeneration(op);
+  const revision = op.revision;
+  const tunnelDispatchRevision = getTunnelDispatchRevision(tunnel);
+  const operationId = op.operationId;
+  const action = op.action;
+
+  if (!mongoose.Types.ObjectId.isValid(orgId) || !mongoose.Types.ObjectId.isValid(entityId)) {
+    throw createHttpError(500, 'Authoritative tunnel identity or organization ID is invalid');
+  }
+  if (tunnelGeneration === null || opGeneration === null || tunnelGeneration !== opGeneration) {
+    throw createHttpError(409, 'Authoritative tunnel lifecycleGeneration mismatch');
+  }
+  if (!isValidRevision(revision) || tunnelDispatchRevision !== revision) {
+    throw createHttpError(409, 'Authoritative tunnel dispatchRevision mismatch');
+  }
+  if (!operationId || typeof operationId !== 'string') {
+    throw createHttpError(500, 'Authoritative tunnel operationId is missing');
+  }
+  if (!['reprovision', 'rollback'].includes(action)) {
+    throw createHttpError(500, `Unsupported tunnel outbox action "${action}"`);
+  }
+
+  const deviceA = tunnel.deviceA;
+  const deviceB = tunnel.deviceB;
+  const machineA = deviceA?.machineId || '';
+  const machineB = deviceB?.machineId || '';
+  if (!machineA || !machineB || machineA === machineB) {
+    throw createHttpError(400, 'Tunnel devices must have distinct non-empty machineIds');
+  }
+
+  const targetDevice = side === 'deviceA' ? deviceA : deviceB;
+  const opSide = op[side];
+  if (!opSide || opSide.machineId !== targetDevice.machineId) {
+    throw createHttpError(409, `Authoritative ${side} machineId mismatch`);
+  }
+
+  const intentMetadata = {
+    targetUsePrivateEndpoints: op.targetUsePrivateEndpoints === true,
+    previousUsePrivateEndpoints: op.previousUsePrivateEndpoints === true,
+    lifecycleGeneration: tunnelGeneration,
+    trigger: action
+  };
+  if (Number.isInteger(tunnel.num) && tunnel.num >= 1) {
+    intentMetadata.tunnelNum = tunnel.num;
+  }
+  if (['psk', 'ikev2', 'none'].includes(tunnel.encryptionMethod)) {
+    intentMetadata.encryptionMethod = tunnel.encryptionMethod;
+  }
+
+  const validatedFence = validateFenceFields({
+    opId: operationId,
+    revision,
+    entityType: 'tunnel',
+    entityId,
+    machineId: targetDevice.machineId,
+    side,
+    action
+  });
+  const validatedIntent = validateOutboxIntent(intentMetadata);
+
+  return Object.freeze({
+    org: orgId,
+    entityType: validatedFence.entityType,
+    entityId: validatedFence.entityId,
+    machineId: validatedFence.machineId,
+    side: validatedFence.side,
+    opId: validatedFence.opId,
+    revision: validatedFence.revision,
+    action: validatedFence.action,
+    intent: Object.freeze(validatedIntent)
+  });
+}
+
+async function persistAndEnqueueSideOutbox ({ outboxStore, queue, intentSpec, username }) {
+  try {
+    await createDurableIntent({
+      store: outboxStore,
+      org: intentSpec.org,
+      entityType: intentSpec.entityType,
+      entityId: intentSpec.entityId,
+      machineId: intentSpec.machineId,
+      side: intentSpec.side,
+      opId: intentSpec.opId,
+      revision: intentSpec.revision,
+      action: intentSpec.action,
+      intent: intentSpec.intent
+    });
+  } catch (createErr) {
+    // Confirm fail-closed whether the outbox record was persisted (e.g., if create succeeded
+    // and the follow-up supersession updateMany threw). Only mark intentPersisted=false when
+    // absence is verified.
+    let persisted = true;
+    if (outboxStore && typeof outboxStore.findOne === 'function') {
+      try {
+        const existing = await outboxStore.findOne({
+          opId: intentSpec.opId,
+          machineId: intentSpec.machineId
+        });
+        persisted = Boolean(existing);
+      } catch {
+        persisted = true;
+      }
+    }
+    createErr.intentPersisted = persisted;
+    throw createErr;
+  }
+
+  let job;
+  try {
+    job = await enqueueFromOutbox({
+      store: outboxStore,
+      queue,
+      opId: intentSpec.opId,
+      machineId: intentSpec.machineId,
+      org: intentSpec.org,
+      username,
+      response: { method: 'fencedOutbox', data: {} },
+      queueOptions: { priority: 'normal', attempts: 1, removeOnComplete: false }
+    });
+  } catch (enqueueErr) {
+    enqueueErr.intentPersisted = true;
+    throw enqueueErr;
+  }
+
+  if (!job || job.id == null) {
+    const missingIdErr = new Error(
+      `Device queue did not return a job ID for ${intentSpec.side}`
+    );
+    missingIdErr.intentPersisted = true;
+    throw missingIdErr;
+  }
+  return String(job.id);
+}
+
 async function finalizeQueuedState ({
   tunnelId,
   orgId,
@@ -1131,7 +1353,8 @@ async function executeSideQueueSequence ({
   queuedState,
   partialFailState,
   priorPendingFlag,
-  priorEndpointReprovision
+  priorEndpointReprovision,
+  useDurableOutbox = false
 }) {
   const tunnelId = toIdString(tunnel._id);
   const deviceA = tunnel.deviceA;
@@ -1193,7 +1416,8 @@ async function executeSideQueueSequence ({
       queuedState,
       partialFailState,
       priorPendingFlag,
-      priorEndpointReprovision
+      priorEndpointReprovision,
+      useDurableOutbox
     });
   } finally {
     clearInterval(leaseHeartbeat);
@@ -1220,7 +1444,8 @@ async function executeSideQueueSequenceInner ({
   queuedState,
   partialFailState,
   priorPendingFlag,
-  priorEndpointReprovision
+  priorEndpointReprovision,
+  useDurableOutbox = false
 }) {
   const restorePriorLockBeforeAnyJob = async () => {
     try {
@@ -1246,21 +1471,41 @@ async function executeSideQueueSequenceInner ({
 
   let tasksA;
   let tasksB;
-  try {
-    const prepared = await prepareEndpointTasks(tunnel, targetUsePrivateEndpoints);
-    tasksA = prepared.tasksA;
-    tasksB = prepared.tasksB;
-    // Also pre-validate that reverse restoration tasks can be built before touching queues
-    if (action === 'reprovision') {
-      const prevUsePrivate = tunnel.advancedOptions?.usePrivateEndpoints === true;
-      await prepareEndpointTasks(tunnel, prevUsePrivate);
+  let intentA = null;
+  let intentB = null;
+  let outboxStore = null;
+  let activeQueue = null;
+
+  if (useDurableOutbox) {
+    try {
+      if (needA) intentA = buildSideOutboxIntent({ tunnel, side: 'deviceA' });
+      if (needB) intentB = buildSideOutboxIntent({ tunnel, side: 'deviceB' });
+      outboxStore = getOutboxStore();
+      activeQueue = getActiveQueue();
+    } catch (intentErr) {
+      await restorePriorLockBeforeAnyJob();
+      throw createHttpError(
+        intentErr.status || 500,
+        intentErr.message || 'Failed to construct durable tunnel reprovision intent'
+      );
     }
-  } catch (prepErr) {
-    await restorePriorLockBeforeAnyJob();
-    throw createHttpError(
-      prepErr.status || 500,
-      prepErr.message || 'Failed to prepare tunnel reprovision tasks'
-    );
+  } else {
+    try {
+      const prepared = await prepareEndpointTasks(tunnel, targetUsePrivateEndpoints);
+      tasksA = prepared.tasksA;
+      tasksB = prepared.tasksB;
+      // Also pre-validate that reverse restoration tasks can be built before touching queues
+      if (action === 'reprovision') {
+        const prevUsePrivate = tunnel.advancedOptions?.usePrivateEndpoints === true;
+        await prepareEndpointTasks(tunnel, prevUsePrivate);
+      }
+    } catch (prepErr) {
+      await restorePriorLockBeforeAnyJob();
+      throw createHttpError(
+        prepErr.status || 500,
+        prepErr.message || 'Failed to prepare tunnel reprovision tasks'
+      );
+    }
   }
 
   // Re-verify connectivity right before Queue A
@@ -1305,30 +1550,45 @@ async function executeSideQueueSequenceInner ({
     }
 
     try {
-      jobAId = await enqueueSideJob({
-        machineId: deviceA.machineId,
-        username,
-        orgId,
-        title: `${actionLabel} tunnel #${tunnel.num} endpoints on ${deviceA.hostname}`,
-        tasks: tasksA,
-        tunnelId,
-        num: tunnel.num,
-        operationId,
-        tunnelGeneration,
-        action,
-        side: 'deviceA',
-        deviceId: toIdString(deviceA._id)
-      });
+      if (useDurableOutbox) {
+        jobAId = await persistAndEnqueueSideOutbox({
+          outboxStore,
+          queue: activeQueue,
+          intentSpec: intentA,
+          username
+        });
+      } else {
+        jobAId = await enqueueSideJob({
+          machineId: deviceA.machineId,
+          username,
+          orgId,
+          title: `${actionLabel} tunnel #${tunnel.num} endpoints on ${deviceA.hostname}`,
+          tasks: tasksA,
+          tunnelId,
+          num: tunnel.num,
+          operationId,
+          tunnelGeneration,
+          action,
+          side: 'deviceA',
+          deviceId: toIdString(deviceA._id)
+        });
+      }
       jobIds.push(jobAId);
     } catch (errA) {
-      const uncertainJobId = errA?.job?.id != null ? String(errA.job.id) : null;
-      if (!uncertainJobId) {
-        // Zero jobs were saved to queue: release lock cleanly
+      const uncertainJobId = errA?.cause?.job?.id != null
+        ? String(errA.cause.job.id)
+        : (errA?.job?.id != null ? String(errA.job.id) : null);
+      const intentPersistedA = useDurableOutbox && errA?.intentPersisted !== false;
+      if (!uncertainJobId && !intentPersistedA) {
+        // Zero outbox intents persisted and zero jobs saved to queue: release lock cleanly
         await restorePriorLockBeforeAnyJob();
         throw createHttpError(502, `Failed to queue ${action} job for deviceA: ${errA.message}`);
       }
 
-      // Kue saved the job before updateSyncState failed -> keep durable lock without clobbering
+      if (uncertainJobId) jobIds.push(uncertainJobId);
+
+      // Durable outbox intent persisted or Kue saved the job before post-save failed ->
+      // keep durable lock without clobbering so rollback supersedes this revision
       const now = new Date();
       const uncertainRes = await Tunnels.updateOne(
         withActivePreparingLeaseFilter({
@@ -1376,8 +1636,10 @@ async function executeSideQueueSequenceInner ({
           reprovisioned: false,
           rollbackRequired: true,
           operationId,
-          ids: [uncertainJobId],
-          message: `Device A job enqueue uncertain after queue save: ${errA.message}`
+          ids: jobIds,
+          message: intentPersistedA
+            ? `Device A durable intent persisted but queue handoff failed: ${errA.message}`
+            : `Device A job enqueue uncertain after queue save: ${errA.message}`
         }
       };
     }
@@ -1607,23 +1869,35 @@ async function executeSideQueueSequenceInner ({
     }
 
     try {
-      jobBId = await enqueueSideJob({
-        machineId: deviceB.machineId,
-        username,
-        orgId,
-        title: `${actionLabel} tunnel #${tunnel.num} endpoints on ${deviceB.hostname}`,
-        tasks: tasksB,
-        tunnelId,
-        num: tunnel.num,
-        operationId,
-        tunnelGeneration,
-        action,
-        side: 'deviceB',
-        deviceId: toIdString(deviceB._id)
-      });
+      if (useDurableOutbox) {
+        jobBId = await persistAndEnqueueSideOutbox({
+          outboxStore,
+          queue: activeQueue,
+          intentSpec: intentB,
+          username
+        });
+      } else {
+        jobBId = await enqueueSideJob({
+          machineId: deviceB.machineId,
+          username,
+          orgId,
+          title: `${actionLabel} tunnel #${tunnel.num} endpoints on ${deviceB.hostname}`,
+          tasks: tasksB,
+          tunnelId,
+          num: tunnel.num,
+          operationId,
+          tunnelGeneration,
+          action,
+          side: 'deviceB',
+          deviceId: toIdString(deviceB._id)
+        });
+      }
       jobIds.push(jobBId);
     } catch (errB) {
-      const uncertainBId = errB?.job?.id != null ? String(errB.job.id) : null;
+      const uncertainBId = errB?.cause?.job?.id != null
+        ? String(errB.cause.job.id)
+        : (errB?.job?.id != null ? String(errB.job.id) : null);
+      const intentPersistedB = useDurableOutbox && errB?.intentPersisted !== false;
       if (uncertainBId) jobIds.push(uncertainBId);
       const now = new Date();
       let partialDoc = await Tunnels.findOneAndUpdate(
@@ -1640,7 +1914,7 @@ async function executeSideQueueSequenceInner ({
             'endpointReprovision.lastError': errB.message,
             'endpointReprovision.updatedAt': now,
             'endpointReprovision.deviceB.jobId': uncertainBId,
-            'endpointReprovision.deviceB.status': uncertainBId
+            'endpointReprovision.deviceB.status': (uncertainBId || intentPersistedB)
               ? 'enqueue_uncertain'
               : 'enqueue_failed',
             'endpointReprovision.deviceB.error': errB.message,
@@ -1932,8 +2206,29 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     }
   });
 
+  const useDurableOutbox = isDurableOutboxEnabled();
   const orgId = toIdString(tunnel.org);
-  const tunnelGeneration = getTunnelGeneration(tunnel);
+  const tunnelGeneration = useDurableOutbox
+    ? getAuthoritativeTunnelGeneration(tunnel)
+    : getTunnelGeneration(tunnel);
+  if (useDurableOutbox && tunnelGeneration === null) {
+    throw createHttpError(500, 'Authoritative tunnel has invalid lifecycleGeneration');
+  }
+  let currentDispatchRevision = null;
+  let nextDispatchRevision = null;
+  if (useDurableOutbox) {
+    currentDispatchRevision = getTunnelDispatchRevision(tunnel);
+    if (currentDispatchRevision === null) {
+      throw createHttpError(500, 'Authoritative tunnel has invalid dispatchRevision');
+    }
+    const machineA = tunnel.deviceA?.machineId || '';
+    const machineB = tunnel.deviceB?.machineId || '';
+    if (!machineA || !machineB || machineA === machineB) {
+      throw createHttpError(400, 'Tunnel devices must have distinct non-empty machineIds');
+    }
+    nextDispatchRevision = currentDispatchRevision + 1;
+  }
+
   const atomicTargetFilter = withGenerationMatch({
     _id: tunnel._id,
     org: { $in: orgList },
@@ -1988,44 +2283,48 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
   const operationId = crypto.randomUUID();
   const now = new Date();
   const priorEndpointReprovision = clonePlain(tunnel.endpointReprovision);
+  const lockFilter = useDurableOutbox
+    ? withDispatchRevisionMatch(atomicTargetFilter, currentDispatchRevision)
+    : atomicTargetFilter;
+  const lockSet = {
+    lifecycleGeneration: tunnelGeneration,
+    ...(useDurableOutbox ? { dispatchRevision: nextDispatchRevision } : {}),
+    pendingTunnelModification: true,
+    pendingTunnelModificationToken: null,
+    endpointReprovision: {
+      operationId,
+      tunnelGeneration,
+      ...(useDurableOutbox ? { revision: nextDispatchRevision } : {}),
+      action: 'reprovision',
+      state: 'preparing',
+      previousUsePrivateEndpoints: prevUsePrivate,
+      targetUsePrivateEndpoints: usePrivateEndpoints,
+      requestedBy: user?.username || '',
+      startedAt: now,
+      updatedAt: now,
+      leaseExpiresAt: new Date(now.getTime() + PREPARING_LEASE_MS),
+      completedAt: null,
+      lastError: '',
+      deviceA: {
+        machineId: tunnel.deviceA.machineId,
+        jobId: null,
+        status: 'pending',
+        error: '',
+        updatedAt: now
+      },
+      deviceB: {
+        machineId: tunnel.deviceB.machineId,
+        jobId: null,
+        status: 'pending',
+        error: '',
+        updatedAt: now
+      }
+    }
+  };
 
   const lockedTunnel = await Tunnels.findOneAndUpdate(
-    atomicTargetFilter,
-    {
-      $set: {
-        lifecycleGeneration: tunnelGeneration,
-        pendingTunnelModification: true,
-        pendingTunnelModificationToken: null,
-        endpointReprovision: {
-          operationId,
-          tunnelGeneration,
-          action: 'reprovision',
-          state: 'preparing',
-          previousUsePrivateEndpoints: prevUsePrivate,
-          targetUsePrivateEndpoints: usePrivateEndpoints,
-          requestedBy: user?.username || '',
-          startedAt: now,
-          updatedAt: now,
-          leaseExpiresAt: new Date(now.getTime() + PREPARING_LEASE_MS),
-          completedAt: null,
-          lastError: '',
-          deviceA: {
-            machineId: tunnel.deviceA.machineId,
-            jobId: null,
-            status: 'pending',
-            error: '',
-            updatedAt: now
-          },
-          deviceB: {
-            machineId: tunnel.deviceB.machineId,
-            jobId: null,
-            status: 'pending',
-            error: '',
-            updatedAt: now
-          }
-        }
-      }
-    },
+    lockFilter,
+    { $set: lockSet },
     { new: true }
   )
     .populate('deviceA', DEVICE_POPULATE_FIELDS)
@@ -2053,7 +2352,8 @@ async function startReprovision ({ tunnelId, orgList, usePrivateEndpoints, targe
     queuedState: 'queued',
     partialFailState: 'partial_queue_failed',
     priorPendingFlag: false,
-    priorEndpointReprovision
+    priorEndpointReprovision,
+    useDurableOutbox
   });
 }
 
@@ -2126,8 +2426,29 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     );
   }
 
+  const useDurableOutbox = isDurableOutboxEnabled();
   const orgId = toIdString(tunnel.org);
-  const tunnelGeneration = getTunnelGeneration(tunnel);
+  const tunnelGeneration = useDurableOutbox
+    ? getAuthoritativeTunnelGeneration(tunnel)
+    : getTunnelGeneration(tunnel);
+  if (useDurableOutbox && tunnelGeneration === null) {
+    throw createHttpError(500, 'Authoritative tunnel has invalid lifecycleGeneration');
+  }
+  let currentDispatchRevision = null;
+  let nextDispatchRevision = null;
+  if (useDurableOutbox) {
+    currentDispatchRevision = getTunnelDispatchRevision(tunnel);
+    if (currentDispatchRevision === null) {
+      throw createHttpError(500, 'Authoritative tunnel has invalid dispatchRevision');
+    }
+    const machineA = tunnel.deviceA?.machineId || '';
+    const machineB = tunnel.deviceB?.machineId || '';
+    if (!machineA || !machineB || machineA === machineB) {
+      throw createHttpError(400, 'Tunnel devices must have distinct non-empty machineIds');
+    }
+    nextDispatchRevision = currentDispatchRevision + 1;
+  }
+
   const baseTargetFilter = withGenerationMatch({
     _id: tunnel._id,
     org: { $in: orgList },
@@ -2156,10 +2477,11 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
       );
     }
     rollbackTarget = existingOp.previousUsePrivateEndpoints === true;
-    // If deviceB was provably never queued during partial_queue_failed, only restore deviceA
+    // If deviceB was provably never persisted/queued during partial_queue_failed,
+    // only restore deviceA
     if (
       existingOp.state === 'partial_queue_failed' &&
-      existingOp.deviceA?.jobId != null &&
+      (existingOp.deviceA?.jobId != null || existingOp.deviceA?.status === 'enqueue_uncertain') &&
       existingOp.deviceB?.jobId == null &&
       ['enqueue_failed', 'not_queued'].includes(existingOp.deviceB?.status)
     ) {
@@ -2224,44 +2546,48 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
   const operationId = crypto.randomUUID();
   const now = new Date();
   const priorEndpointReprovision = clonePlain(existingOp);
+  const rollbackLockFilter = useDurableOutbox
+    ? withDispatchRevisionMatch(casFilter, currentDispatchRevision)
+    : casFilter;
+  const rollbackLockSet = {
+    lifecycleGeneration: tunnelGeneration,
+    ...(useDurableOutbox ? { dispatchRevision: nextDispatchRevision } : {}),
+    pendingTunnelModification: true,
+    pendingTunnelModificationToken: null,
+    endpointReprovision: {
+      operationId,
+      tunnelGeneration,
+      ...(useDurableOutbox ? { revision: nextDispatchRevision } : {}),
+      action: 'rollback',
+      state: 'rollback_preparing',
+      previousUsePrivateEndpoints: rollbackTarget,
+      targetUsePrivateEndpoints: rollbackTarget,
+      requestedBy: user?.username || '',
+      startedAt: now,
+      updatedAt: now,
+      leaseExpiresAt: new Date(now.getTime() + PREPARING_LEASE_MS),
+      completedAt: null,
+      lastError: '',
+      deviceA: {
+        machineId: tunnel.deviceA.machineId,
+        jobId: null,
+        status: needA ? 'pending' : 'not_required',
+        error: '',
+        updatedAt: now
+      },
+      deviceB: {
+        machineId: tunnel.deviceB.machineId,
+        jobId: null,
+        status: needB ? 'pending' : 'not_required',
+        error: '',
+        updatedAt: now
+      }
+    }
+  };
 
   const lockedTunnel = await Tunnels.findOneAndUpdate(
-    casFilter,
-    {
-      $set: {
-        lifecycleGeneration: tunnelGeneration,
-        pendingTunnelModification: true,
-        pendingTunnelModificationToken: null,
-        endpointReprovision: {
-          operationId,
-          tunnelGeneration,
-          action: 'rollback',
-          state: 'rollback_preparing',
-          previousUsePrivateEndpoints: rollbackTarget,
-          targetUsePrivateEndpoints: rollbackTarget,
-          requestedBy: user?.username || '',
-          startedAt: now,
-          updatedAt: now,
-          leaseExpiresAt: new Date(now.getTime() + PREPARING_LEASE_MS),
-          completedAt: null,
-          lastError: '',
-          deviceA: {
-            machineId: tunnel.deviceA.machineId,
-            jobId: null,
-            status: needA ? 'pending' : 'not_required',
-            error: '',
-            updatedAt: now
-          },
-          deviceB: {
-            machineId: tunnel.deviceB.machineId,
-            jobId: null,
-            status: needB ? 'pending' : 'not_required',
-            error: '',
-            updatedAt: now
-          }
-        }
-      }
-    },
+    rollbackLockFilter,
+    { $set: rollbackLockSet },
     { new: true }
   )
     .populate('deviceA', DEVICE_POPULATE_FIELDS)
@@ -2289,7 +2615,8 @@ async function startRollback ({ tunnelId, orgList, target, user }) {
     queuedState: 'rollback_queued',
     partialFailState: 'rollback_failed',
     priorPendingFlag,
-    priorEndpointReprovision
+    priorEndpointReprovision,
+    useDurableOutbox
   });
 }
 
@@ -2383,6 +2710,10 @@ async function getReprovisionStatus ({ tunnelId, orgList }) {
 module.exports = {
   DISPATCHER_METHOD,
   ACTIVE_REPROVISION_STATES,
+  isDurableOutboxEnabled,
+  configureOutboxRuntime,
+  resetOutboxRuntime,
+  buildSideOutboxIntent,
   startReprovision,
   startRollback,
   getReprovisionStatus,

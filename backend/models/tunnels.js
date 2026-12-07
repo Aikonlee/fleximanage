@@ -139,6 +139,10 @@ const endpointReprovisionSchema = new Schema({
     type: Number,
     default: 0
   },
+  revision: {
+    type: Number,
+    default: null
+  },
   action: {
     type: String,
     enum: ['reprovision', 'rollback'],
@@ -223,6 +227,12 @@ const tunnelSchema = new Schema({
   },
   // Monotonic non-keyed lifecycle generation incremented on deactivation and reactivation
   lifecycleGeneration: {
+    type: Number,
+    default: 0
+  },
+  // Monotonic per-tunnel dispatch revision allocated atomically on fenced outbox operations.
+  // Never reset on deactivation, reactivation, or pre-outbox lock restoration.
+  dispatchRevision: {
     type: Number,
     default: 0
   },

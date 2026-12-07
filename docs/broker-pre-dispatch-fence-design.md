@@ -164,9 +164,27 @@ Phase 3 wires the production in-memory tunnel operation hydrator (`backend/broke
 
 ---
 
-## Remaining Acceptance Gates (Post-Phase 3)
+## Phase 3b (Bounded Step 1): `tunnelEndpointReprovision.js` Outbox Intent & Queue Handoff
+
+`backend/deviceLogic/tunnelEndpointReprovision.js` now migrates per-side intent construction and queue handoff to `DeviceDispatchOutbox` (`createDurableIntent` + `enqueueFromOutbox`) strictly behind the existing default-OFF flags (`brokerPreDispatchFenceEnabled === true && brokerOutboxRelayEnabled === true`):
+
+- **Monotonic authoritative tunnel revision (`models/tunnels.js`)**:
+  - Adds purely additive, backwards-compatible `Tunnels.dispatchRevision` (default `0`) and `Tunnels.endpointReprovision.revision` (default `null`).
+  - `startReprovision` and `startRollback` atomically allocate `nextRevision = currentDispatchRevision + 1` in the single-document tunnel lock CAS (matching `0` / `null` / missing for legacy docs). `dispatchRevision` is never decremented or reset on pre-outbox lock restoration or tunnel slot deactivation/reactivation (`tunnels.js` / `TunnelsService.js`).
+- **Immutable per-side intent & metadata-only Kue handoff**:
+  - `buildSideOutboxIntent` derives frozen, allowlisted scalar metadata (`org`, `entityType: 'tunnel'`, `entityId`, `machineId`, `side`, `opId: operationId`, `revision`, `action`, and `intent` with mandatory `lifecycleGeneration`, `targetUsePrivateEndpoints`, `previousUsePrivateEndpoints`, `tunnelNum`, `encryptionMethod`, `trigger`) strictly from authoritative locked tunnel state.
+  - Neither PSK material nor task payloads are constructed or persisted in outbox metadata or Kue jobs (`response: { method: 'fencedOutbox', data: {} }`).
+- **Supersession & failure rollback safety**:
+  - Pre-outbox errors (confirmed zero persisted outbox intents) restore the prior lock cleanly while keeping `dispatchRevision` burned.
+  - Once a side's durable outbox intent is persisted (including post-insert supersession errors or `enqueueFromOutbox` failures), the tunnel lock is preserved (`pendingTunnelModification: true`, `partial_queue_failed`/`rollback_failed`, side marked `enqueue_uncertain`), ensuring subsequent `startRollback` allocates `revision + 1` and supersedes prior claimable intents on every persisted side without ever superseding `'ambiguous'` sync-barrier records.
+- **Default-OFF legacy preservation**:
+  - When either flag is `false` (default), the exact legacy task-preparation and `deviceQueues.addJob` path executes unchanged with zero outbox model loading or writes.
+
+---
+
+## Remaining Acceptance Gates (Post-Phase 3b Step 1)
 
 1. **Real MongoDB replica-set integration run**: execute `backend/tests/broker-outbox-relay.mongo.test.js` (`MONGO_OUTBOX_TEST_URL=mongodb://127.0.0.1:<non-default-port>/flexi_outbox_test`) against an isolated local MongoDB instance (`mongod` was not installed on this local host) to verify live `E11000` unique index enforcement and concurrent CAS races on real MongoDB.
-2. **Tunnel HTTP caller migration (Phase 3b)**: wire tunnel reprovision/rollback and tunnel mutation callers (`tunnelEndpointReprovision.js`, `tunnels.js` / `TunnelsService.js`) under the feature gate to persist durable `DeviceDispatchOutbox` intents and enqueue metadata-only Kue envelopes instead of embedding PSKs in Redis/Kue.
-3. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: coordinate fenced outbox completion, `OutboxRelayWorker` lifecycle wiring in `expressserver.js`, and `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
+2. **Remaining tunnel HTTP callers (Phase 3b step 2)**: migrate generic tunnel add/remove/modify callers (`tunnels.js` / `TunnelsService.js`) under the feature gate to persist durable `DeviceDispatchOutbox` intents and enqueue metadata-only Kue envelopes.
+3. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: coordinate fenced outbox completion callbacks with `tunnelEndpointReprovision` state convergence, `OutboxRelayWorker` lifecycle wiring in `expressserver.js`, and `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
 4. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window.

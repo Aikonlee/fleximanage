@@ -991,7 +991,7 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       action: 'reprovision'
     };
 
-    // 1. Missing dispatchToken and outboxVerified !== true -> explicit rejected contract
+    // 1. Non-terminal outbox row (even with spoofed dispatchToken/outboxVerified) -> rejected
     const noTokenRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
       outcome: 'completed',
       fence: baseFence,
@@ -1004,7 +1004,26 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       applied: false,
       alreadyConverged: false,
       rejected: true,
-      reason: 'missing_authoritative_proof'
+      retryable: false,
+      reason: 'record_outcome_mismatch'
+    });
+    expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
+
+    const spoofedProofRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+      outcome: 'completed',
+      fence: baseFence,
+      record: { ...outA, status: 'completed' },
+      dispatchToken: 'forged-token-must-not-bypass',
+      outboxVerified: true,
+      jobId: startRes.body.ids[0]
+    });
+    expect(spoofedProofRes).toMatchObject({
+      status: 'rejected',
+      applied: false,
+      alreadyConverged: false,
+      rejected: true,
+      retryable: false,
+      reason: 'authoritative_outbox_status_mismatch'
     });
     expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
 
@@ -2615,7 +2634,9 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       Tunnels.findOneAndUpdate.mockImplementation(origFindOneAndUpdate);
 
       // Subtest C: Conflicting decision (failed/ambiguous vs existing completed receipt,
-      // or different outboxRecordId) MUST fail closed with retryable: false!
+      // or different outboxRecordId) MUST fail closed with retryable: false at BOTH layers:
+      // Layer 1 (authoritative outbox verification catches tampered caller record) and
+      // Layer 2 (immutable tunnel outcomeReceipt catches corrupted/recreated outbox row).
       const outA = await outboxStore.findOne({ opId, machineId: MACHINE_A });
       const fenceA = {
         version: 1,
@@ -2627,11 +2648,47 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
         side: 'deviceA',
         action: 'reprovision'
       };
-      const conflictOutcomeRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+      // Layer 1: tampered caller record status / _id caught by authoritative outbox check
+      const tamperedStatusRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
         outcome: 'failed',
         fence: fenceA,
         record: { ...outA, status: 'failed' },
         outboxVerified: true,
+        errorMessage: 'conflicting failure'
+      });
+      expect(tamperedStatusRes).toMatchObject({
+        status: 'rejected',
+        applied: false,
+        alreadyConverged: false,
+        rejected: true,
+        retryable: false,
+        reason: 'authoritative_outbox_status_mismatch'
+      });
+
+      const tamperedIdRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+        outcome: 'completed',
+        fence: fenceA,
+        record: { ...outA, _id: new mongoose.Types.ObjectId(), status: 'completed' },
+        outboxVerified: true
+      });
+      expect(tamperedIdRes).toMatchObject({
+        status: 'rejected',
+        applied: false,
+        alreadyConverged: false,
+        rejected: true,
+        retryable: false,
+        reason: 'outbox_record_id_mismatch'
+      });
+
+      // Layer 2: even if outbox row in MongoDB were corrupted/recreated with conflicting status
+      // or new _id, the immutable Tunnel outcomeReceipt STILL rejects fail-closed!
+      const rawOutA = outboxStore._docs.find((d) => d.opId === opId && d.machineId === MACHINE_A);
+      const origOutAId = rawOutA._id;
+      rawOutA.status = 'failed';
+      const conflictOutcomeRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+        outcome: 'failed',
+        fence: fenceA,
+        record: { ...rawOutA },
         errorMessage: 'conflicting failure'
       });
       expect(conflictOutcomeRes).toMatchObject({
@@ -2643,11 +2700,12 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
         reason: 'conflicting_outcome_receipt'
       });
 
+      rawOutA.status = 'completed';
+      rawOutA._id = new mongoose.Types.ObjectId();
       const conflictDeliveryRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
         outcome: 'completed',
         fence: fenceA,
-        record: { ...outA, _id: new mongoose.Types.ObjectId(), status: 'completed' },
-        outboxVerified: true
+        record: { ...rawOutA }
       });
       expect(conflictDeliveryRes).toMatchObject({
         status: 'rejected',
@@ -2657,6 +2715,7 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
         retryable: false,
         reason: 'conflicting_delivery_receipt'
       });
+      rawOutA._id = origOutAId;
     });
 
     test('lost MongoDB reply: retry sees committed receipt (0 extra writes)', async () => {
@@ -2907,13 +2966,27 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
 
       // Conflicting 'failed' vs existing 'ambiguous' receipt MUST fail closed!
       const outA = await outboxStore.findOne({ opId, machineId: MACHINE_A });
-      const conflictAmbVsFail = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+      const tamperedAmbVsFail = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
         outcome: 'failed',
         fence: createdJobsById.get(jobAId).data.message.fence,
         record: { ...outA, status: 'failed' },
         outboxVerified: true,
         errorMessage: 'mismatch'
       });
+      expect(tamperedAmbVsFail).toMatchObject({
+        status: 'rejected',
+        retryable: false,
+        reason: 'authoritative_outbox_status_mismatch'
+      });
+      const rawOutA = outboxStore._docs.find((d) => d.opId === opId && d.machineId === MACHINE_A);
+      rawOutA.status = 'failed';
+      const conflictAmbVsFail = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+        outcome: 'failed',
+        fence: createdJobsById.get(jobAId).data.message.fence,
+        record: { ...rawOutA },
+        errorMessage: 'mismatch'
+      });
+      rawOutA.status = 'ambiguous';
       expect(conflictAmbVsFail).toMatchObject({
         status: 'rejected',
         retryable: false,
@@ -2973,12 +3046,27 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
 
       // Conflicting 'completed' vs existing 'failed' receipt on rbOpId fails closed!
       const outRbA = await outboxStore.findOne({ opId: rbOpId, machineId: MACHINE_A });
-      const conflictCompVsFail = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+      const tamperedCompVsFail = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
         outcome: 'completed',
         fence: createdJobsById.get(rbJobAId).data.message.fence,
         record: { ...outRbA, status: 'completed' },
         outboxVerified: true
       });
+      expect(tamperedCompVsFail).toMatchObject({
+        status: 'rejected',
+        retryable: false,
+        reason: 'authoritative_outbox_status_mismatch'
+      });
+      const rawOutRbA = outboxStore._docs.find(
+        (d) => d.opId === rbOpId && d.machineId === MACHINE_A
+      );
+      rawOutRbA.status = 'completed';
+      const conflictCompVsFail = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+        outcome: 'completed',
+        fence: createdJobsById.get(rbJobAId).data.message.fence,
+        record: { ...rawOutRbA }
+      });
+      rawOutRbA.status = 'failed';
       expect(conflictCompVsFail).toMatchObject({
         status: 'rejected',
         retryable: false,
@@ -3229,5 +3317,490 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       expect(tunnelDoc.pendingTunnelModification).toBe(true);
       expect(tunnelDoc.advancedOptions.usePrivateEndpoints).toBe(false);
     });
+  });
+
+  describe('Review gaps: authoritative outbox binding & non-destructive reconciliation', () => {
+    test(
+      'Gap 1 (ID tampering & spoofed proof): rejects missing/mismatched _id and untrusted flags',
+      async () => {
+        const startRes = await tunnelEndpointReprovision.startReprovision({
+          tunnelId: tunnelId.toString(),
+          orgList: [orgId.toString()],
+          usePrivateEndpoints: true,
+          target: buildTargetGuard(),
+          user: { username: 'ops-admin' }
+        });
+
+        const opId = startRes.body.operationId;
+        const [jobAId, jobBId] = startRes.body.ids;
+        const fenceA = createdJobsById.get(jobAId).data.message.fence;
+        const fenceB = createdJobsById.get(jobBId).data.message.fence;
+        const outA = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+        const outB = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+
+        // 1. Caller-provided dispatchToken/outboxVerified MUST NOT project non-terminal outbox row
+        const spoofedWithToken = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+          outcome: 'completed',
+          fence: fenceA,
+          record: { ...outA, status: 'completed' },
+          dispatchToken: 'caller-forged-token-123',
+          outboxVerified: true,
+          jobId: jobAId
+        });
+        expect(spoofedWithToken).toMatchObject({
+          status: 'rejected',
+          applied: false,
+          rejected: true,
+          retryable: false
+        });
+        expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+
+        // Transition outbox A to real terminal 'completed' in authoritative outboxStore
+        await outboxStore.updateOne(
+          { opId, machineId: MACHINE_A },
+          { $set: { status: 'completed', completedAt: new Date(), completionAppliedAt: null } }
+        );
+        const terminalOutA = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+
+        // 2. Missing _id on record MUST fail closed even when outbox is terminal with flags set
+        const recordWithoutId = { ...terminalOutA };
+        delete recordWithoutId._id;
+        const missingIdRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+          outcome: 'completed',
+          fence: fenceA,
+          record: recordWithoutId,
+          dispatchToken: 'caller-forged-token-123',
+          outboxVerified: true,
+          jobId: jobAId
+        });
+        expect(missingIdRes).toMatchObject({
+          status: 'rejected',
+          applied: false,
+          rejected: true,
+          retryable: false,
+          reason: 'missing_or_invalid_outbox_record_id'
+        });
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+
+        // 3. Invalid non-ObjectId _id MUST fail closed
+        const invalidIdRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+          outcome: 'completed',
+          fence: fenceA,
+          record: { ...terminalOutA, _id: 'not-a-valid-object-id' },
+          outboxVerified: true,
+          jobId: jobAId
+        });
+        expect(invalidIdRes).toMatchObject({
+          status: 'rejected',
+          applied: false,
+          rejected: true,
+          retryable: false,
+          reason: 'missing_or_invalid_outbox_record_id'
+        });
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+
+        // 4. Tampered/mismatched _id (different valid ObjectId than outbox row) MUST fail closed
+        const tamperedId = new mongoose.Types.ObjectId();
+        const tamperedIdRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+          outcome: 'completed',
+          fence: fenceA,
+          record: { ...terminalOutA, _id: tamperedId },
+          dispatchToken: 'caller-forged-token-123',
+          outboxVerified: true,
+          jobId: jobAId
+        });
+        expect(tamperedIdRes).toMatchObject({
+          status: 'rejected',
+          applied: false,
+          rejected: true,
+          retryable: false,
+          reason: 'outbox_record_id_mismatch'
+        });
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+
+        // 5. Forged completionClaimToken MUST fail closed
+        const forgedClaimRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+          outcome: 'completed',
+          fence: fenceA,
+          record: terminalOutA,
+          completionClaimToken: 'forged-claim-token',
+          outboxVerified: true,
+          jobId: jobAId
+        });
+        expect(forgedClaimRes).toMatchObject({
+          status: 'rejected',
+          applied: false,
+          rejected: true,
+          reason: 'completion_claim_token_mismatch'
+        });
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+
+        // 6. Legacy complete() with fencedOutbox:true MUST NOT bypass authoritative receipt path
+        const legacyBypassRes = await tunnelEndpointReprovision.complete(jobAId, {
+          tunnelId: tunnelId.toString(),
+          org: orgId.toString(),
+          operationId: opId,
+          tunnelGeneration: tunnelDoc.lifecycleGeneration,
+          revision: tunnelDoc.dispatchRevision,
+          action: 'reprovision',
+          machineId: MACHINE_A,
+          side: 'deviceA',
+          fencedOutbox: true,
+          dispatchToken: 'caller-forged-token-123',
+          outboxVerified: true
+        });
+        expect(legacyBypassRes).toBeNull();
+        expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+
+        // 7. Genuine authoritative terminal outbox decision projects valid receipt with immutable
+        //    outboxRecordId bound into deliveryId, and zero secrets persisted!
+        const validRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+          outcome: 'completed',
+          fence: fenceA,
+          record: terminalOutA,
+          jobId: jobAId
+        });
+        expect(validRes).toMatchObject({
+          status: 'applied',
+          applied: true,
+          rejected: false
+        });
+        const receiptA = tunnelDoc.endpointReprovision.deviceA.outcomeReceipt;
+        expect(receiptA.outboxRecordId).toBe(terminalOutA._id.toString());
+        expect(receiptA.deliveryId).toContain(terminalOutA._id.toString());
+        const serializedReceipt = JSON.stringify(receiptA);
+        for (const psk of Object.values(CANARY_PSKS)) {
+          expect(serializedReceipt).not.toContain(psk);
+        }
+        expect(serializedReceipt).not.toContain('dispatchToken');
+        expect(serializedReceipt).not.toContain('completionClaimToken');
+
+        // 8. Mongoose schema rejects outcomeReceipt missing outboxRecordId
+        const missingOutboxIdSchemaTunnel = new Tunnels({
+          org: orgId,
+          num: 9,
+          deviceA: devAId,
+          deviceB: devBId,
+          interfaceA: ifcAId,
+          interfaceB: ifcBId,
+          endpointReprovision: {
+            operationId: 'op-schema-no-outbox-id',
+            tunnelGeneration: 2,
+            revision: 1,
+            action: 'reprovision',
+            state: 'queued',
+            previousUsePrivateEndpoints: false,
+            targetUsePrivateEndpoints: true,
+            deviceA: {
+              machineId: MACHINE_A,
+              status: 'completed',
+              outcomeReceipt: {
+                deliveryId:
+                'outbox:v1:tunnel:507f1f77bcf86cd799439999:abc:op:1:2:deviceA:mA:reprovision',
+                outboxRecordId: null,
+                operationId: 'op-schema-no-outbox-id',
+                dispatchRevision: 1,
+                lifecycleGeneration: 2,
+                action: 'reprovision',
+                side: 'deviceA',
+                machineId: MACHINE_A,
+                outcome: 'completed',
+                recordedAt: new Date()
+              }
+            }
+          }
+        });
+        expect(missingOutboxIdSchemaTunnel.validateSync()).toBeTruthy();
+
+        // 9. Tampered sibling receipt (null outboxRecordId / unbound deliveryId) blocks commit
+        tunnelDoc.endpointReprovision.deviceA.outcomeReceipt.outboxRecordId = null;
+        await outboxStore.updateOne(
+          { opId, machineId: MACHINE_B },
+          { $set: { status: 'completed', completedAt: new Date(), completionAppliedAt: null } }
+        );
+        const terminalOutB = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+        const tamperedSiblingRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+          outcome: 'completed',
+          fence: fenceB,
+          record: terminalOutB,
+          jobId: jobBId
+        });
+        expect(tamperedSiblingRes).toMatchObject({
+          status: 'rejected',
+          retryable: false,
+          reason: 'other_side_receipt_inconsistent'
+        });
+        expect(tunnelDoc.endpointReprovision.state).toBe('queued');
+        expect(tunnelDoc.pendingTunnelModification).toBe(true);
+        expect(outB._id).toBeTruthy();
+      });
+
+    test(
+      'Gap 1 (broker-owned path): processDueCompletionRetries fails closed without valid _id',
+      async () => {
+        const startRes = await tunnelEndpointReprovision.startReprovision({
+          tunnelId: tunnelId.toString(),
+          orgList: [orgId.toString()],
+          usePrivateEndpoints: true,
+          target: buildTargetGuard(),
+          user: { username: 'ops-admin' }
+        });
+
+        const opId = startRes.body.operationId;
+        await outboxStore.updateOne(
+          { opId, machineId: MACHINE_A },
+          { $set: { status: 'completed', completedAt: new Date(), completionAppliedAt: null } }
+        );
+        // Corrupt raw stored row to drop immutable _id
+        const rawA = outboxStore._docs.find((d) => d.opId === opId && d.machineId === MACHINE_A);
+        rawA._id = null;
+
+        const handlerSpy = jest.fn(tunnelEndpointReprovision.handleFencedDispatchOutcome);
+        preDispatchFence.configureRuntime({
+          outboxStore,
+          completionHandlers: { tunnel: handlerSpy }
+        });
+
+        const sweepStats = await preDispatchFence.processDueCompletionRetries({
+          outboxStore,
+          now: new Date()
+        });
+        expect(handlerSpy).not.toHaveBeenCalled();
+        expect(sweepStats.applied).toBe(0);
+        expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+      });
+
+    test(
+      'Gap 2 (delayed receipt after missing/failed Kue): recovers via relay without markSideFailed',
+      async () => {
+        const startRes = await tunnelEndpointReprovision.startReprovision({
+          tunnelId: tunnelId.toString(),
+          orgList: [orgId.toString()],
+          usePrivateEndpoints: true,
+          target: buildTargetGuard(),
+          user: { username: 'ops-admin' }
+        });
+
+        const opId = startRes.body.operationId;
+        const [jobAId, jobBId] = startRes.body.ids;
+
+        // Subcase A: Kue job A is MISSING from Redis (e.g. eviction or removeOnComplete) and
+        // Kue job B is FAILED in Redis, while both outbox rows are still 'queued'.
+        mockFakeRedisJobs.delete(String(jobAId));
+        const kueJobBStored = mockFakeRedisJobs.get(String(jobBId));
+        kueJobBStored._state = 'failed';
+        kueJobBStored._error = 'ephemeral redis kue failure';
+
+        const reconciled = await tunnelEndpointReprovision.reconcileOperationFromQueue(
+          populateTunnelDoc(tunnelDoc),
+          [orgId.toString()]
+        );
+
+        // MUST NEVER mark either side failed/removed or fail the operation from Kue alone!
+        expect(reconciled.endpointReprovision.state).toBe('queued');
+        expect(reconciled.endpointReprovision.deviceA.status).toBe('queued');
+        expect(reconciled.endpointReprovision.deviceB.status).toBe('queued');
+        expect(reconciled.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+        expect(reconciled.endpointReprovision.deviceB.outcomeReceipt).toBeNull();
+        expect(reconciled.pendingTunnelModification).toBe(true);
+        expect(reconciled.advancedOptions.usePrivateEndpoints).toBe(false);
+
+        // Instead, orphaned 'queued' outbox rows were safely transitioned to 'pending_enqueue'
+        // via CAS for outbox relay recovery!
+        const outAAfterRec = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+        const outBAfterRec = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+        expect(outAAfterRec.status).toBe('pending_enqueue');
+        expect(outAAfterRec.kueJobId).toBeNull();
+        expect(outBAfterRec.status).toBe('pending_enqueue');
+        expect(outBAfterRec.kueJobId).toBeNull();
+
+        // Outbox relay re-enqueues fresh metadata-only jobs and broker delivers delayed successes!
+        const relayWorker = new OutboxRelayWorker({
+          configs: {
+            get: (k) => (k === 'mongoUrl' ? 'mongodb://127.0.0.1:27099/flexiwan_test' : true)
+          },
+          store: outboxStore,
+          queue: deviceQueues,
+          requireIsolatedLoopback: true
+        });
+        const relayRes = await relayWorker.runOnce({ now: new Date() });
+        expect(relayRes.relay.enqueued).toBe(2);
+
+        const outARelayed = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+        const outBRelayed = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+        expect(outARelayed.status).toBe('queued');
+        expect(outBRelayed.status).toBe('queued');
+
+        const jobARelayed = createdJobsById.get(outARelayed.kueJobId);
+        const jobBRelayed = createdJobsById.get(outBRelayed.kueJobId);
+        expect((await runWorkerJob(jobARelayed)).state).toBe('complete');
+        expect((await runWorkerJob(jobBRelayed)).state).toBe('complete');
+
+        // Delayed successful receipts converge and commit Tunnel atomically!
+        expect(tunnelDoc.endpointReprovision.state).toBe('completed');
+        expect(tunnelDoc.pendingTunnelModification).toBe(false);
+        expect(tunnelDoc.advancedOptions.usePrivateEndpoints).toBe(true);
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt.outcome).toBe('completed');
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt.outboxRecordId)
+          .toBe(outARelayed._id.toString());
+        expect(tunnelDoc.endpointReprovision.deviceB.outcomeReceipt.outcome).toBe('completed');
+        expect(tunnelDoc.endpointReprovision.deviceB.outcomeReceipt.outboxRecordId)
+          .toBe(outBRelayed._id.toString());
+      });
+
+    test(
+      'Gap 2 (reconciliation vs active claim): respects dispatch, relay, and completion claims',
+      async () => {
+        const startRes = await tunnelEndpointReprovision.startReprovision({
+          tunnelId: tunnelId.toString(),
+          orgList: [orgId.toString()],
+          usePrivateEndpoints: true,
+          target: buildTargetGuard(),
+          user: { username: 'ops-admin' }
+        });
+
+        const opId = startRes.body.operationId;
+        const [jobAId, jobBId] = startRes.body.ids;
+        const jobA = createdJobsById.get(jobAId);
+        const jobB = createdJobsById.get(jobBId);
+
+        // 1. Concurrent race: reconcile reads outbox A as 'queued', then while reading missing Kue
+        //    job A, broker acquires an active dispatchToken claim on A (queued -> dispatching)!
+        let releaseSocketA = null;
+        const socketAInFlight = new Promise((resolve) => {
+          mockDeviceSendMessage.mockImplementationOnce(async () => {
+            resolve();
+            await new Promise((resolve) => { releaseSocketA = resolve; });
+            return { ok: 1, message: 'applied-a-after-race' };
+          });
+        });
+
+        const origGetJobById = deviceQueues.getJobById.bind(deviceQueues);
+        let jobAPromise = null;
+        const getJobSpy = jest.spyOn(deviceQueues, 'getJobById').mockImplementation(
+          async (id, includeError) => {
+            if (String(id) === String(jobAId) && !jobAPromise) {
+            // Broker claims outbox A ('queued' -> 'dispatching') concurrently while Kue is missing!
+              mockFakeRedisJobs.delete(String(jobAId));
+              jobAPromise = runWorkerJob(jobA);
+              await socketAInFlight;
+              return null;
+            }
+            return origGetJobById(id, includeError);
+          }
+        );
+
+        // Put outbox B in active relay claim ('pending_enqueue' with active relayToken)
+        const activeRelayExp = new Date(Date.now() + 60000);
+        await outboxStore.updateOne(
+          { opId, machineId: MACHINE_B },
+          {
+            $set: {
+              status: 'pending_enqueue',
+              kueJobId: null,
+              relayToken: 'active-relay-token-B',
+              relayLeaseExpiresAt: activeRelayExp
+            }
+          }
+        );
+
+        const reconciledDuringActiveClaims = await tunnelEndpointReprovision
+          .reconcileOperationFromQueue(populateTunnelDoc(tunnelDoc), [orgId.toString()]);
+        getJobSpy.mockRestore();
+
+        // Active dispatch claim on A MUST be untouched (still 'dispatching' with dispatchToken),
+        // active relay claim on B MUST be untouched, and Tunnel MUST stay 'queued' (never failed)!
+        const outADuringDispatch = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+        expect(outADuringDispatch.status).toBe('dispatching');
+        expect(outADuringDispatch.dispatchToken).toBeTruthy();
+
+        const outBDuringRelay = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+        expect(outBDuringRelay.status).toBe('pending_enqueue');
+        expect(outBDuringRelay.relayToken).toBe('active-relay-token-B');
+
+        expect(reconciledDuringActiveClaims.endpointReprovision.state).toBe('queued');
+        expect(reconciledDuringActiveClaims.endpointReprovision.deviceA.status).toBe('queued');
+        expect(reconciledDuringActiveClaims.endpointReprovision.deviceA.outcomeReceipt).toBeNull();
+        expect(reconciledDuringActiveClaims.endpointReprovision.deviceB.status).toBe('queued');
+        expect(reconciledDuringActiveClaims.endpointReprovision.deviceB.outcomeReceipt).toBeNull();
+
+        // Release active broker worker A -> delayed successful receipt projects cleanly!
+        releaseSocketA();
+        expect((await jobAPromise).state).toBe('complete');
+        expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('completed');
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt.outcome).toBe('completed');
+        expect(tunnelDoc.endpointReprovision.deviceA.outcomeReceipt.outboxRecordId)
+          .toBe(outADuringDispatch._id.toString());
+
+        // 2. Active completionClaimToken handoff on B:
+        //    Worker B finishes dispatch, acquires completionClaimToken, pauses before projecting;
+        //    reconcileOperationFromQueue runs concurrently -> converges Tunnel via receipt-backed
+        //    reducer WITHOUT clearing B's active completionClaimToken; then worker B resumes,
+        //    sees already-converged with 0 extra Tunnel writes, and releases its own claim cleanly!
+        await outboxStore.updateOne(
+          { opId, machineId: MACHINE_B },
+          { $set: { relayToken: null, relayLeaseExpiresAt: null } }
+        );
+
+        let resumeWorkerBCompletion = null;
+        let notifyWorkerBClaimed = null;
+        const workerBClaimed = new Promise((resolve) => { notifyWorkerBClaimed = resolve; });
+        const origHandler = tunnelEndpointReprovision.handleFencedDispatchOutcome;
+        preDispatchFence.configureRuntime({
+          outboxStore,
+          completionHandlers: {
+            tunnel: jest.fn(async (args) => {
+              notifyWorkerBClaimed();
+              await new Promise((resolve) => { resumeWorkerBCompletion = resolve; });
+              return origHandler(args);
+            })
+          }
+        });
+
+        const jobBPromise = runWorkerJob(jobB);
+        await workerBClaimed;
+
+        const outBClaimed = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+        expect(outBClaimed.status).toBe('completed');
+        expect(outBClaimed.completionClaimToken).toBeTruthy();
+        expect(outBClaimed.completionAppliedAt).toBeNull();
+
+        // Reconcile runs while worker B holds active completionClaimToken
+        await tunnelEndpointReprovision.reconcileOperationFromQueue(
+          populateTunnelDoc(tunnelDoc),
+          [orgId.toString()]
+        );
+
+        // Tunnel converged with immutable receipt on B while preserving B's active claim!
+        expect(tunnelDoc.endpointReprovision.state).toBe('completed');
+        expect(tunnelDoc.pendingTunnelModification).toBe(false);
+        expect(tunnelDoc.advancedOptions.usePrivateEndpoints).toBe(true);
+        expect(tunnelDoc.endpointReprovision.deviceB.outcomeReceipt.outboxRecordId)
+          .toBe(outBClaimed._id.toString());
+
+        const outBAfterReconcile = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+        expect(outBAfterReconcile.completionClaimToken).toBe(outBClaimed.completionClaimToken);
+        expect(outBAfterReconcile.completionAppliedAt).toBeNull();
+
+        // Resume worker B: 0 extra Tunnel writes, sees already-converged, acks its own claim!
+        const origFindOneAndUpdate = Tunnels.findOneAndUpdate.getMockImplementation();
+        let extraTunnelWrites = 0;
+        Tunnels.findOneAndUpdate.mockImplementation((filter, update, opts) => {
+          extraTunnelWrites += 1;
+          return origFindOneAndUpdate(filter, update, opts);
+        });
+        resumeWorkerBCompletion();
+        expect((await jobBPromise).state).toBe('complete');
+        Tunnels.findOneAndUpdate.mockImplementation(origFindOneAndUpdate);
+
+        expect(extraTunnelWrites).toBe(0);
+        const outBFinal = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+        expect(outBFinal.completionState).toBe('applied');
+        expect(outBFinal.completionAppliedAt).toBeTruthy();
+        expect(outBFinal.completionClaimToken).toBeNull();
+      });
   });
 });

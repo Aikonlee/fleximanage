@@ -285,6 +285,7 @@ function createInMemoryOutboxStore () {
         throw err;
       }
       const stored = {
+        _id: new mongoose.Types.ObjectId().toString(),
         status: 'pending_enqueue',
         kueJobId: null,
         enqueueAttempts: 0,

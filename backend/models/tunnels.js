@@ -94,15 +94,23 @@ const notificationsSchema = new Schema(
   }
 );
 
+const OUTBOX_RECORD_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
+
 const endpointReprovisionOutcomeReceiptSchema = new Schema({
   _id: false,
   deliveryId: {
     type: String,
-    required: true
+    required: true,
+    trim: true
   },
   outboxRecordId: {
     type: String,
-    default: null
+    required: true,
+    trim: true,
+    validate: {
+      validator: (v) => typeof v === 'string' && OUTBOX_RECORD_ID_PATTERN.test(v),
+      message: 'outboxRecordId must be a valid 24-hex immutable outbox row ID'
+    }
   },
   operationId: {
     type: String,

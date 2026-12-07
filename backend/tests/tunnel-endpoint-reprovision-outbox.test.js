@@ -297,6 +297,7 @@ function createInMemoryOutboxStore () {
         throw err;
       }
       const stored = JSON.parse(JSON.stringify(doc));
+      stored._id = new mongoose.Types.ObjectId().toString();
       stored.createdAt = doc.createdAt instanceof Date ? new Date(doc.createdAt) : doc.createdAt;
       stored.updatedAt = doc.updatedAt instanceof Date ? new Date(doc.updatedAt) : doc.updatedAt;
       docs.push(stored);
@@ -712,9 +713,10 @@ describe('tunnelEndpointReprovision durable outbox handoff (feature-gated)', () 
       expect(reprovRes.code).toBe(202);
       const op1 = reprovRes.body.operationId;
 
-      // Mark job 2 failed in Kue so startRollback reconciles to failed and runs rollback
-      queuedJobs[1]._state = 'failed';
-      queuedJobs[1]._error = 'Agent failed';
+      // Simulate abandoned preparing lease (recoverable without inferring device failure from Kue)
+      // while both rev=1 per-side outbox intents remain claimable ('queued')
+      tunnelDoc.endpointReprovision.state = 'preparing';
+      tunnelDoc.endpointReprovision.leaseExpiresAt = new Date(Date.now() - 120000);
 
       // Step 2: Rollback allocates rev=2 on same lifecycleGeneration=2 and supersedes rev=1
       const rbRes = await tunnelEndpointReprovision.startRollback({

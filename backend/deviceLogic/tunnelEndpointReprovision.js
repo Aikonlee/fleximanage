@@ -56,6 +56,10 @@ function isDurableOutboxEnabled (configsObj = outboxRuntime.configs || configs) 
 
 function getOutboxStore () {
   if (outboxRuntime.outboxStore) return outboxRuntime.outboxStore;
+  const preDispatchFence = require('../broker/preDispatchFence');
+  if (typeof preDispatchFence.getOutboxStore === 'function') {
+    return preDispatchFence.getOutboxStore();
+  }
   return require('../models/deviceDispatchOutbox');
 }
 
@@ -156,12 +160,28 @@ function sanitizeCallbackErrorMessage (message) {
     .replace(HEX_SECRET_PATTERN, '[REDACTED]');
 }
 
+const OUTBOX_RECORD_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
+
 function isValidGeneration (value) {
   return Number.isInteger(value) && value >= 0;
 }
 
 function isValidRevision (value) {
   return Number.isInteger(value) && value >= 1;
+}
+
+function normalizeOutboxRecordId (value) {
+  if (value === null || value === undefined) return null;
+  if (value instanceof mongoose.Types.ObjectId) {
+    return value.toString();
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (OUTBOX_RECORD_ID_PATTERN.test(trimmed) && mongoose.Types.ObjectId.isValid(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+  }
+  return null;
 }
 
 function getTunnelGeneration (tunnel) {
@@ -748,8 +768,6 @@ async function markSideFailed ({
   status,
   errorMessage,
   revision = null,
-  action = null,
-  machineId = null,
   fencedOutbox = false
 }) {
   if (!tunnelId || !orgId || !operationId || !isValidGeneration(tunnelGeneration) ||
@@ -757,46 +775,38 @@ async function markSideFailed ({
     return null;
   }
   if (fencedOutbox) {
-    if (
-      requireMissingOpGen ||
-      !isValidRevision(revision) ||
-      !['reprovision', 'rollback'].includes(action) ||
-      typeof machineId !== 'string' ||
-      !machineId.trim()
-    ) {
-      return null;
-    }
+    logger.warn(
+      'Rejected legacy markSideFailed for fenced tunnel operation; ' +
+      'authoritative outbox receipt required',
+      {
+        params: {
+          tunnelId,
+          operationId,
+          side,
+          revision
+        }
+      }
+    );
+    return null;
   }
 
   const now = new Date();
   const jobIdStr = jobId != null ? String(jobId) : null;
-  const safeErrorMessage = fencedOutbox
-    ? sanitizeCallbackErrorMessage(errorMessage) || 'Job failed'
-    : (errorMessage || 'Job failed');
+  const safeErrorMessage = errorMessage || 'Job failed';
 
-  let sideFilter = withOperationGenerationMatch({
+  const sideFilter = withLegacyNonFencedFilter(withOperationGenerationMatch({
     _id: new mongoose.Types.ObjectId(tunnelId),
     org: orgId,
     isActive: true,
     'endpointReprovision.operationId': operationId,
     'endpointReprovision.state': { $nin: Array.from(TERMINAL_STATES) },
     [`endpointReprovision.${side}.status`]: { $ne: 'completed' }
-  }, tunnelGeneration, requireMissingOpGen);
-  if (fencedOutbox) {
-    sideFilter = withDispatchRevisionMatch({
-      ...sideFilter,
-      'endpointReprovision.revision': revision,
-      'endpointReprovision.action': action,
-      [`endpointReprovision.${side}.machineId`]: machineId
-    }, revision);
-  } else {
-    sideFilter = withLegacyNonFencedFilter(sideFilter);
-    if (jobIdStr != null) {
-      sideFilter.$or = [
-        { [`endpointReprovision.${side}.jobId`]: jobIdStr },
-        { [`endpointReprovision.${side}.jobId`]: null }
-      ];
-    }
+  }, tunnelGeneration, requireMissingOpGen));
+  if (jobIdStr != null) {
+    sideFilter.$or = [
+      { [`endpointReprovision.${side}.jobId`]: jobIdStr },
+      { [`endpointReprovision.${side}.jobId`]: null }
+    ];
   }
 
   const sideSet = {
@@ -834,22 +844,13 @@ async function markSideFailed ({
   }
 
   if (nextState !== curState) {
-    let failStateFilter = withOperationGenerationMatch({
+    const failStateFilter = withLegacyNonFencedFilter(withOperationGenerationMatch({
       _id: updated._id,
       org: orgId,
       isActive: true,
       'endpointReprovision.operationId': operationId,
       'endpointReprovision.state': { $in: allowedFailFromStates }
-    }, tunnelGeneration);
-    if (fencedOutbox) {
-      failStateFilter = withDispatchRevisionMatch({
-        ...failStateFilter,
-        'endpointReprovision.revision': revision,
-        'endpointReprovision.action': action
-      }, revision);
-    } else {
-      failStateFilter = withLegacyNonFencedFilter(failStateFilter);
-    }
+    }, tunnelGeneration));
     const failedDoc = await Tunnels.findOneAndUpdate(
       failStateFilter,
       {
@@ -894,29 +895,18 @@ const complete = async (jobId, data) => {
     return null;
   }
   if (fencedOutbox) {
-    const hasTokenProof =
-      (typeof payload.dispatchToken === 'string' && payload.dispatchToken.trim().length > 0) ||
-      payload.outboxVerified === true;
-    if (
-      genInfo.requireMissingOpGen ||
-      !hasTokenProof ||
-      !isValidRevision(payload.revision) ||
-      !['reprovision', 'rollback'].includes(payload.action) ||
-      typeof payload.machineId !== 'string' ||
-      !payload.machineId.trim()
-    ) {
-      logger.warn(
-        'Fenced tunnel endpoint reprovision complete callback failed scoping validation',
-        {
-          params: {
-            jobId: jobId != null ? String(jobId) : null,
-            operationId: payload.operationId,
-            side: payload.side
-          }
+    logger.warn(
+      'Rejected legacy complete callback for fenced tunnel operation; ' +
+      'authoritative outbox receipt required',
+      {
+        params: {
+          jobId: jobId != null ? String(jobId) : null,
+          operationId: payload.operationId,
+          side: payload.side
         }
-      );
-      return null;
-    }
+      }
+    );
+    return null;
   }
 
   const { tunnelId, org, operationId, side } = payload;
@@ -925,40 +915,26 @@ const complete = async (jobId, data) => {
   const jobIdStr = jobId != null ? String(jobId) : null;
 
   try {
-    let completeFilter = withOperationGenerationMatch({
+    const completeFilter = withLegacyNonFencedFilter(withOperationGenerationMatch({
       _id: new mongoose.Types.ObjectId(tunnelId),
       org,
       isActive: true,
       'endpointReprovision.operationId': operationId,
       'endpointReprovision.state': { $nin: Array.from(TERMINAL_STATES) },
-      [`endpointReprovision.${side}.status`]: {
-        $nin: fencedOutbox ? SIDE_FAILURE_STATUSES : ['failed', 'removed']
-      }
-    }, tunnelGeneration, requireMissingOpGen);
-    if (fencedOutbox) {
-      completeFilter = withDispatchRevisionMatch({
-        ...completeFilter,
-        'endpointReprovision.revision': payload.revision,
-        'endpointReprovision.action': payload.action,
-        [`endpointReprovision.${side}.machineId`]: payload.machineId
-      }, payload.revision);
-    } else {
-      completeFilter = withLegacyNonFencedFilter(completeFilter);
-      completeFilter.$or = [
-        { [`endpointReprovision.${side}.jobId`]: jobIdStr },
-        { [`endpointReprovision.${side}.jobId`]: null }
-      ];
-    }
+      [`endpointReprovision.${side}.status`]: { $nin: ['failed', 'removed'] }
+    }, tunnelGeneration, requireMissingOpGen));
+    completeFilter.$or = [
+      { [`endpointReprovision.${side}.jobId`]: jobIdStr },
+      { [`endpointReprovision.${side}.jobId`]: null }
+    ];
 
     const completeSet = {
       [`endpointReprovision.${side}.status`]: 'completed',
       [`endpointReprovision.${side}.error`]: '',
       [`endpointReprovision.${side}.updatedAt`]: now,
+      [`endpointReprovision.${side}.jobId`]: jobIdStr,
       'endpointReprovision.updatedAt': now
     };
-    if (!fencedOutbox || jobIdStr != null) {
-      completeSet[`endpointReprovision.${side}.jobId`] = jobIdStr;
-    }
     if (!requireMissingOpGen) {
       completeSet.lifecycleGeneration = tunnelGeneration;
       completeSet['endpointReprovision.tunnelGeneration'] = tunnelGeneration;
@@ -978,9 +954,7 @@ const complete = async (jobId, data) => {
 
     const opState = updated.endpointReprovision.state;
     const result = (opState === 'queued' || opState === 'rollback_queued')
-      ? await tryCommitOperation(updated, operationId, opState, {
-        expectedRevision: fencedOutbox ? payload.revision : null
-      })
+      ? await tryCommitOperation(updated, operationId, opState)
       : updated;
 
     return result;
@@ -991,7 +965,6 @@ const complete = async (jobId, data) => {
         org,
         operationId,
         tunnelGeneration,
-        ...(fencedOutbox ? { revision: payload.revision } : {}),
         side,
         jobId: jobIdStr,
         error: sanitizeCallbackErrorMessage(err.message)
@@ -1002,13 +975,12 @@ const complete = async (jobId, data) => {
     }
     return null;
   } finally {
-    if (!fencedOutbox) {
-      await scrubQueueJobSecrets(jobIdStr);
-    }
+    await scrubQueueJobSecrets(jobIdStr);
   }
 };
 
 function buildFencedDeliveryId ({
+  outboxRecordId,
   tunnelId,
   operationId,
   dispatchRevision,
@@ -1017,13 +989,18 @@ function buildFencedDeliveryId ({
   machineId,
   action
 }) {
+  const normalizedOutboxId = normalizeOutboxRecordId(outboxRecordId);
+  if (!normalizedOutboxId) {
+    throw new Error('Valid immutable outboxRecordId is required to build fenced deliveryId');
+  }
   return (
-    `outbox:v1:tunnel:${tunnelId}:${operationId}:${dispatchRevision}:` +
+    `outbox:v1:tunnel:${normalizedOutboxId}:${tunnelId}:${operationId}:${dispatchRevision}:` +
     `${lifecycleGeneration}:${side}:${machineId}:${action}`
   );
 }
 
 function buildFencedOutcomeReceipt ({
+  outboxRecordId,
   tunnelId,
   operationId,
   dispatchRevision,
@@ -1032,11 +1009,15 @@ function buildFencedOutcomeReceipt ({
   side,
   machineId,
   outcome,
-  outboxRecordId = null,
   recordedAt = new Date()
 }) {
+  const normalizedOutboxId = normalizeOutboxRecordId(outboxRecordId);
+  if (!normalizedOutboxId) {
+    throw new Error('Valid immutable outboxRecordId is required to build fenced outcomeReceipt');
+  }
   return {
     deliveryId: buildFencedDeliveryId({
+      outboxRecordId: normalizedOutboxId,
       tunnelId,
       operationId,
       dispatchRevision,
@@ -1045,7 +1026,7 @@ function buildFencedOutcomeReceipt ({
       machineId,
       action
     }),
-    outboxRecordId: outboxRecordId != null ? String(outboxRecordId) : null,
+    outboxRecordId: normalizedOutboxId,
     operationId,
     dispatchRevision,
     lifecycleGeneration,
@@ -1062,17 +1043,15 @@ function classifyExistingOutcomeReceipt (existingReceipt, incomingReceipt) {
   if (!existing || typeof existing !== 'object') {
     return { match: false, reason: 'missing_existing_receipt' };
   }
-  const existingOutboxId = existing.outboxRecordId != null
-    ? String(existing.outboxRecordId)
-    : null;
-  const incomingOutboxId = incomingReceipt.outboxRecordId != null
-    ? String(incomingReceipt.outboxRecordId)
-    : null;
+  const existingOutboxId = normalizeOutboxRecordId(existing.outboxRecordId);
+  const incomingOutboxId = normalizeOutboxRecordId(incomingReceipt.outboxRecordId);
 
   if (existing.outcome !== incomingReceipt.outcome) {
     return { match: false, reason: 'conflicting_outcome_receipt' };
   }
   if (
+    !existingOutboxId ||
+    !incomingOutboxId ||
     existing.deliveryId !== incomingReceipt.deliveryId ||
     existingOutboxId !== incomingOutboxId ||
     existing.operationId !== incomingReceipt.operationId ||
@@ -1102,15 +1081,18 @@ function inspectFencedSideSatisfaction ({
   }
   if (sideInfo.status === 'completed') {
     const receipt = toPlain(sideInfo.outcomeReceipt);
+    const receiptOutboxId = normalizeOutboxRecordId(receipt && receipt.outboxRecordId);
     if (
       !receipt ||
       typeof receipt !== 'object' ||
+      !receiptOutboxId ||
       typeof sideInfo.machineId !== 'string' ||
       !sideInfo.machineId.trim()
     ) {
       return { satisfied: false, inconsistent: true, filterGuard: {} };
     }
     const expectedDeliveryId = buildFencedDeliveryId({
+      outboxRecordId: receiptOutboxId,
       tunnelId,
       operationId,
       dispatchRevision,
@@ -1121,6 +1103,7 @@ function inspectFencedSideSatisfaction ({
     });
     const receiptValid =
       receipt.outcome === 'completed' &&
+      receipt.outboxRecordId === receiptOutboxId &&
       receipt.deliveryId === expectedDeliveryId &&
       receipt.operationId === operationId &&
       receipt.dispatchRevision === dispatchRevision &&
@@ -1137,6 +1120,7 @@ function inspectFencedSideSatisfaction ({
       filterGuard: {
         [`endpointReprovision.${sideName}.machineId`]: sideInfo.machineId,
         [`endpointReprovision.${sideName}.status`]: 'completed',
+        [`endpointReprovision.${sideName}.outcomeReceipt.outboxRecordId`]: receiptOutboxId,
         [`endpointReprovision.${sideName}.outcomeReceipt.deliveryId`]: expectedDeliveryId,
         [`endpointReprovision.${sideName}.outcomeReceipt.outcome`]: 'completed'
       }
@@ -1200,6 +1184,14 @@ async function reduceFencedTunnelOutcome ({
   errorMessage = '',
   requiresSyncBarrier = false
 }) {
+  const normalizedOutboxRecordId = normalizeOutboxRecordId(outboxRecordId);
+  if (!normalizedOutboxRecordId) {
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'missing_or_invalid_outbox_record_id',
+      retryable: false
+    });
+  }
+
   const tunnelObjectId = new mongoose.Types.ObjectId(tunnelId);
   const otherSide = side === 'deviceA' ? 'deviceB' : 'deviceA';
   const isRollback = action === 'rollback';
@@ -1267,6 +1259,7 @@ async function reduceFencedTunnelOutcome ({
 
     const now = new Date();
     const incomingReceipt = buildFencedOutcomeReceipt({
+      outboxRecordId: normalizedOutboxRecordId,
       tunnelId,
       operationId,
       dispatchRevision,
@@ -1275,7 +1268,6 @@ async function reduceFencedTunnelOutcome ({
       side,
       machineId,
       outcome,
-      outboxRecordId,
       recordedAt: now
     });
 
@@ -1340,6 +1332,8 @@ async function reduceFencedTunnelOutcome ({
                 'endpointReprovision.state': op.state,
                 [`endpointReprovision.${side}.machineId`]: machineId,
                 [`endpointReprovision.${side}.status`]: 'completed',
+                [`endpointReprovision.${side}.outcomeReceipt.outboxRecordId`]:
+                  incomingReceipt.outboxRecordId,
                 [`endpointReprovision.${side}.outcomeReceipt.deliveryId`]:
                   incomingReceipt.deliveryId,
                 [`endpointReprovision.${side}.outcomeReceipt.outcome`]: 'completed',
@@ -1390,6 +1384,8 @@ async function reduceFencedTunnelOutcome ({
                 'endpointReprovision.state': op.state,
                 [`endpointReprovision.${side}.machineId`]: machineId,
                 [`endpointReprovision.${side}.status`]: 'completed',
+                [`endpointReprovision.${side}.outcomeReceipt.outboxRecordId`]:
+                  incomingReceipt.outboxRecordId,
                 [`endpointReprovision.${side}.outcomeReceipt.deliveryId`]:
                   incomingReceipt.deliveryId,
                 [`endpointReprovision.${side}.outcomeReceipt.outcome`]: 'completed',
@@ -1604,8 +1600,7 @@ async function handleFencedDispatchOutcome ({
   outcome,
   fence,
   record,
-  dispatchToken = null,
-  outboxVerified = false,
+  completionClaimToken = null,
   jobId = null,
   errorMessage = '',
   requiresSyncBarrier = false
@@ -1635,27 +1630,6 @@ async function handleFencedDispatchOutcome ({
     });
   }
 
-  const hasAuthoritativeProof =
-    (typeof dispatchToken === 'string' && dispatchToken.trim().length > 0) ||
-    outboxVerified === true;
-  if (!hasAuthoritativeProof) {
-    logger.warn(
-      'Rejected fenced tunnel completion without dispatchToken or verified outbox proof',
-      {
-        params: {
-          opId: fence.opId,
-          revision: fence.revision,
-          side: fence.side,
-          outcome
-        }
-      }
-    );
-    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
-      reason: 'missing_authoritative_proof',
-      retryable: true
-    });
-  }
-
   if (
     record.opId !== fence.opId ||
     record.revision !== fence.revision ||
@@ -1673,22 +1647,40 @@ async function handleFencedDispatchOutcome ({
     });
     return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
       reason: 'record_fence_mismatch',
-      retryable: true
+      retryable: false
+    });
+  }
+
+  const requestedOutboxRecordId = normalizeOutboxRecordId(record._id);
+  if (!requestedOutboxRecordId) {
+    logger.warn('Rejected fenced tunnel completion without valid immutable outbox row ID', {
+      params: {
+        opId: fence.opId,
+        revision: fence.revision,
+        side: fence.side,
+        outcome
+      }
+    });
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'missing_or_invalid_outbox_record_id',
+      retryable: false
     });
   }
 
   const tunnelId = String(fence.entityId);
-  const orgId = toIdString(record.org);
-  const tunnelGeneration = record.intent && typeof record.intent === 'object'
+  const recordOrgId = toIdString(record.org);
+  const recordGeneration = record.intent && typeof record.intent === 'object'
     ? record.intent.lifecycleGeneration
     : undefined;
 
   if (
     !mongoose.Types.ObjectId.isValid(tunnelId) ||
-    !mongoose.Types.ObjectId.isValid(orgId) ||
+    !mongoose.Types.ObjectId.isValid(recordOrgId) ||
     !isValidRevision(fence.revision) ||
-    !isValidGeneration(tunnelGeneration) ||
+    !isValidGeneration(recordGeneration) ||
     !['deviceA', 'deviceB'].includes(fence.side) ||
+    typeof fence.opId !== 'string' ||
+    !fence.opId.trim() ||
     typeof fence.machineId !== 'string' ||
     !fence.machineId.trim()
   ) {
@@ -1699,13 +1691,13 @@ async function handleFencedDispatchOutcome ({
           opId: fence.opId,
           revision: fence.revision,
           side: fence.side,
-          tunnelGeneration
+          tunnelGeneration: recordGeneration
         }
       }
     );
     return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
       reason: 'invalid_scope_identity',
-      retryable: true
+      retryable: false
     });
   }
 
@@ -1728,22 +1720,165 @@ async function handleFencedDispatchOutcome ({
     });
   }
 
-  const outboxRecordId = record._id != null ? toIdString(record._id) : null;
+  // Always verify the authoritative terminal outbox decision directly from the broker-owned
+  // outbox store; never trust caller-provided dispatchToken or outboxVerified flags.
+  const outboxStore = getOutboxStore();
+  if (!outboxStore || typeof outboxStore.findOne !== 'function') {
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'outbox_store_unavailable',
+      retryable: false
+    });
+  }
+
+  const authoritativeRecord = await outboxStore.findOne({
+    opId: fence.opId,
+    machineId: fence.machineId,
+    entityType: 'tunnel',
+    entityId: tunnelId,
+    revision: fence.revision
+  });
+  if (!authoritativeRecord || typeof authoritativeRecord !== 'object') {
+    logger.warn('Rejected fenced tunnel completion: authoritative outbox row not found', {
+      params: {
+        opId: fence.opId,
+        revision: fence.revision,
+        side: fence.side,
+        outcome
+      }
+    });
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'authoritative_outbox_not_found',
+      retryable: false
+    });
+  }
+
+  const authoritativeOutboxId = normalizeOutboxRecordId(authoritativeRecord._id);
+  if (!authoritativeOutboxId) {
+    logger.warn('Rejected fenced tunnel completion: authoritative outbox row lacks valid _id', {
+      params: {
+        opId: fence.opId,
+        revision: fence.revision,
+        side: fence.side,
+        outcome
+      }
+    });
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'missing_or_invalid_outbox_record_id',
+      retryable: false
+    });
+  }
+  if (authoritativeOutboxId !== requestedOutboxRecordId) {
+    logger.warn('Rejected fenced tunnel completion due to outbox row ID mismatch', {
+      params: {
+        opId: fence.opId,
+        revision: fence.revision,
+        side: fence.side,
+        outcome
+      }
+    });
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'outbox_record_id_mismatch',
+      retryable: false
+    });
+  }
+
+  const authoritativeOrgId = toIdString(authoritativeRecord.org);
+  const authoritativeGeneration =
+    authoritativeRecord.intent && typeof authoritativeRecord.intent === 'object'
+      ? authoritativeRecord.intent.lifecycleGeneration
+      : undefined;
+  if (
+    authoritativeRecord.opId !== fence.opId ||
+    authoritativeRecord.revision !== fence.revision ||
+    authoritativeRecord.entityType !== 'tunnel' ||
+    String(authoritativeRecord.entityId) !== tunnelId ||
+    authoritativeRecord.machineId !== fence.machineId ||
+    authoritativeRecord.side !== fence.side ||
+    authoritativeRecord.action !== fence.action ||
+    !mongoose.Types.ObjectId.isValid(authoritativeOrgId) ||
+    authoritativeOrgId !== recordOrgId ||
+    !isValidGeneration(authoritativeGeneration) ||
+    authoritativeGeneration !== recordGeneration
+  ) {
+    logger.warn('Rejected fenced tunnel completion due to authoritative outbox identity mismatch', {
+      params: {
+        opId: fence.opId,
+        revision: fence.revision,
+        side: fence.side,
+        outcome
+      }
+    });
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'authoritative_outbox_identity_mismatch',
+      retryable: false
+    });
+  }
+
+  if (
+    !FENCED_TERMINAL_OUTCOMES.has(authoritativeRecord.status) ||
+    authoritativeRecord.status !== outcome
+  ) {
+    logger.warn(
+      'Rejected fenced tunnel completion: authoritative outbox decision is ' +
+      'non-terminal or mismatched',
+      {
+        params: {
+          opId: fence.opId,
+          revision: fence.revision,
+          side: fence.side,
+          authoritativeStatus: authoritativeRecord.status || null,
+          outcome
+        }
+      }
+    );
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'authoritative_outbox_status_mismatch',
+      retryable: false
+    });
+  }
+
+  if (completionClaimToken !== null && completionClaimToken !== undefined) {
+    const validClaimToken =
+      typeof completionClaimToken === 'string' &&
+      completionClaimToken.trim().length > 0 &&
+      authoritativeRecord.completionClaimToken === completionClaimToken;
+    if (!validClaimToken) {
+      logger.warn('Rejected fenced tunnel completion due to mismatched completionClaimToken', {
+        params: {
+          opId: fence.opId,
+          revision: fence.revision,
+          side: fence.side,
+          outcome
+        }
+      });
+      return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+        reason: 'completion_claim_token_mismatch',
+        retryable: !authoritativeRecord.completionAppliedAt
+      });
+    }
+  }
+
+  const resolvedJobId = jobId != null
+    ? jobId
+    : (authoritativeRecord.kueJobId || null);
+  const resolvedErrorMessage = errorMessage || authoritativeRecord.lastError || '';
+  const resolvedSyncBarrier =
+    authoritativeRecord.requiresSyncBarrier === true || requiresSyncBarrier === true;
 
   return reduceFencedTunnelOutcome({
     tunnelId,
-    orgId,
+    orgId: authoritativeOrgId,
     operationId: fence.opId,
     dispatchRevision: fence.revision,
-    lifecycleGeneration: tunnelGeneration,
+    lifecycleGeneration: authoritativeGeneration,
     action: fence.action,
     side: fence.side,
     machineId: fence.machineId,
-    outcome,
-    outboxRecordId,
-    jobId,
-    errorMessage,
-    requiresSyncBarrier
+    outcome: authoritativeRecord.status,
+    outboxRecordId: authoritativeOutboxId,
+    jobId: resolvedJobId,
+    errorMessage: resolvedErrorMessage,
+    requiresSyncBarrier: resolvedSyncBarrier
   });
 }
 
@@ -1944,7 +2079,8 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
       }
 
       if (FENCED_TERMINAL_OUTCOMES.has(outboxDoc.status)) {
-        // Always reduce through the exact same tunnel-document CAS reducer.
+        // Always reduce through the exact same tunnel-document CAS reducer, which verifies
+        // the authoritative terminal outbox decision and immutable row ID directly.
         const outcomeResult = await handleFencedDispatchOutcome({
           outcome: outboxDoc.status,
           fence: {
@@ -1958,7 +2094,6 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
             action: outboxDoc.action
           },
           record: outboxDoc,
-          outboxVerified: true,
           jobId: outboxDoc.kueJobId || sideInfo.jobId || null,
           errorMessage: outboxDoc.lastError || '',
           requiresSyncBarrier: outboxDoc.requiresSyncBarrier === true
@@ -1977,6 +2112,7 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
               const appliedAt = new Date();
               await outboxStore.updateOne(
                 {
+                  _id: outboxDoc._id,
                   opId: outboxDoc.opId,
                   machineId: outboxDoc.machineId,
                   entityType: 'tunnel',
@@ -2017,6 +2153,7 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
             );
             await outboxStore.updateOne(
               {
+                _id: outboxDoc._id,
                 opId: outboxDoc.opId,
                 machineId: outboxDoc.machineId,
                 entityType: 'tunnel',
@@ -2038,29 +2175,110 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
             // Best-effort error recording; completionAppliedAt remains null for recovery.
           }
         }
-      } else if (sideInfo.status === 'queued' && outboxDoc.status === 'queued') {
+      } else if (
+        isCommittableState &&
+        sideInfo.status === 'queued' &&
+        outboxDoc.status === 'queued' &&
+        !outboxDoc.dispatchToken &&
+        !outboxDoc.dispatchLeaseExpiresAt
+      ) {
+        // NEVER infer device failure or call markSideFailed from an ephemeral Kue missing/failed
+        // snapshot. Instead, for genuinely orphaned pre-dispatch 'queued' rows, use atomic outbox
+        // relay recovery CAS ('queued' -> 'pending_enqueue', guarded by dispatchToken: null) so
+        // an active dispatch claim or delayed successful receipt is never disrupted.
+        const outboxRecordId = normalizeOutboxRecordId(outboxDoc._id);
+        if (!outboxRecordId) continue;
         const activeJobId = outboxDoc.kueJobId || sideInfo.jobId;
-        if (!activeJobId) continue;
-        const summary = await readQueueJobSummary(activeJobId);
+        const summary = activeJobId
+          ? await readQueueJobSummary(activeJobId)
+          : { state: 'missing', error: null };
         if (summary.state === 'failed' || summary.state === 'missing') {
-          await markSideFailed({
-            tunnelId,
-            orgId,
-            operationId: op.operationId,
-            tunnelGeneration,
-            requireMissingOpGen: false,
-            jobId: activeJobId,
-            side,
-            status: summary.state === 'missing' ? 'removed' : 'failed',
-            errorMessage: summary.state === 'missing'
-              ? 'Job missing from device queue before completion'
-              : (summary.error || 'Job failed in device queue'),
+          const [newer, barrier, inFlight] = await Promise.all([
+            outboxStore.findOne({
+              entityType: 'tunnel',
+              entityId: tunnelId,
+              machineId: sideInfo.machineId,
+              revision: { $gt: op.revision }
+            }),
+            outboxStore.findOne({
+              entityType: 'tunnel',
+              entityId: tunnelId,
+              machineId: sideInfo.machineId,
+              status: 'ambiguous',
+              requiresSyncBarrier: true
+            }),
+            outboxStore.findOne({
+              entityType: 'tunnel',
+              entityId: tunnelId,
+              machineId: sideInfo.machineId,
+              status: 'dispatching',
+              opId: { $ne: outboxDoc.opId }
+            })
+          ]);
+          if (newer || barrier || inFlight) continue;
+
+          const recoveryFilter = {
+            _id: outboxDoc._id,
+            opId: outboxDoc.opId,
+            machineId: outboxDoc.machineId,
+            entityType: 'tunnel',
+            entityId: tunnelId,
             revision: op.revision,
-            action: op.action,
-            machineId: sideInfo.machineId,
-            fencedOutbox: true
-          });
-          changed = true;
+            status: 'queued',
+            kueJobId: outboxDoc.kueJobId,
+            dispatchToken: null,
+            dispatchLeaseExpiresAt: null
+          };
+          const recoveryUpdate = {
+            $set: {
+              status: 'pending_enqueue',
+              kueJobId: null,
+              relayToken: null,
+              relayLeaseExpiresAt: null,
+              nextEnqueueAt: null,
+              updatedAt: new Date()
+            }
+          };
+          let recovered = false;
+          try {
+            if (typeof outboxStore.findOneAndUpdate === 'function') {
+              const res = await outboxStore.findOneAndUpdate(
+                recoveryFilter,
+                recoveryUpdate,
+                { new: true }
+              );
+              recovered = Boolean(res);
+            } else if (typeof outboxStore.updateOne === 'function') {
+              const res = await outboxStore.updateOne(recoveryFilter, recoveryUpdate);
+              recovered = Boolean(
+                res && (res.modifiedCount > 0 || res.nModified > 0 || res.matchedCount > 0)
+              );
+            }
+          } catch (err) {
+            logger.warn('Failed to return orphaned queued outbox intent for relay recovery', {
+              params: {
+                tunnelId,
+                operationId: op.operationId,
+                revision: op.revision,
+                side,
+                error: sanitizeCallbackErrorMessage(err && err.message ? err.message : err)
+              }
+            });
+          }
+          if (recovered) {
+            logger.info(
+              'Returned orphaned queued tunnel outbox intent to pending_enqueue for relay recovery',
+              {
+                params: {
+                  tunnelId,
+                  operationId: op.operationId,
+                  revision: op.revision,
+                  side,
+                  priorQueueState: summary.state
+                }
+              }
+            );
+          }
         }
       }
     }

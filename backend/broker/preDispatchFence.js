@@ -5,6 +5,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const DeviceDispatchOutbox = require('../models/deviceDispatchOutbox');
 const {
   CLAIMABLE_STATUSES,
@@ -38,6 +39,21 @@ const PEM_BLOCK_PATTERN =
   /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----|-----BEGIN [A-Z0-9 ]+-----/gi;
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const HEX_SECRET_PATTERN = /[0-9a-f]{32,}/gi;
+const OUTBOX_RECORD_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
+
+function normalizeOutboxRecordId (value) {
+  if (value === null || value === undefined) return null;
+  if (value instanceof mongoose.Types.ObjectId) {
+    return value.toString();
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (OUTBOX_RECORD_ID_PATTERN.test(trimmed) && mongoose.Types.ObjectId.isValid(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+  }
+  return null;
+}
 
 function sanitizeErrorMessage (message) {
   if (message === null || message === undefined) return '';
@@ -583,7 +599,6 @@ async function notifyCompletionOutcome ({
   record,
   fence,
   dispatchToken = null,
-  outboxVerified = false,
   jobId = null,
   outcome,
   errorMessage = '',
@@ -815,7 +830,7 @@ async function notifyCompletionOutcome ({
     };
   }
 
-  const claimedRecord = claim.record || record;
+  const claimedRecord = claim.record;
   const { completionClaimToken } = claim;
   const attemptCount =
     claimedRecord &&
@@ -823,6 +838,73 @@ async function notifyCompletionOutcome ({
     claimedRecord.completionAttempts >= 1
       ? claimedRecord.completionAttempts
       : 1;
+
+  const claimedOutboxId = normalizeOutboxRecordId(claimedRecord && claimedRecord._id);
+  const inputOutboxId = record ? normalizeOutboxRecordId(record._id) : claimedOutboxId;
+  let preInvokeRejectReason = null;
+  if (!claimedRecord || typeof claimedRecord !== 'object' || !claimedOutboxId) {
+    preInvokeRejectReason = 'missing_or_invalid_outbox_record_id';
+  } else if (record && (!inputOutboxId || inputOutboxId !== claimedOutboxId)) {
+    preInvokeRejectReason = !inputOutboxId
+      ? 'missing_or_invalid_outbox_record_id'
+      : 'outbox_record_id_mismatch';
+  } else if (
+    !TERMINAL_COMPLETION_STATUSES.includes(claimedRecord.status) ||
+    claimedRecord.status !== outcome ||
+    claimedRecord.opId !== fence.opId ||
+    claimedRecord.machineId !== fence.machineId ||
+    claimedRecord.entityType !== fence.entityType ||
+    String(claimedRecord.entityId) !== String(fence.entityId) ||
+    claimedRecord.revision !== fence.revision ||
+    (claimedRecord.side || 'single') !== (fence.side || 'single') ||
+    claimedRecord.action !== fence.action ||
+    claimedRecord.completionClaimToken !== completionClaimToken
+  ) {
+    preInvokeRejectReason = 'authoritative_outbox_verification_failed';
+  }
+
+  if (preInvokeRejectReason) {
+    const finishNow = useExplicitNow ? now : new Date();
+    const attemptState = await recordUnappliedCompletionAttempt({
+      outboxStore,
+      fence,
+      outcome,
+      completionClaimToken,
+      attemptCount,
+      retryable: false,
+      errorMessage: preInvokeRejectReason,
+      now: finishNow,
+      completionRetryBaseMs: effectiveBaseMs,
+      completionRetryMaxMs: effectiveMaxMs,
+      maxCompletionAttempts: effectiveMaxAttempts
+    });
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(
+        'Broker rejected completion projection before handler due to outbox verification failure',
+        {
+          params: {
+            jobId: jobId != null ? String(jobId) : null,
+            opId: fence.opId,
+            revision: fence.revision,
+            entityType: fence.entityType,
+            entityId: fence.entityId,
+            side: fence.side,
+            outcome,
+            reason: preInvokeRejectReason
+          }
+        }
+      );
+    }
+    return {
+      invoked: false,
+      applied: false,
+      status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+      retryable: false,
+      escalated: attemptState.escalated,
+      nextCompletionRetryAt: attemptState.nextRetryAt,
+      reason: preInvokeRejectReason
+    };
+  }
 
   const safeErrorMessage = sanitizeErrorMessage(errorMessage);
   try {
@@ -832,7 +914,6 @@ async function notifyCompletionOutcome ({
       record: claimedRecord,
       dispatchToken,
       completionClaimToken,
-      outboxVerified: outboxVerified === true,
       jobId: jobId != null ? String(jobId) : null,
       errorMessage: safeErrorMessage,
       requiresSyncBarrier: Boolean(requiresSyncBarrier)
@@ -897,6 +978,7 @@ async function notifyCompletionOutcome ({
       try {
         await outboxStore.updateOne(
           {
+            _id: claimedRecord._id,
             opId: fence.opId,
             machineId: fence.machineId,
             entityType: fence.entityType,
@@ -1264,7 +1346,6 @@ async function processDueCompletionRetries ({
       record: doc,
       fence,
       dispatchToken: null,
-      outboxVerified: true,
       jobId: doc.kueJobId || null,
       outcome: doc.status,
       errorMessage: doc.lastError || '',
@@ -1327,7 +1408,6 @@ async function projectLostLeaseIfAmbiguous ({
         record: current,
         fence,
         dispatchToken: null,
-        outboxVerified: true,
         jobId,
         outcome: 'ambiguous',
         errorMessage: current.lastError || fallbackError,
@@ -1787,7 +1867,6 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
           record: claim.existingRecord,
           fence,
           dispatchToken: null,
-          outboxVerified: true,
           jobId: job.id,
           outcome: claim.existingRecord.status,
           errorMessage: claim.existingRecord.lastError || '',
@@ -2320,6 +2399,7 @@ module.exports = {
   processDueCompletionRetries,
   configureRuntime,
   resetRuntime,
+  getOutboxStore,
   isFencedJob,
   isPreDispatchFenceEnabled,
   verifyPreSendFence,

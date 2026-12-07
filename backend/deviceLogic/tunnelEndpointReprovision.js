@@ -92,6 +92,41 @@ const SIDE_FAILURE_STATUSES = [
   'enqueue_uncertain'
 ];
 
+const COMPLETION_PROJECTION_STATUSES = Object.freeze({
+  APPLIED: 'applied',
+  ALREADY_CONVERGED: 'already-converged',
+  REJECTED: 'rejected'
+});
+
+function buildCompletionResult (status, {
+  reason = null,
+  retryable = status === COMPLETION_PROJECTION_STATUSES.REJECTED,
+  tunnel = null
+} = {}) {
+  const isApplied = status === COMPLETION_PROJECTION_STATUSES.APPLIED;
+  const isAlreadyConverged = status === COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED;
+  return {
+    status,
+    applied: isApplied || isAlreadyConverged,
+    alreadyConverged: isAlreadyConverged,
+    rejected: status === COMPLETION_PROJECTION_STATUSES.REJECTED,
+    retryable: Boolean(retryable),
+    reason,
+    tunnel
+  };
+}
+
+function isProvenCompletionProjection (result) {
+  return Boolean(
+    result &&
+    typeof result === 'object' &&
+    (
+      result.status === COMPLETION_PROJECTION_STATUSES.APPLIED ||
+      result.status === COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED
+    )
+  );
+}
+
 const PREPARING_LEASE_MS = 60000;
 const LEASE_RENEW_INTERVAL_MS = 15000;
 
@@ -532,6 +567,9 @@ async function tryCommitOperation (
   expectedState,
   { expectedRevision = null } = {}
 ) {
+  if (expectedState !== 'queued' && expectedState !== 'rollback_queued') {
+    return tunnelDoc;
+  }
   const op = tunnelDoc?.endpointReprovision;
   if (!tunnelDoc || tunnelDoc.isActive !== true ||
       !op || op.operationId !== operationId || op.state !== expectedState) {
@@ -705,10 +743,13 @@ async function markSideFailed ({
 
   const curState = updated.endpointReprovision.state;
   let nextState = curState;
+  let allowedFailFromStates = null;
   if (curState === 'queued' || curState === 'preparing') {
     nextState = 'failed';
+    allowedFailFromStates = ['preparing', 'queued'];
   } else if (curState === 'rollback_queued' || curState === 'rollback_preparing') {
     nextState = 'rollback_failed';
+    allowedFailFromStates = ['rollback_preparing', 'rollback_queued'];
   }
 
   if (nextState !== curState) {
@@ -717,7 +758,7 @@ async function markSideFailed ({
       org: orgId,
       isActive: true,
       'endpointReprovision.operationId': operationId,
-      'endpointReprovision.state': curState
+      'endpointReprovision.state': { $in: allowedFailFromStates }
     }, tunnelGeneration);
     if (fencedOutbox) {
       failStateFilter = withDispatchRevisionMatch({
@@ -883,10 +924,125 @@ const complete = async (jobId, data) => {
   }
 };
 
+function inspectTunnelConvergenceForOutcome (doc, {
+  operationId,
+  tunnelGeneration,
+  revision,
+  action,
+  side,
+  machineId,
+  outcome
+}) {
+  if (!doc) {
+    return { converged: false, reason: 'tunnel_not_found' };
+  }
+  if (doc.isActive !== true || !doc.endpointReprovision) {
+    return { converged: false, reason: 'tunnel_inactive_or_missing_operation' };
+  }
+  const op = doc.endpointReprovision;
+  if (op.operationId !== operationId) {
+    return { converged: false, reason: 'tunnel_operation_mismatch' };
+  }
+  if (getTunnelGeneration(doc) !== tunnelGeneration || getOpGeneration(op) !== tunnelGeneration) {
+    return { converged: false, reason: 'tunnel_generation_mismatch' };
+  }
+  if (getTunnelDispatchRevision(doc) !== revision || op.revision !== revision) {
+    return { converged: false, reason: 'tunnel_revision_mismatch' };
+  }
+  if (op.action !== action) {
+    return { converged: false, reason: 'tunnel_action_mismatch' };
+  }
+  const sideInfo = op[side];
+  if (!sideInfo || sideInfo.machineId !== machineId) {
+    return { converged: false, reason: 'tunnel_side_machine_mismatch' };
+  }
+
+  if (outcome === 'completed') {
+    const expectedTerminalState = action === 'rollback' ? 'rolled_back' : 'completed';
+    const isRollback = action === 'rollback';
+    if (sideInfo.status === 'completed') {
+      if (op.state === expectedTerminalState || RECOVERABLE_FAILED_STATES.has(op.state)) {
+        return { converged: true, reason: 'tunnel_already_converged' };
+      }
+      if (IN_FLIGHT_STATES.has(op.state)) {
+        const bothSatisfied =
+          isSideSatisfied(op.deviceA, isRollback) && isSideSatisfied(op.deviceB, isRollback);
+        if ((op.state === 'queued' || op.state === 'rollback_queued') && bothSatisfied) {
+          return { converged: false, reason: 'tunnel_commit_pending' };
+        }
+        return { converged: true, reason: 'tunnel_already_converged' };
+      }
+    }
+    if (sideInfo.status === 'queued') {
+      return { converged: false, reason: 'tunnel_side_still_queued' };
+    }
+    if (SIDE_FAILURE_STATUSES.includes(sideInfo.status)) {
+      return { converged: false, reason: 'tunnel_side_already_failed' };
+    }
+    return { converged: false, reason: 'tunnel_cas_miss' };
+  }
+
+  if (SIDE_FAILURE_STATUSES.includes(sideInfo.status) && RECOVERABLE_FAILED_STATES.has(op.state)) {
+    return { converged: true, reason: 'tunnel_already_converged' };
+  }
+  if (TERMINAL_STATES.has(op.state)) {
+    return { converged: false, reason: 'tunnel_already_terminal' };
+  }
+  if (sideInfo.status === 'completed') {
+    return { converged: false, reason: 'tunnel_side_already_completed' };
+  }
+  if (sideInfo.status === 'queued') {
+    return { converged: false, reason: 'tunnel_side_still_queued' };
+  }
+  if (IN_FLIGHT_STATES.has(op.state)) {
+    return { converged: false, reason: 'tunnel_state_still_in_flight' };
+  }
+  return { converged: false, reason: 'tunnel_cas_miss' };
+}
+
+async function verifyTunnelConvergenceAfterCasMiss ({
+  tunnelId,
+  orgId,
+  operationId,
+  tunnelGeneration,
+  revision,
+  action,
+  side,
+  machineId,
+  outcome
+}) {
+  const existing = await Tunnels.findOne({
+    _id: new mongoose.Types.ObjectId(tunnelId),
+    org: orgId
+  });
+  const check = inspectTunnelConvergenceForOutcome(existing, {
+    operationId,
+    tunnelGeneration,
+    revision,
+    action,
+    side,
+    machineId,
+    outcome
+  });
+  if (check.converged) {
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED, {
+      reason: check.reason,
+      retryable: false,
+      tunnel: existing
+    });
+  }
+  return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+    reason: check.reason,
+    retryable: true,
+    tunnel: null
+  });
+}
+
 /**
  * Idempotent, token/revision/generation-scoped broker completion integration for
  * fenced tunnel outbox outcomes (`completed`, `failed`, `ambiguous`).
- * Never persists secrets, never writes to Redis/Kue, and ignores non-reprovision actions.
+ * Returns an explicit `{ status: 'applied' | 'already-converged' | 'rejected', ... }` contract.
+ * Never persists secrets, never writes to Redis/Kue, and rejects non-reprovision actions.
  */
 async function handleFencedDispatchOutcome ({
   outcome,
@@ -899,16 +1055,28 @@ async function handleFencedDispatchOutcome ({
   requiresSyncBarrier = false
 } = {}) {
   if (!fence || typeof fence !== 'object' || !record || typeof record !== 'object') {
-    return null;
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'invalid_arguments',
+      retryable: false
+    });
   }
   if (fence.entityType !== 'tunnel' || record.entityType !== 'tunnel') {
-    return null;
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'unsupported_entity_type',
+      retryable: false
+    });
   }
   if (!['reprovision', 'rollback'].includes(fence.action)) {
-    return { handled: false, reason: 'non_reprovision_action' };
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'non_reprovision_action',
+      retryable: true
+    });
   }
   if (!['completed', 'failed', 'ambiguous'].includes(outcome)) {
-    return null;
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'unsupported_outcome',
+      retryable: false
+    });
   }
 
   const hasAuthoritativeProof =
@@ -926,7 +1094,10 @@ async function handleFencedDispatchOutcome ({
         }
       }
     );
-    return null;
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'missing_authoritative_proof',
+      retryable: true
+    });
   }
 
   if (
@@ -944,7 +1115,10 @@ async function handleFencedDispatchOutcome ({
         side: fence.side
       }
     });
-    return null;
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'record_fence_mismatch',
+      retryable: true
+    });
   }
 
   const tunnelId = String(fence.entityId);
@@ -973,11 +1147,26 @@ async function handleFencedDispatchOutcome ({
         }
       }
     );
-    return null;
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.REJECTED, {
+      reason: 'invalid_scope_identity',
+      retryable: true
+    });
   }
 
+  const scope = {
+    tunnelId,
+    orgId,
+    operationId: fence.opId,
+    tunnelGeneration,
+    revision: fence.revision,
+    action: fence.action,
+    side: fence.side,
+    machineId: fence.machineId,
+    outcome
+  };
+
   if (outcome === 'completed') {
-    return complete(jobId, {
+    const completedDoc = await complete(jobId, {
       tunnelId,
       org: orgId,
       operationId: fence.opId,
@@ -990,6 +1179,24 @@ async function handleFencedDispatchOutcome ({
       outboxVerified: outboxVerified === true,
       fencedOutbox: true,
       throwOnError: true
+    });
+    if (!completedDoc || !completedDoc.endpointReprovision) {
+      return verifyTunnelConvergenceAfterCasMiss(scope);
+    }
+    const postState = completedDoc.endpointReprovision.state;
+    if (postState === 'queued' || postState === 'rollback_queued') {
+      const isRollback = postState === 'rollback_queued';
+      if (
+        isSideSatisfied(completedDoc.endpointReprovision.deviceA, isRollback) &&
+        isSideSatisfied(completedDoc.endpointReprovision.deviceB, isRollback)
+      ) {
+        return verifyTunnelConvergenceAfterCasMiss(scope);
+      }
+    }
+    return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.APPLIED, {
+      reason: null,
+      retryable: false,
+      tunnel: completedDoc
     });
   }
 
@@ -1009,7 +1216,7 @@ async function handleFencedDispatchOutcome ({
     resolvedError = sanitized || 'Fenced device reprovision job failed';
   }
 
-  return markSideFailed({
+  const failedDoc = await markSideFailed({
     tunnelId,
     orgId,
     operationId: fence.opId,
@@ -1023,6 +1230,17 @@ async function handleFencedDispatchOutcome ({
     action: fence.action,
     machineId: fence.machineId,
     fencedOutbox: true
+  });
+  if (!failedDoc || !failedDoc.endpointReprovision) {
+    return verifyTunnelConvergenceAfterCasMiss(scope);
+  }
+  if (IN_FLIGHT_STATES.has(failedDoc.endpointReprovision.state)) {
+    return verifyTunnelConvergenceAfterCasMiss(scope);
+  }
+  return buildCompletionResult(COMPLETION_PROJECTION_STATUSES.APPLIED, {
+    reason: null,
+    retryable: false,
+    tunnel: failedDoc
   });
 }
 
@@ -1197,7 +1415,9 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
     return tunnel;
   }
 
-  if (!['queued', 'rollback_queued'].includes(op.state)) {
+  const isCommittableState = op.state === 'queued' || op.state === 'rollback_queued';
+  const isFailedReconcilableState = RECOVERABLE_FAILED_STATES.has(op.state);
+  if (!isCommittableState && !isFailedReconcilableState) {
     return tunnel;
   }
 
@@ -1207,7 +1427,7 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
     const outboxStore = getOutboxStore();
     for (const side of ['deviceA', 'deviceB']) {
       const sideInfo = op[side];
-      if (!sideInfo || sideInfo.status !== 'queued' || !sideInfo.machineId) continue;
+      if (!sideInfo || !sideInfo.machineId) continue;
 
       const outboxDoc = await outboxStore.findOne({
         opId: op.operationId,
@@ -1220,8 +1440,53 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
         continue;
       }
 
+      if (sideInfo.status !== 'queued') {
+        if (
+          !outboxDoc.completionAppliedAt &&
+          ['completed', 'failed', 'ambiguous'].includes(outboxDoc.status) &&
+          typeof outboxStore.updateOne === 'function'
+        ) {
+          const convergence = inspectTunnelConvergenceForOutcome(tunnel, {
+            operationId: op.operationId,
+            tunnelGeneration,
+            revision: op.revision,
+            action: op.action,
+            side,
+            machineId: sideInfo.machineId,
+            outcome: outboxDoc.status
+          });
+          if (convergence.converged) {
+            try {
+              const appliedAt = new Date();
+              await outboxStore.updateOne(
+                {
+                  opId: outboxDoc.opId,
+                  machineId: outboxDoc.machineId,
+                  entityType: 'tunnel',
+                  entityId: tunnelId,
+                  revision: outboxDoc.revision,
+                  status: outboxDoc.status,
+                  completionAppliedAt: null
+                },
+                {
+                  $set: {
+                    completionAppliedAt: appliedAt,
+                    completionLastError: '',
+                    nextCompletionRetryAt: null,
+                    updatedAt: appliedAt
+                  }
+                }
+              );
+            } catch {
+              // Best-effort completion marker; Tunnel state is already converged.
+            }
+          }
+        }
+        continue;
+      }
+
       if (['completed', 'failed', 'ambiguous'].includes(outboxDoc.status)) {
-        const applied = await handleFencedDispatchOutcome({
+        const outcomeResult = await handleFencedDispatchOutcome({
           outcome: outboxDoc.status,
           fence: {
             version: 1,
@@ -1239,9 +1504,41 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
           errorMessage: outboxDoc.lastError || '',
           requiresSyncBarrier: outboxDoc.requiresSyncBarrier === true
         });
-        if (applied && !outboxDoc.completionAppliedAt &&
-            typeof outboxStore.updateOne === 'function') {
+        if (isProvenCompletionProjection(outcomeResult)) {
+          if (!outboxDoc.completionAppliedAt && typeof outboxStore.updateOne === 'function') {
+            try {
+              const appliedAt = new Date();
+              await outboxStore.updateOne(
+                {
+                  opId: outboxDoc.opId,
+                  machineId: outboxDoc.machineId,
+                  entityType: 'tunnel',
+                  entityId: tunnelId,
+                  revision: outboxDoc.revision,
+                  status: outboxDoc.status,
+                  completionAppliedAt: null
+                },
+                {
+                  $set: {
+                    completionAppliedAt: appliedAt,
+                    completionLastError: '',
+                    nextCompletionRetryAt: null,
+                    updatedAt: appliedAt
+                  }
+                }
+              );
+            } catch {
+              // Best-effort completion marker; Tunnel state is already converged.
+            }
+          }
+          if (outcomeResult.status === COMPLETION_PROJECTION_STATUSES.APPLIED) {
+            changed = true;
+          }
+        } else if (!outboxDoc.completionAppliedAt && typeof outboxStore.updateOne === 'function') {
           try {
+            const safeReason = sanitizeCallbackErrorMessage(
+              (outcomeResult && outcomeResult.reason) || 'Reconcile completion rejected'
+            );
             await outboxStore.updateOne(
               {
                 opId: outboxDoc.opId,
@@ -1254,17 +1551,15 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
               },
               {
                 $set: {
-                  completionAppliedAt: new Date(),
-                  completionLastError: '',
+                  completionLastError: safeReason,
                   updatedAt: new Date()
                 }
               }
             );
           } catch {
-            // Best-effort completion marker; Tunnel state is already converged.
+            // Best-effort error recording; completionAppliedAt remains null for recovery.
           }
         }
-        changed = true;
       } else if (outboxDoc.status === 'queued') {
         const activeJobId = outboxDoc.kueJobId || sideInfo.jobId;
         if (!activeJobId) continue;
@@ -1336,12 +1631,14 @@ async function reconcileOperationFromQueue (tunnel, orgList) {
   }
 
   if (!changed) {
-    const isRollback = op.state === 'rollback_queued';
-    if (isSideSatisfied(op.deviceA, isRollback) && isSideSatisfied(op.deviceB, isRollback)) {
-      const committed = await tryCommitOperation(tunnel, op.operationId, op.state);
-      if (committed && committed.endpointReprovision?.state !== op.state) {
-        const reloaded = await loadPopulatedTunnel(tunnelId, orgList);
-        return reloaded || tunnel;
+    if (isCommittableState) {
+      const isRollback = op.state === 'rollback_queued';
+      if (isSideSatisfied(op.deviceA, isRollback) && isSideSatisfied(op.deviceB, isRollback)) {
+        const committed = await tryCommitOperation(tunnel, op.operationId, op.state);
+        if (committed && committed.endpointReprovision?.state !== op.state) {
+          const reloaded = await loadPopulatedTunnel(tunnelId, orgList);
+          return reloaded || tunnel;
+        }
       }
     }
     return tunnel;

@@ -443,6 +443,8 @@ function createInMemoryOutboxStore () {
         syncBarrierClearedAt: null,
         completionAppliedAt: null,
         completionLastError: '',
+        completionAttempts: 0,
+        nextCompletionRetryAt: null,
         lastError: '',
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -977,7 +979,7 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       action: 'reprovision'
     };
 
-    // 1. Missing dispatchToken and outboxVerified !== true -> rejected
+    // 1. Missing dispatchToken and outboxVerified !== true -> explicit rejected contract
     const noTokenRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
       outcome: 'completed',
       fence: baseFence,
@@ -985,10 +987,16 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       dispatchToken: null,
       jobId: startRes.body.ids[0]
     });
-    expect(noTokenRes).toBeNull();
+    expect(noTokenRes).toMatchObject({
+      status: 'rejected',
+      applied: false,
+      alreadyConverged: false,
+      rejected: true,
+      reason: 'missing_authoritative_proof'
+    });
     expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
 
-    // 2. Wrong revision -> rejected
+    // 2. Wrong revision -> explicit rejected contract
     const wrongRevRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
       outcome: 'completed',
       fence: { ...baseFence, revision: outA.revision + 1 },
@@ -996,10 +1004,15 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       dispatchToken: 'tok-valid-1',
       jobId: startRes.body.ids[0]
     });
-    expect(wrongRevRes).toBeNull();
+    expect(wrongRevRes).toMatchObject({
+      status: 'rejected',
+      applied: false,
+      alreadyConverged: false,
+      rejected: true
+    });
     expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
 
-    // 3. Wrong lifecycleGeneration -> rejected
+    // 3. Wrong lifecycleGeneration -> explicit rejected contract
     const wrongGenRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
       outcome: 'completed',
       fence: baseFence,
@@ -1007,10 +1020,15 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       dispatchToken: 'tok-valid-1',
       jobId: startRes.body.ids[0]
     });
-    expect(wrongGenRes).toBeNull();
+    expect(wrongGenRes).toMatchObject({
+      status: 'rejected',
+      applied: false,
+      alreadyConverged: false,
+      rejected: true
+    });
     expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
 
-    // 4. Missing lifecycleGeneration -> rejected fail-closed
+    // 4. Missing lifecycleGeneration -> explicit rejected contract fail-closed
     const missingGenRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
       outcome: 'completed',
       fence: baseFence,
@@ -1018,7 +1036,13 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
       dispatchToken: 'tok-valid-1',
       jobId: startRes.body.ids[0]
     });
-    expect(missingGenRes).toBeNull();
+    expect(missingGenRes).toMatchObject({
+      status: 'rejected',
+      applied: false,
+      alreadyConverged: false,
+      rejected: true,
+      reason: 'invalid_scope_identity'
+    });
     expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
     expect(tunnelDoc.pendingTunnelModification).toBe(true);
   });
@@ -1344,4 +1368,389 @@ describe('Fenced broker completion integration with tunnelEndpointReprovision', 
     expect(tunnelDoc.advancedOptions.usePrivateEndpoints).toBe(true);
     expect(outboxStore._docs).toHaveLength(0);
   });
+
+  // --- Finding A RED->GREEN tests: explicit applied/already-converged/rejected contract &
+  //     no premature completionAppliedAt on CAS miss or no-op, with bounded/safe retry ---
+
+  test(
+    'Finding A: tunnel CAS miss leaves completionAppliedAt null while queued and stays retryable',
+    async () => {
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+      const [jobAId, jobBId] = startRes.body.ids;
+      const jobA = createdJobsById.get(jobAId);
+      const jobB = createdJobsById.get(jobBId);
+
+      // Force Tunnels.findOneAndUpdate to return null (CAS miss without throw) on side A completion
+      const origImpl = Tunnels.findOneAndUpdate.getMockImplementation();
+      let missCas = true;
+      Tunnels.findOneAndUpdate.mockImplementation((filter, update, opts) => {
+        if (
+          missCas &&
+          update &&
+          update.$set &&
+          update.$set['endpointReprovision.deviceA.status'] === 'completed'
+        ) {
+          return makeChainableQuery(() => null);
+        }
+        return origImpl(filter, update, opts);
+      });
+
+      // Job A completes on device and wins Outbox CAS, but Tunnel CAS misses while still queued
+      const resA = await runWorkerJob(jobA);
+      expect(resA.state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+      const outAAfterMiss = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outAAfterMiss.status).toBe('completed');
+      // MUST NOT mark completionAppliedAt when tunnel projection was rejected/not proven!
+      expect(outAAfterMiss.completionAppliedAt).toBeNull();
+      expect(outAAfterMiss.completionAttempts).toBe(1);
+      expect(outAAfterMiss.completionLastError).toBeTruthy();
+      expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('queued');
+      expect(tunnelDoc.pendingTunnelModification).toBe(true);
+
+      // Bounded/safe retry without spin: if mismatch persists on retry #2, backoff activates so
+      // an immediate burst duplicate #3 does NOT spin Tunnels DB calls!
+      preDispatchFence.configureRuntime({
+        outboxStore,
+        completionRetryBaseMs: 60000,
+        completionRetryMaxMs: 120000,
+        maxCompletionAttempts: 4
+      });
+      const findAndUpdateCallsBeforeRetry2 = Tunnels.findOneAndUpdate.mock.calls.length;
+      const dupMiss1 = makeKueJob(MACHINE_A, jobA.data);
+      expect((await runWorkerJob(dupMiss1)).state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+      const outAAfterMiss2 = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outAAfterMiss2.completionAppliedAt).toBeNull();
+      expect(outAAfterMiss2.completionAttempts).toBe(2);
+      expect(outAAfterMiss2.nextCompletionRetryAt).toBeTruthy();
+      const callsAfterRetry2 = Tunnels.findOneAndUpdate.mock.calls.length;
+      expect(callsAfterRetry2).toBeGreaterThan(findAndUpdateCallsBeforeRetry2);
+
+      // Immediate burst duplicate during backoff window -> throttled (no DB spin, zero sends)
+      const dupBurst = makeKueJob(MACHINE_A, jobA.data);
+      expect((await runWorkerJob(dupBurst)).state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+      expect(Tunnels.findOneAndUpdate.mock.calls.length).toBe(callsAfterRetry2);
+      const outAAfterBurst = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outAAfterBurst.completionAppliedAt).toBeNull();
+      expect(outAAfterBurst.completionAttempts).toBe(2);
+
+      // Once mismatch clears and backoff window elapses, retry projects cleanly and sets applied!
+      missCas = false;
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_A },
+        { $set: { nextCompletionRetryAt: new Date(Date.now() - 1000) } }
+      );
+      const dupRecover = makeKueJob(MACHINE_A, jobA.data);
+      expect((await runWorkerJob(dupRecover)).state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+      expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('completed');
+      const outAApplied = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outAApplied.completionAppliedAt).toBeTruthy();
+      expect(outAApplied.completionLastError).toBe('');
+      expect(outAApplied.nextCompletionRetryAt).toBeNull();
+
+      // Side B completes -> full convergence!
+      expect((await runWorkerJob(jobB)).state).toBe('complete');
+      expect(tunnelDoc.endpointReprovision.state).toBe('completed');
+      expect(tunnelDoc.pendingTunnelModification).toBe(false);
+      expect(tunnelDoc.advancedOptions.usePrivateEndpoints).toBe(true);
+    });
+
+  test(
+    'Finding A: already-converged marks applied on duplicate; no-op never marks applied/caps retry',
+    async () => {
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+      const [jobAId, jobBId] = startRes.body.ids;
+      const jobA = createdJobsById.get(jobAId);
+      const jobB = createdJobsById.get(jobBId);
+
+      // Both sides complete and commit the tunnel
+      expect((await runWorkerJob(jobA)).state).toBe('complete');
+      expect((await runWorkerJob(jobB)).state).toBe('complete');
+      expect(tunnelDoc.endpointReprovision.state).toBe('completed');
+
+      // Simulate crash right after Tunnel committed and BEFORE outbox B set completionAppliedAt
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_B },
+        { $set: { completionAppliedAt: null, completionAttempts: 0, nextCompletionRetryAt: null } }
+      );
+
+      // Direct contract check: handleFencedDispatchOutcome proves already-converged!
+      const outB = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+      const convergedRes = await tunnelEndpointReprovision.handleFencedDispatchOutcome({
+        outcome: 'completed',
+        fence: jobB.data.message.fence,
+        record: outB,
+        outboxVerified: true,
+        jobId: jobBId
+      });
+      expect(convergedRes).toMatchObject({
+        status: 'already-converged',
+        applied: true,
+        alreadyConverged: true,
+        rejected: false
+      });
+
+      // Duplicate Kue delivery for B marks completionAppliedAt with ZERO socket sends
+      const dupB = makeKueJob(MACHINE_B, jobB.data);
+      expect((await runWorkerJob(dupB)).state).toBe('complete');
+      expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
+      const outBRecovered = await outboxStore.findOne({ opId, machineId: MACHINE_B });
+      expect(outBRecovered.completionAppliedAt).toBeTruthy();
+
+      // Custom no-op handler returning null: MUST NOT mark applied & caps at maxCompletionAttempts
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_A },
+        { $set: { completionAppliedAt: null, completionAttempts: 0, nextCompletionRetryAt: null } }
+      );
+      const noopHandler = jest.fn(async () => null);
+      preDispatchFence.configureRuntime({
+        outboxStore,
+        completionHandlers: { tunnel: noopHandler },
+        completionRetryBaseMs: 0,
+        completionRetryMaxMs: 0,
+        maxCompletionAttempts: 3
+      });
+
+      for (let i = 0; i < 6; i++) {
+        const dup = makeKueJob(MACHINE_A, jobA.data);
+        expect((await runWorkerJob(dup)).state).toBe('complete');
+      }
+      // Strictly capped at maxCompletionAttempts (3), no infinite spin, and never marked applied!
+      expect(noopHandler).toHaveBeenCalledTimes(3);
+      const outANoop = await outboxStore.findOne({ opId, machineId: MACHINE_A });
+      expect(outANoop.completionAppliedAt).toBeNull();
+      expect(outANoop.completionAttempts).toBe(3);
+      expect(outANoop.completionLastError).toMatch(/noop|rejected|not prove/i);
+    });
+
+  // --- Finding B RED->GREEN tests: reconcile outstanding sides in failed / rollback_failed states,
+  //     out-of-order & crash-recovery, NEVER commit failed operation ---
+
+  test(
+    'Finding B: reconcile projects outstanding completed side B after side A failed without commit',
+    async () => {
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+      const [jobAId] = startRes.body.ids;
+      const jobA = createdJobsById.get(jobAId);
+
+      // Side A fails post-send (ambiguous) -> Tunnel transitions to state: 'failed'
+      const timeoutErr = new Error('Send Timeout');
+      timeoutErr.type = 'timeout';
+      mockDeviceSendMessage.mockRejectedValueOnce(timeoutErr);
+      expect((await runWorkerJob(jobA)).state).toBe('failed');
+      expect(tunnelDoc.endpointReprovision.state).toBe('failed');
+      expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('failed');
+      expect(tunnelDoc.endpointReprovision.deviceB.status).toBe('queued');
+
+      // Out-of-order + crash recovery: Side B completes in outbox before broker crash (unprojected)
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_B },
+        { $set: { status: 'completed', completedAt: new Date(), completionAppliedAt: null } }
+      );
+      mockFakeRedisJobs.clear();
+
+      // Reconcile while Tunnel state is already 'failed'
+      const reconciled = await tunnelEndpointReprovision.reconcileOperationFromQueue(
+        populateTunnelDoc(tunnelDoc),
+        [orgId.toString()]
+      );
+
+      // Side B MUST be projected to 'completed' and its outbox marked applied,
+      // while operation MUST stay 'failed' and NEVER commit!
+      expect(reconciled.endpointReprovision.deviceA.status).toBe('failed');
+      expect(reconciled.endpointReprovision.deviceB.status).toBe('completed');
+      expect(reconciled.endpointReprovision.state).toBe('failed');
+      expect(reconciled.pendingTunnelModification).toBe(true);
+      expect(reconciled.advancedOptions.usePrivateEndpoints).toBe(false);
+      expect((await outboxStore.findOne({ opId, machineId: MACHINE_B })).completionAppliedAt)
+        .toBeTruthy();
+    });
+
+  test(
+    'Finding B: reconcile projects outstanding side B in rollback_failed without committing',
+    async () => {
+      // Set up a failed reprovision at rev 1, then start fenced rollback at rev 2
+      tunnelDoc.dispatchRevision = 1;
+      tunnelDoc.pendingTunnelModification = true;
+      tunnelDoc.endpointReprovision = {
+        operationId: 'op-prior-failed-b',
+        tunnelGeneration: 2,
+        revision: 1,
+        action: 'reprovision',
+        state: 'failed',
+        previousUsePrivateEndpoints: false,
+        targetUsePrivateEndpoints: true,
+        deviceA: { machineId: MACHINE_A, jobId: '99', status: 'completed', error: '' },
+        deviceB: { machineId: MACHINE_B, jobId: '100', status: 'failed', error: 'prior fail' }
+      };
+
+      const rbRes = await tunnelEndpointReprovision.startRollback({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+      expect(rbRes.code).toBe(202);
+      const rbOpId = rbRes.body.operationId;
+      const [rbJobAId] = rbRes.body.ids;
+
+      // Rollback side A fails -> state becomes 'rollback_failed', side B still 'queued' in Tunnels
+      const timeoutErr = new Error('Send Timeout');
+      timeoutErr.type = 'timeout';
+      mockDeviceSendMessage.mockRejectedValueOnce(timeoutErr);
+      expect((await runWorkerJob(createdJobsById.get(rbJobAId))).state).toBe('failed');
+      expect(tunnelDoc.endpointReprovision.state).toBe('rollback_failed');
+      expect(tunnelDoc.endpointReprovision.deviceA.status).toBe('failed');
+      expect(tunnelDoc.endpointReprovision.deviceB.status).toBe('queued');
+
+      // Rollback side B reaches terminal 'completed' in outbox before broker crash (unprojected)
+      await outboxStore.updateOne(
+        { opId: rbOpId, machineId: MACHINE_B },
+        { $set: { status: 'completed', completedAt: new Date(), completionAppliedAt: null } }
+      );
+      mockFakeRedisJobs.clear();
+
+      const reconciledRb = await tunnelEndpointReprovision.reconcileOperationFromQueue(
+        populateTunnelDoc(tunnelDoc),
+        [orgId.toString()]
+      );
+
+      expect(reconciledRb.endpointReprovision.deviceA.status).toBe('failed');
+      expect(reconciledRb.endpointReprovision.deviceB.status).toBe('completed');
+      expect(reconciledRb.endpointReprovision.state).toBe('rollback_failed');
+      expect(reconciledRb.pendingTunnelModification).toBe(true);
+      const outRbB = await outboxStore.findOne({ opId: rbOpId, machineId: MACHINE_B });
+      expect(outRbB.completionAppliedAt).toBeTruthy();
+
+      // Clear rev 2 sync barrier on MACHINE_A so rev 3 rollback can dispatch and fail on A,
+      // then verify when second side ALSO ends ambiguous in 'rollback_failed' state:
+      await outboxStore.updateOne(
+        { opId: rbOpId, machineId: MACHINE_A },
+        { $set: { requiresSyncBarrier: false, syncBarrierClearedAt: new Date() } }
+      );
+      const rbRes2 = await tunnelEndpointReprovision.startRollback({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+      expect(rbRes2.code).toBe(202);
+      const rbOpId2 = rbRes2.body.operationId;
+      const [rb2JobAId] = rbRes2.body.ids;
+
+      mockDeviceSendMessage.mockRejectedValueOnce(new Error('Send Timeout'));
+      expect((await runWorkerJob(createdJobsById.get(rb2JobAId))).state).toBe('failed');
+      expect(tunnelDoc.endpointReprovision.state).toBe('rollback_failed');
+
+      await outboxStore.updateOne(
+        { opId: rbOpId2, machineId: MACHINE_B },
+        {
+          $set: {
+            status: 'ambiguous',
+            requiresSyncBarrier: true,
+            lastError: 'Lease expired mid-dispatch',
+            completionAppliedAt: null
+          }
+        }
+      );
+
+      const reconciledRb2 = await tunnelEndpointReprovision.reconcileOperationFromQueue(
+        populateTunnelDoc(tunnelDoc),
+        [orgId.toString()]
+      );
+
+      expect(reconciledRb2.endpointReprovision.deviceA.status).toBe('failed');
+      expect(reconciledRb2.endpointReprovision.deviceB.status).toBe('failed');
+      expect(reconciledRb2.endpointReprovision.deviceB.error).toMatch(/ambiguous|Lease expired/i);
+      expect(reconciledRb2.endpointReprovision.state).toBe('rollback_failed');
+      expect(reconciledRb2.pendingTunnelModification).toBe(true);
+      const outRb2B = await outboxStore.findOne({ opId: rbOpId2, machineId: MACHINE_B });
+      expect(outRb2B.completionAppliedAt).toBeTruthy();
+    });
+
+  test(
+    'Finding B: out-of-order crash recovery (A failed, B completed) before reconcile never commits',
+    async () => {
+      const startRes = await tunnelEndpointReprovision.startReprovision({
+        tunnelId: tunnelId.toString(),
+        orgList: [orgId.toString()],
+        usePrivateEndpoints: true,
+        target: buildTargetGuard(),
+        user: { username: 'ops-admin' }
+      });
+
+      const opId = startRes.body.operationId;
+
+      // Broker won Outbox CAS on both sides (A failed/ambiguous, B completed) and crashed
+      // before projecting EITHER side to Tunnels; Kue jobs pruned.
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_A },
+        {
+          $set: {
+            status: 'ambiguous',
+            requiresSyncBarrier: true,
+            lastError: 'Send Timeout on A',
+            completionAppliedAt: null
+          }
+        }
+      );
+      await outboxStore.updateOne(
+        { opId, machineId: MACHINE_B },
+        { $set: { status: 'completed', completedAt: new Date(), completionAppliedAt: null } }
+      );
+      mockFakeRedisJobs.clear();
+
+      const reconciled = await tunnelEndpointReprovision.reconcileOperationFromQueue(
+        populateTunnelDoc(tunnelDoc),
+        [orgId.toString()]
+      );
+
+      expect(reconciled.endpointReprovision.deviceA.status).toBe('failed');
+      expect(reconciled.endpointReprovision.deviceB.status).toBe('completed');
+      expect(reconciled.endpointReprovision.state).toBe('failed');
+      expect(reconciled.pendingTunnelModification).toBe(true);
+      expect(reconciled.advancedOptions.usePrivateEndpoints).toBe(false);
+      expect((await outboxStore.findOne({ opId, machineId: MACHINE_A })).completionAppliedAt)
+        .toBeTruthy();
+      expect((await outboxStore.findOne({ opId, machineId: MACHINE_B })).completionAppliedAt)
+        .toBeTruthy();
+
+      // Defensive check: even if state is 'failed' and both sides completed, never commits
+      tunnelDoc.endpointReprovision.deviceA.status = 'completed';
+      const reconciledNoCommit = await tunnelEndpointReprovision.reconcileOperationFromQueue(
+        populateTunnelDoc(tunnelDoc),
+        [orgId.toString()]
+      );
+      expect(reconciledNoCommit.endpointReprovision.state).toBe('failed');
+      expect(reconciledNoCommit.pendingTunnelModification).toBe(true);
+      expect(reconciledNoCommit.advancedOptions.usePrivateEndpoints).toBe(false);
+    });
 });

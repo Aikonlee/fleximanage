@@ -14,6 +14,14 @@ const {
 } = require('./dispatchOutbox');
 
 const DEFAULT_DISPATCH_LEASE_MS = 60000;
+const DEFAULT_COMPLETION_RETRY_BASE_MS = 1000;
+const DEFAULT_COMPLETION_RETRY_MAX_MS = 60000;
+const DEFAULT_MAX_COMPLETION_ATTEMPTS = 5;
+const COMPLETION_PROJECTION_STATUSES = Object.freeze({
+  APPLIED: 'applied',
+  ALREADY_CONVERGED: 'already-converged',
+  REJECTED: 'rejected'
+});
 const PEM_BLOCK_PATTERN =
   /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----|-----BEGIN [A-Z0-9 ]+-----/gi;
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
@@ -33,7 +41,10 @@ const runtime = {
   preSendValidators: {},
   completionHandlers: {},
   authoritativeRevisionProvider: null,
-  dispatchLeaseMs: DEFAULT_DISPATCH_LEASE_MS
+  dispatchLeaseMs: DEFAULT_DISPATCH_LEASE_MS,
+  completionRetryBaseMs: DEFAULT_COMPLETION_RETRY_BASE_MS,
+  completionRetryMaxMs: DEFAULT_COMPLETION_RETRY_MAX_MS,
+  maxCompletionAttempts: DEFAULT_MAX_COMPLETION_ATTEMPTS
 };
 
 function configureRuntime ({
@@ -42,7 +53,10 @@ function configureRuntime ({
   preSendValidators = {},
   completionHandlers = {},
   authoritativeRevisionProvider = null,
-  dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS
+  dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS,
+  completionRetryBaseMs = DEFAULT_COMPLETION_RETRY_BASE_MS,
+  completionRetryMaxMs = DEFAULT_COMPLETION_RETRY_MAX_MS,
+  maxCompletionAttempts = DEFAULT_MAX_COMPLETION_ATTEMPTS
 } = {}) {
   runtime.outboxStore = outboxStore;
   runtime.hydrators = { ...hydrators };
@@ -50,6 +64,15 @@ function configureRuntime ({
   runtime.completionHandlers = { ...completionHandlers };
   runtime.authoritativeRevisionProvider = authoritativeRevisionProvider;
   runtime.dispatchLeaseMs = dispatchLeaseMs;
+  runtime.completionRetryBaseMs = Math.max(0, Number(completionRetryBaseMs) || 0);
+  runtime.completionRetryMaxMs = Math.max(
+    runtime.completionRetryBaseMs,
+    Number(completionRetryMaxMs) || 0
+  );
+  runtime.maxCompletionAttempts =
+    Number.isInteger(maxCompletionAttempts) && maxCompletionAttempts >= 1
+      ? maxCompletionAttempts
+      : DEFAULT_MAX_COMPLETION_ATTEMPTS;
 }
 
 function resetRuntime () {
@@ -59,6 +82,9 @@ function resetRuntime () {
   runtime.completionHandlers = {};
   runtime.authoritativeRevisionProvider = null;
   runtime.dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS;
+  runtime.completionRetryBaseMs = DEFAULT_COMPLETION_RETRY_BASE_MS;
+  runtime.completionRetryMaxMs = DEFAULT_COMPLETION_RETRY_MAX_MS;
+  runtime.maxCompletionAttempts = DEFAULT_MAX_COMPLETION_ATTEMPTS;
 }
 
 function getOutboxStore () {
@@ -138,6 +164,95 @@ function buildDispatchCasFilter (fence, dispatchToken) {
   };
 }
 
+function classifyCompletionResult (result) {
+  if (result && typeof result === 'object') {
+    if (result.status === COMPLETION_PROJECTION_STATUSES.APPLIED) {
+      return {
+        status: COMPLETION_PROJECTION_STATUSES.APPLIED,
+        proven: true,
+        retryable: false,
+        reason: ''
+      };
+    }
+    if (result.status === COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED) {
+      return {
+        status: COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED,
+        proven: true,
+        retryable: false,
+        reason: result.reason || 'already_converged'
+      };
+    }
+    if (result.status === COMPLETION_PROJECTION_STATUSES.REJECTED) {
+      return {
+        status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+        proven: false,
+        retryable: result.retryable !== false,
+        reason: result.reason || 'completion_rejected'
+      };
+    }
+  }
+  return {
+    status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+    proven: false,
+    retryable: true,
+    reason: result === null || result === undefined
+      ? 'completion_handler_returned_noop'
+      : 'completion_handler_unrecognized_result'
+  };
+}
+
+function computeCompletionRetryDelayMs (attemptCount, { baseMs, maxMs }) {
+  if (!Number.isInteger(attemptCount) || attemptCount <= 1 || baseMs <= 0) {
+    return 0;
+  }
+  const exp = Math.min(attemptCount - 2, 16);
+  const raw = baseMs * (2 ** exp);
+  return Math.min(maxMs, raw);
+}
+
+async function recordUnappliedCompletionAttempt ({
+  outboxStore,
+  fence,
+  outcome,
+  currentAttempts,
+  errorMessage,
+  now
+}) {
+  const nextAttempts = currentAttempts + 1;
+  const delayMs = computeCompletionRetryDelayMs(nextAttempts, {
+    baseMs: runtime.completionRetryBaseMs,
+    maxMs: runtime.completionRetryMaxMs
+  });
+  const budgetExhausted = nextAttempts >= runtime.maxCompletionAttempts;
+  const nextRetryAt = budgetExhausted ? null : new Date(now.getTime() + delayMs);
+  if (outboxStore && typeof outboxStore.updateOne === 'function') {
+    try {
+      await outboxStore.updateOne(
+        {
+          opId: fence.opId,
+          machineId: fence.machineId,
+          entityType: fence.entityType,
+          entityId: fence.entityId,
+          revision: fence.revision,
+          status: outcome,
+          completionAppliedAt: null
+        },
+        {
+          $inc: { completionAttempts: 1 },
+          $set: {
+            completionLastError: errorMessage,
+            nextCompletionRetryAt: nextRetryAt,
+            updatedAt: now
+          }
+        }
+      );
+    } catch {
+      // Best-effort retry metadata recording; completionAppliedAt remains null for recovery.
+    }
+  }
+  return { nextAttempts, budgetExhausted, nextRetryAt };
+}
+
 async function notifyCompletionOutcome ({
   completionHandler,
   outboxStore,
@@ -152,11 +267,83 @@ async function notifyCompletionOutcome ({
   logger = null
 }) {
   if (typeof completionHandler !== 'function') {
-    return { invoked: false, applied: false };
+    return {
+      invoked: false,
+      applied: false,
+      status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+      retryable: false,
+      reason: 'no_completion_handler'
+    };
   }
+
+  const now = new Date();
+  const currentAttempts =
+    record && Number.isInteger(record.completionAttempts) && record.completionAttempts >= 0
+      ? record.completionAttempts
+      : 0;
+  if (currentAttempts >= runtime.maxCompletionAttempts) {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(
+        'Fenced dispatch completion automatic retry budget exhausted; awaiting reconciliation',
+        {
+          params: {
+            jobId: jobId != null ? String(jobId) : null,
+            opId: fence.opId,
+            revision: fence.revision,
+            entityType: fence.entityType,
+            entityId: fence.entityId,
+            side: fence.side,
+            outcome,
+            completionAttempts: currentAttempts,
+            maxCompletionAttempts: runtime.maxCompletionAttempts
+          }
+        });
+    }
+    return {
+      invoked: false,
+      applied: false,
+      status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+      retryable: false,
+      throttled: true,
+      reason: 'completion_retry_budget_exhausted'
+    };
+  }
+  const scheduledRetryAt = record && record.nextCompletionRetryAt
+    ? new Date(record.nextCompletionRetryAt)
+    : null;
+  if (
+    scheduledRetryAt &&
+    !Number.isNaN(scheduledRetryAt.getTime()) &&
+    scheduledRetryAt.getTime() > now.getTime()
+  ) {
+    if (logger && typeof logger.info === 'function') {
+      logger.info('Fenced dispatch completion retry deferred by bounded backoff window', {
+        params: {
+          jobId: jobId != null ? String(jobId) : null,
+          opId: fence.opId,
+          revision: fence.revision,
+          entityType: fence.entityType,
+          entityId: fence.entityId,
+          side: fence.side,
+          outcome,
+          completionAttempts: currentAttempts,
+          nextCompletionRetryAt: scheduledRetryAt.toISOString()
+        }
+      });
+    }
+    return {
+      invoked: false,
+      applied: false,
+      status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+      retryable: true,
+      throttled: true,
+      reason: 'completion_retry_backoff_active'
+    };
+  }
+
   const safeErrorMessage = sanitizeErrorMessage(errorMessage);
   try {
-    await completionHandler({
+    const rawResult = await completionHandler({
       outcome,
       fence,
       record,
@@ -166,6 +353,48 @@ async function notifyCompletionOutcome ({
       errorMessage: safeErrorMessage,
       requiresSyncBarrier: Boolean(requiresSyncBarrier)
     });
+    const classified = classifyCompletionResult(rawResult);
+    if (!classified.proven) {
+      const safeReason = sanitizeErrorMessage(classified.reason);
+      const attemptState = await recordUnappliedCompletionAttempt({
+        outboxStore,
+        fence,
+        outcome,
+        currentAttempts,
+        errorMessage: safeReason,
+        now: new Date()
+      });
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn(
+          'Fenced dispatch completion handler did not prove projection; leaving retryable',
+          {
+            params: {
+              jobId: jobId != null ? String(jobId) : null,
+              opId: fence.opId,
+              revision: fence.revision,
+              entityType: fence.entityType,
+              entityId: fence.entityId,
+              side: fence.side,
+              outcome,
+              status: classified.status,
+              reason: safeReason,
+              completionAttempts: attemptState.nextAttempts,
+              maxCompletionAttempts: runtime.maxCompletionAttempts,
+              nextCompletionRetryAt: attemptState.nextRetryAt
+                ? attemptState.nextRetryAt.toISOString()
+                : null
+            }
+          });
+      }
+      return {
+        invoked: true,
+        applied: false,
+        status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+        retryable: classified.retryable && !attemptState.budgetExhausted,
+        reason: safeReason
+      };
+    }
+
     const appliedAt = new Date();
     if (outboxStore && typeof outboxStore.updateOne === 'function') {
       try {
@@ -183,6 +412,7 @@ async function notifyCompletionOutcome ({
             $set: {
               completionAppliedAt: appliedAt,
               completionLastError: '',
+              nextCompletionRetryAt: null,
               updatedAt: appliedAt
             }
           }
@@ -191,9 +421,22 @@ async function notifyCompletionOutcome ({
         // Best-effort completion marker; target entity state is already projected.
       }
     }
-    return { invoked: true, applied: true };
+    return {
+      invoked: true,
+      applied: true,
+      status: classified.status,
+      alreadyConverged: classified.status === COMPLETION_PROJECTION_STATUSES.ALREADY_CONVERGED
+    };
   } catch (cbErr) {
     const safeCbErr = sanitizeErrorMessage(cbErr && cbErr.message ? cbErr.message : cbErr);
+    const attemptState = await recordUnappliedCompletionAttempt({
+      outboxStore,
+      fence,
+      outcome,
+      currentAttempts,
+      errorMessage: safeCbErr,
+      now: new Date()
+    });
     if (logger && typeof logger.error === 'function') {
       logger.error('Fenced dispatch completion handler failed after outbox finalization', {
         params: {
@@ -204,34 +447,22 @@ async function notifyCompletionOutcome ({
           entityId: fence.entityId,
           side: fence.side,
           outcome,
+          completionAttempts: attemptState.nextAttempts,
+          maxCompletionAttempts: runtime.maxCompletionAttempts,
+          nextCompletionRetryAt: attemptState.nextRetryAt
+            ? attemptState.nextRetryAt.toISOString()
+            : null,
           err: safeCbErr
         }
       });
     }
-    if (outboxStore && typeof outboxStore.updateOne === 'function') {
-      try {
-        await outboxStore.updateOne(
-          {
-            opId: fence.opId,
-            machineId: fence.machineId,
-            entityType: fence.entityType,
-            entityId: fence.entityId,
-            revision: fence.revision,
-            status: outcome,
-            completionAppliedAt: null
-          },
-          {
-            $set: {
-              completionLastError: safeCbErr,
-              updatedAt: new Date()
-            }
-          }
-        );
-      } catch {
-        // Best-effort error recording; completionAppliedAt remains null for recovery.
-      }
-    }
-    return { invoked: true, applied: false, error: safeCbErr };
+    return {
+      invoked: true,
+      applied: false,
+      status: COMPLETION_PROJECTION_STATUSES.REJECTED,
+      retryable: !attemptState.budgetExhausted,
+      error: safeCbErr
+    };
   }
 }
 
@@ -1240,6 +1471,11 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
 
 module.exports = {
   DEFAULT_DISPATCH_LEASE_MS,
+  DEFAULT_COMPLETION_RETRY_BASE_MS,
+  DEFAULT_COMPLETION_RETRY_MAX_MS,
+  DEFAULT_MAX_COMPLETION_ATTEMPTS,
+  COMPLETION_PROJECTION_STATUSES,
+  classifyCompletionResult,
   configureRuntime,
   resetRuntime,
   isFencedJob,

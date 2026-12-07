@@ -477,12 +477,32 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
     // Guard against silent PSK regeneration inside prepareTunnelAddJob while permitting
     // post-outbox-CAS endpointReprovision completion/failure status updates (never tunnelKeys).
     findOneAndUpdateSpy = jest.spyOn(TunnelsModel, 'findOneAndUpdate').mockImplementation(
-      (_filter, update) => {
+      (filter, update) => {
         const serialized = JSON.stringify(update || {});
         if (serialized.includes('tunnelKeys')) {
           throw new Error('Hydrator must NEVER mutate Tunnels or regenerate PSK keys');
         }
-        return null;
+        const idStr = filter && filter._id ? String(filter._id) : null;
+        const doc = idStr ? tunnelStore.get(idStr) : null;
+        if (!doc) return null;
+        const clone = {
+          ...doc,
+          endpointReprovision: doc.endpointReprovision
+            ? JSON.parse(JSON.stringify(doc.endpointReprovision))
+            : null
+        };
+        if (update && update.$set) {
+          for (const [k, v] of Object.entries(update.$set)) {
+            const parts = k.split('.');
+            let cur = clone;
+            for (let i = 0; i < parts.length - 1; i++) {
+              if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+              cur = cur[parts[i]];
+            }
+            cur[parts[parts.length - 1]] = v;
+          }
+        }
+        return clone;
       }
     );
 
@@ -1284,12 +1304,14 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
 
         const res = await runWorkerJob(job);
         expect(res.state).toBe('failed');
-        // Never regenerates tunnelKeys; only projects post-outbox failed side status
+        // Never regenerates tunnelKeys; only projects post-outbox failed side status and state
         for (const call of findOneAndUpdateSpy.mock.calls) {
           expect(JSON.stringify(call[1])).not.toContain('tunnelKeys');
         }
-        expect(findOneAndUpdateSpy).toHaveBeenCalledTimes(1);
+        expect(findOneAndUpdateSpy).toHaveBeenCalledTimes(2);
         expect(findOneAndUpdateSpy.mock.calls[0][1].$set['endpointReprovision.deviceA.status'])
+          .toBe('failed');
+        expect(findOneAndUpdateSpy.mock.calls[1][1].$set['endpointReprovision.state'])
           .toBe('failed');
         expect(mockDeviceSendMessage).not.toHaveBeenCalled();
 

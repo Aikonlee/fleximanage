@@ -30,6 +30,7 @@ function sanitizeErrorMessage (message) {
 const runtime = {
   outboxStore: null,
   hydrators: {},
+  preSendValidators: {},
   authoritativeRevisionProvider: null,
   dispatchLeaseMs: DEFAULT_DISPATCH_LEASE_MS
 };
@@ -37,11 +38,13 @@ const runtime = {
 function configureRuntime ({
   outboxStore = null,
   hydrators = {},
+  preSendValidators = {},
   authoritativeRevisionProvider = null,
   dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS
 } = {}) {
   runtime.outboxStore = outboxStore;
   runtime.hydrators = { ...hydrators };
+  runtime.preSendValidators = { ...preSendValidators };
   runtime.authoritativeRevisionProvider = authoritativeRevisionProvider;
   runtime.dispatchLeaseMs = dispatchLeaseMs;
 }
@@ -49,6 +52,7 @@ function configureRuntime ({
 function resetRuntime () {
   runtime.outboxStore = null;
   runtime.hydrators = {};
+  runtime.preSendValidators = {};
   runtime.authoritativeRevisionProvider = null;
   runtime.dispatchLeaseMs = DEFAULT_DISPATCH_LEASE_MS;
 }
@@ -64,6 +68,27 @@ function resolveHydrator (entityType) {
   if (entityType === 'tunnel') {
     const { hydrateTunnelOperation } = require('./tunnelOperationHydrator');
     return hydrateTunnelOperation;
+  }
+  return null;
+}
+
+function resolvePreSendValidator (entityType, hydrator = null) {
+  if (Object.prototype.hasOwnProperty.call(runtime.preSendValidators, entityType)) {
+    return runtime.preSendValidators[entityType];
+  }
+  if (hydrator && typeof hydrator.verifyPreSend === 'function') {
+    return hydrator.verifyPreSend;
+  }
+  if (Object.prototype.hasOwnProperty.call(runtime.hydrators, entityType)) {
+    const registered = runtime.hydrators[entityType];
+    if (registered && typeof registered.verifyPreSend === 'function') {
+      return registered.verifyPreSend;
+    }
+    return null;
+  }
+  if (entityType === 'tunnel') {
+    const { revalidateTunnelOperation } = require('./tunnelOperationHydrator');
+    return revalidateTunnelOperation;
   }
   return null;
 }
@@ -129,20 +154,36 @@ async function matchesAuthoritativeRevision (authoritativeRevisionProvider, fenc
 
 async function verifyPreSendFence ({
   outboxStore,
+  record = null,
   fence,
   dispatchToken,
   authoritativeRevisionProvider = null,
-  now = new Date()
+  preSendValidator = undefined,
+  materializedSnapshot = null,
+  now
 }) {
   // Final backend authoritative fence run after async hydration and immediately before socket
-  // send. This closes the hydration race window, but no backend-only check can prevent post-send
-  // stale delivery if rev N+1 commits after this DB read or while frames are in flight; full
-  // post-send fencing requires device-side (flexiagent) monotonic revision enforcement.
+  // send (zero awaits between this returning { allowed: true } and synchronous socket.send).
+  // Re-checks BOTH outbox state (higher revision, claim ownership/lease, sync barrier, in-flight
+  // dispatch) AND authoritative entity/operation/lifecycle state (preventing stale reprovision
+  // or slot-reuse sends if operationId/state/lifecycleGeneration changes without a higher outbox
+  // revision).
+  // Residual TOCTOU limit: bounded MongoDB rereads alone cannot eliminate the irreducible window
+  // between the final DB read snapshot and socket.send(...) / remote flexiagent execution; full
+  // post-check-to-socket and post-send fencing requires device-side (flexiagent) monotonic
+  // revision/generation enforcement.
+  const useLiveClock = now === undefined;
+  const checkTime = useLiveClock ? new Date() : now;
+
   if (await hasHigherRevision(outboxStore, fence)) {
-    return { allowed: false, reason: 'superseded_before_send' };
+    return { allowed: false, reason: 'superseded_before_send', staleRevision: true };
   }
   if (!(await matchesAuthoritativeRevision(authoritativeRevisionProvider, fence))) {
-    return { allowed: false, reason: 'authoritative_revision_mismatch_before_send' };
+    return {
+      allowed: false,
+      reason: 'authoritative_revision_mismatch_before_send',
+      staleRevision: true
+    };
   }
   const owned = await outboxStore.findOne({
     opId: fence.opId,
@@ -158,7 +199,7 @@ async function verifyPreSendFence ({
   }
   if (
     owned.dispatchLeaseExpiresAt &&
-    new Date(owned.dispatchLeaseExpiresAt).getTime() <= now.getTime()
+    new Date(owned.dispatchLeaseExpiresAt).getTime() <= checkTime.getTime()
   ) {
     return { allowed: false, reason: 'dispatch_lease_expired_before_send' };
   }
@@ -168,6 +209,66 @@ async function verifyPreSendFence ({
   if (await hasInFlightDispatch(outboxStore, fence)) {
     return { allowed: false, reason: 'in_flight_dispatch_active' };
   }
+
+  const validator = preSendValidator !== undefined
+    ? preSendValidator
+    : resolvePreSendValidator(fence.entityType);
+  if (typeof validator === 'function') {
+    try {
+      const entityCheck = await validator(record || owned, fence, {
+        outboxStore,
+        dispatchToken,
+        authoritativeRevisionProvider,
+        materializedSnapshot
+      });
+      if (entityCheck && entityCheck.allowed === false) {
+        const isStale = entityCheck.staleRevision === true;
+        return {
+          allowed: false,
+          reason: entityCheck.reason || (isStale
+            ? 'authoritative_entity_stale_before_send'
+            : 'authoritative_entity_invalid_before_send'),
+          staleRevision: isStale,
+          failClosed: !isStale,
+          code: entityCheck.code || null,
+          errorMessage: entityCheck.errorMessage
+            ? sanitizeErrorMessage(entityCheck.errorMessage)
+            : ''
+        };
+      }
+    } catch (err) {
+      const errMsg = sanitizeErrorMessage(err && err.message ? err.message : err);
+      if (err && err.staleRevision === true) {
+        return {
+          allowed: false,
+          reason: 'authoritative_entity_stale_before_send',
+          staleRevision: true,
+          failClosed: false,
+          code: err.code || 'STALE_ENTITY',
+          errorMessage: errMsg
+        };
+      }
+      return {
+        allowed: false,
+        reason: 'authoritative_entity_invalid_before_send',
+        staleRevision: false,
+        failClosed: true,
+        code: (err && err.code) || 'ENTITY_REVALIDATION_FAILED',
+        errorMessage: errMsg
+      };
+    }
+
+    // Fail-closed deadline guard: if the authoritative entity revalidation DB read stalled past
+    // dispatchLeaseExpiresAt, refuse socket send and escalate to ambiguous + sync barrier.
+    if (
+      useLiveClock &&
+      owned.dispatchLeaseExpiresAt &&
+      new Date(owned.dispatchLeaseExpiresAt).getTime() <= Date.now()
+    ) {
+      return { allowed: false, reason: 'dispatch_lease_expired_before_send' };
+    }
+  }
+
   return { allowed: true };
 }
 
@@ -444,7 +545,9 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
   }
 
   // Hydrate secrets/tasks strictly in broker memory; NEVER attach to job.data or persist to Redis.
+  const preSendValidator = resolvePreSendValidator(fence.entityType, hydrator);
   let hydratedTasks = null;
+  let materializedSnapshot = null;
   let sentTaskCount = 0;
   let totalTaskCount = 0;
   let sendAttempted = false;
@@ -452,7 +555,10 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     hydratedTasks = await hydrator(record, fence, {
       outboxStore,
       dispatchToken,
-      authoritativeRevisionProvider: runtime.authoritativeRevisionProvider
+      authoritativeRevisionProvider: runtime.authoritativeRevisionProvider,
+      onMaterializedSnapshot: (snapshot) => {
+        materializedSnapshot = snapshot;
+      }
     });
     if (!Array.isArray(hydratedTasks) || hydratedTasks.length === 0) {
       throw new Error(`Hydrator returned no tasks for opId=${fence.opId}`);
@@ -461,13 +567,17 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
 
     for (let i = 0; i < hydratedTasks.length; i++) {
       // Final authoritative pre-send fence after async hydration immediately before socket send.
-      // Closes the hydration window; note that post-send stale delivery still requires edge-side
-      // monotonic revision enforcement once bytes cross the socket boundary.
+      // Re-verifies outbox + authoritative entity operation/lifecycle state; note that bounded
+      // rereads cannot close the residual post-check-to-socket TOCTOU window once the DB read
+      // completes and bytes cross the socket boundary (requires edge-side revision fencing).
       const preSend = await verifyPreSendFence({
         outboxStore,
+        record,
         fence,
         dispatchToken,
-        authoritativeRevisionProvider: runtime.authoritativeRevisionProvider
+        authoritativeRevisionProvider: runtime.authoritativeRevisionProvider,
+        preSendValidator,
+        materializedSnapshot
       });
 
       if (!preSend.allowed) {
@@ -530,6 +640,45 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             leaseErr.alreadyFinalized = true;
             throw leaseErr;
           }
+          if (preSend.failClosed === true) {
+            const failErrMsg = preSend.errorMessage ||
+              `Pre-send authoritative entity fence failed (${preSend.reason}) before sending ` +
+              `opId=${fence.opId}`;
+            await outboxStore.updateOne(
+              {
+                opId: fence.opId,
+                machineId: fence.machineId,
+                status: 'dispatching',
+                dispatchToken
+              },
+              {
+                $set: {
+                  status: 'failed',
+                  completedTaskCount: 0,
+                  totalTaskCount,
+                  dispatchToken: null,
+                  dispatchLeaseExpiresAt: null,
+                  lastError: failErrMsg,
+                  updatedAt: now
+                }
+              }
+            );
+            if (logger && typeof logger.warn === 'function') {
+              logger.warn('Pre-send authoritative entity fence failed closed before socket send', {
+                params: {
+                  jobId: job.id,
+                  opId: fence.opId,
+                  revision: fence.revision,
+                  reason: preSend.reason,
+                  code: preSend.code || 'ENTITY_REVALIDATION_FAILED'
+                }
+              });
+            }
+            const failErr = new Error(failErrMsg);
+            failErr.alreadyFinalized = true;
+            if (preSend.code) failErr.code = preSend.code;
+            throw failErr;
+          }
           await outboxStore.updateOne(
             {
               opId: fence.opId,
@@ -540,8 +689,11 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             {
               $set: {
                 status: 'stale_rejected',
+                completedTaskCount: 0,
+                totalTaskCount,
                 dispatchToken: null,
                 dispatchLeaseExpiresAt: null,
+                ...(preSend.errorMessage ? { lastError: preSend.errorMessage } : {}),
                 updatedAt: now
               }
             }
@@ -552,7 +704,8 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
                 jobId: job.id,
                 opId: fence.opId,
                 revision: fence.revision,
-                reason: preSend.reason
+                reason: preSend.reason,
+                ...(preSend.code ? { code: preSend.code } : {})
               }
             });
           }
@@ -760,8 +913,9 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     }
     throw err;
   } finally {
-    // Drop ephemeral references to in-memory hydrated secret payloads.
+    // Drop ephemeral references to in-memory hydrated secret payloads and snapshots.
     hydratedTasks = null;
+    materializedSnapshot = null;
   }
 }
 

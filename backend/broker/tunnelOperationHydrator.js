@@ -4,6 +4,7 @@
 
 'use strict';
 
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const { getMajorVersion } = require('../versioning');
 const { getSameReachableLanSubnet } = require('../deviceLogic/tunnelEndpointSelection');
@@ -62,9 +63,10 @@ function isValidNonNegativeInt (value) {
 }
 
 function getTunnelGeneration (tunnel) {
-  return isValidNonNegativeInt(tunnel && tunnel.lifecycleGeneration)
-    ? tunnel.lifecycleGeneration
-    : 0;
+  if (!tunnel || tunnel.lifecycleGeneration === undefined || tunnel.lifecycleGeneration === null) {
+    return 0;
+  }
+  return isValidNonNegativeInt(tunnel.lifecycleGeneration) ? tunnel.lifecycleGeneration : null;
 }
 
 function getOpGeneration (op) {
@@ -72,6 +74,46 @@ function getOpGeneration (op) {
     return 0;
   }
   return isValidNonNegativeInt(op.tunnelGeneration) ? op.tunnelGeneration : null;
+}
+
+function getRequiredIntentGeneration (record, fence) {
+  const intent = record && record.intent && typeof record.intent === 'object' ? record.intent : {};
+  if (!isValidNonNegativeInt(intent.lifecycleGeneration)) {
+    throw new TunnelHydrationError(
+      `Tunnel ${fence.action} intent for opId=${fence.opId} is missing required ` +
+      'lifecycleGeneration',
+      { code: 'MISSING_LIFECYCLE_GENERATION' }
+    );
+  }
+  return { intent, intentGeneration: intent.lifecycleGeneration };
+}
+
+function computeSecretFingerprint (tunnel) {
+  if (!tunnel || typeof tunnel !== 'object') return null;
+  if (tunnel.encryptionMethod === 'psk' && !tunnel.peer && hasAllPskKeys(tunnel.tunnelKeys)) {
+    return crypto.createHash('sha256')
+      .update(tunnel.tunnelKeys.key1)
+      .update('\0')
+      .update(tunnel.tunnelKeys.key2)
+      .update('\0')
+      .update(tunnel.tunnelKeys.key3)
+      .update('\0')
+      .update(tunnel.tunnelKeys.key4)
+      .digest('hex');
+  }
+  if (tunnel.encryptionMethod === 'ikev2') {
+    if (tunnel.peer && typeof tunnel.peer.psk === 'string') {
+      return crypto.createHash('sha256').update(tunnel.peer.psk).digest('hex');
+    }
+    if (tunnel.deviceA?.IKEv2?.certificate && tunnel.deviceB?.IKEv2?.certificate) {
+      return crypto.createHash('sha256')
+        .update(String(tunnel.deviceA.IKEv2.certificate))
+        .update('\0')
+        .update(String(tunnel.deviceB.IKEv2.certificate))
+        .digest('hex');
+    }
+  }
+  return null;
 }
 
 function hasAllPskKeys (tunnelKeys) {
@@ -306,12 +348,18 @@ async function loadAuthoritativeTunnel ({ tunnelsModel, entityId, orgId }) {
 }
 
 function validateTunnelEntityAndIntent ({ tunnel, record, fence }) {
-  const intent = record.intent && typeof record.intent === 'object' ? record.intent : {};
+  const { intent, intentGeneration } = getRequiredIntentGeneration(record, fence);
   const tunnelGen = getTunnelGeneration(tunnel);
 
-  if (intent.lifecycleGeneration !== undefined && intent.lifecycleGeneration !== tunnelGen) {
+  if (tunnelGen === null) {
+    throw new TunnelHydrationError('Authoritative tunnel has invalid lifecycleGeneration', {
+      code: 'ENTITY_INVALID'
+    });
+  }
+
+  if (intentGeneration !== tunnelGen) {
     throw new TunnelHydrationError(
-      `Tunnel lifecycleGeneration mismatch: intent=${intent.lifecycleGeneration}, ` +
+      `Tunnel lifecycleGeneration mismatch: intent=${intentGeneration}, ` +
       `authoritative=${tunnelGen}`,
       { code: 'SUPERSEDED_GENERATION', staleRevision: true }
     );
@@ -518,8 +566,89 @@ function validateTunnelSecretsAndEndpoints ({
   }
 }
 
+function validateAuthoritativeTunnelState ({
+  tunnel,
+  record,
+  fence,
+  expectedSnapshot = null
+}) {
+  const { intent, tunnelGen } = validateTunnelEntityAndIntent({ tunnel, record, fence });
+  let targetUsePrivate = null;
+
+  if (fence.action === 'reprovision' || fence.action === 'rollback') {
+    ({ targetUsePrivate } = validateReprovisionOperation({
+      tunnel,
+      fence,
+      intent,
+      tunnelGen
+    }));
+    validateTunnelSecretsAndEndpoints({
+      tunnel,
+      targetUsePrivate,
+      requireInterfaces: true
+    });
+  } else if (fence.action === 'add') {
+    if (tunnel.isActive !== true) {
+      throw new TunnelHydrationError(
+        `Authoritative tunnel ${fence.entityId} is inactive and cannot be hydrated for add`,
+        { code: 'ENTITY_INACTIVE' }
+      );
+    }
+    if (tunnel.isPending === true) {
+      throw new TunnelHydrationError(
+        `Authoritative tunnel ${fence.entityId} is pending and cannot be hydrated for add`,
+        { code: 'ENTITY_PENDING' }
+      );
+    }
+    targetUsePrivate = Boolean(
+      tunnel.advancedOptions && tunnel.advancedOptions.usePrivateEndpoints === true
+    );
+    if (intent.targetUsePrivateEndpoints !== undefined &&
+        intent.targetUsePrivateEndpoints !== targetUsePrivate) {
+      throw new TunnelHydrationError(
+        'Outbox intent targetUsePrivateEndpoints disagrees with authoritative tunnel config',
+        { code: 'INTENT_MISMATCH' }
+      );
+    }
+    validateTunnelSecretsAndEndpoints({
+      tunnel,
+      targetUsePrivate,
+      requireInterfaces: true
+    });
+  }
+
+  const secretFingerprint = (fence.action === 'remove') ? null : computeSecretFingerprint(tunnel);
+  const snapshot = {
+    tunnelNum: tunnel.num,
+    encryptionMethod: tunnel.encryptionMethod,
+    targetUsePrivate,
+    secretFingerprint
+  };
+
+  if (expectedSnapshot) {
+    if (
+      snapshot.tunnelNum !== expectedSnapshot.tunnelNum ||
+      snapshot.encryptionMethod !== expectedSnapshot.encryptionMethod ||
+      snapshot.targetUsePrivate !== expectedSnapshot.targetUsePrivate ||
+      (expectedSnapshot.secretFingerprint !== null &&
+        snapshot.secretFingerprint !== expectedSnapshot.secretFingerprint)
+    ) {
+      throw new TunnelHydrationError(
+        `Authoritative tunnel ${fence.entityId} state drifted after task materialization`,
+        { code: 'MATERIALIZED_STATE_DRIFT' }
+      );
+    }
+  }
+
+  return { intent, tunnelGen, targetUsePrivate, snapshot };
+}
+
+function getDefaultTunnelsModel () {
+  return require('../models/tunnels');
+}
+
 function getDefaultDependencies () {
-  const Tunnels = require('../models/tunnels');
+  const Tunnels = getDefaultTunnelsModel();
   const { prepareTunnelAddJob, prepareTunnelRemoveJob } = require('../deviceLogic/tunnels');
   return {
     tunnelsModel: Tunnels,
@@ -528,8 +657,40 @@ function getDefaultDependencies () {
   };
 }
 
+function createTunnelPreSendValidator (deps = {}) {
+  // Authoritative tunnel operation/lifecycle revalidation used both after async task builders
+  // and immediately before socket send inside preDispatchFence.verifyPreSendFence.
+  // Residual TOCTOU note: bounded MongoDB rereads close the async-builder and hydration-to-send
+  // windows (including mutations that change operationId/state/lifecycleGeneration without a
+  // higher outbox revision), but cannot eliminate the irreducible gap between the final DB read
+  // snapshot and socket.send(...) / remote flexiagent execution; closing that residual requires
+  // device-side monotonic revision/generation enforcement.
+  return async function revalidateTunnelOperation (record, fence, context = {}) {
+    const { orgId } = validateRecordAndFence(record, fence);
+    getRequiredIntentGeneration(record, fence);
+
+    const tunnelsModel = deps.tunnelsModel || getDefaultTunnelsModel();
+    const tunnel = await loadAuthoritativeTunnel({
+      tunnelsModel,
+      entityId: fence.entityId,
+      orgId
+    });
+
+    validateAuthoritativeTunnelState({
+      tunnel,
+      record,
+      fence,
+      expectedSnapshot: context.materializedSnapshot || null
+    });
+
+    return { allowed: true };
+  };
+}
+
 function createTunnelOperationHydrator (deps = {}) {
-  return async function hydrateTunnelOperation (record, fence, context = {}) {
+  const verifyPreSend = createTunnelPreSendValidator(deps);
+
+  async function hydrateTunnelOperation (record, fence, context = {}) {
     const { orgId } = validateRecordAndFence(record, fence);
 
     const outboxStore = context.outboxStore || deps.outboxStore || null;
@@ -545,6 +706,10 @@ function createTunnelOperationHydrator (deps = {}) {
       dispatchToken
     });
 
+    // Require captured lifecycleGeneration for all mutation intents (including remove)
+    // before loading secrets or materializing tasks.
+    getRequiredIntentGeneration(record, fence);
+
     const resolvedDeps = (deps.tunnelsModel && deps.prepareTunnelAddJob &&
       deps.prepareTunnelRemoveJob)
       ? deps
@@ -557,25 +722,18 @@ function createTunnelOperationHydrator (deps = {}) {
       orgId
     });
 
-    // Step 3: Validate entity identity, lifecycleGeneration, side/machineId binding & intent.
-    const { intent, tunnelGen } = validateTunnelEntityAndIntent({ tunnel, record, fence });
+    // Step 3: Validate entity identity, required lifecycleGeneration, side/machineId binding,
+    // operation state, secrets, and endpoint invariants before task materialization.
+    const { targetUsePrivate, snapshot } = validateAuthoritativeTunnelState({
+      tunnel,
+      record,
+      fence
+    });
 
     let sideTasks = [];
     const sideIdx = fence.side === 'deviceA' ? 0 : 1;
 
     if (fence.action === 'reprovision' || fence.action === 'rollback') {
-      const { targetUsePrivate } = validateReprovisionOperation({
-        tunnel,
-        fence,
-        intent,
-        tunnelGen
-      });
-      validateTunnelSecretsAndEndpoints({
-        tunnel,
-        targetUsePrivate,
-        requireInterfaces: true
-      });
-
       const view = buildTunnelView(tunnel, targetUsePrivate);
       let removePair;
       let addPair;
@@ -598,35 +756,7 @@ function createTunnelOperationHydrator (deps = {}) {
       assertPreservedPskKeys({ addTasks: addSide, side: fence.side, tunnel: view });
       sideTasks = wrapAggregatedTasks([...removeSide, ...addSide]);
     } else if (fence.action === 'add') {
-      if (tunnel.isActive !== true) {
-        throw new TunnelHydrationError(
-          `Authoritative tunnel ${fence.entityId} is inactive and cannot be hydrated for add`,
-          { code: 'ENTITY_INACTIVE' }
-        );
-      }
-      if (tunnel.isPending === true) {
-        throw new TunnelHydrationError(
-          `Authoritative tunnel ${fence.entityId} is pending and cannot be hydrated for add`,
-          { code: 'ENTITY_PENDING' }
-        );
-      }
-      const tunnelUsePrivate = Boolean(
-        tunnel.advancedOptions && tunnel.advancedOptions.usePrivateEndpoints === true
-      );
-      if (intent.targetUsePrivateEndpoints !== undefined &&
-          intent.targetUsePrivateEndpoints !== tunnelUsePrivate) {
-        throw new TunnelHydrationError(
-          'Outbox intent targetUsePrivateEndpoints disagrees with authoritative tunnel config',
-          { code: 'INTENT_MISMATCH' }
-        );
-      }
-      validateTunnelSecretsAndEndpoints({
-        tunnel,
-        targetUsePrivate: tunnelUsePrivate,
-        requireInterfaces: true
-      });
-
-      const view = buildTunnelView(tunnel, tunnelUsePrivate);
+      const view = buildTunnelView(tunnel, targetUsePrivate);
       let addPair;
       try {
         addPair = await resolvedDeps.prepareTunnelAddJob(view, view.org, false);
@@ -667,18 +797,33 @@ function createTunnelOperationHydrator (deps = {}) {
       );
     }
 
-    // Step 4: Re-verify authoritative outbox revision after async Mongo hydration completes.
+    // Step 4: Re-verify authoritative outbox revision AND re-read/revalidate authoritative tunnel
+    // operation/lifecycle state after async task builders complete.
     await assertAuthoritativeOutboxRevision({
       outboxStore,
       authoritativeRevisionProvider,
       fence,
       dispatchToken
     });
+    await verifyPreSend(record, fence, {
+      outboxStore,
+      authoritativeRevisionProvider,
+      dispatchToken,
+      materializedSnapshot: snapshot
+    });
+
+    if (typeof context.onMaterializedSnapshot === 'function') {
+      context.onMaterializedSnapshot(snapshot);
+    }
 
     return sideTasks;
-  };
+  }
+
+  hydrateTunnelOperation.verifyPreSend = verifyPreSend;
+  return hydrateTunnelOperation;
 }
 
+const revalidateTunnelOperation = createTunnelPreSendValidator();
 const hydrateTunnelOperation = createTunnelOperationHydrator();
 
 module.exports = {
@@ -686,6 +831,8 @@ module.exports = {
   SUPPORTED_TUNNEL_ACTIONS,
   TunnelHydrationError,
   sanitizeErrorMessage,
+  createTunnelPreSendValidator,
+  revalidateTunnelOperation,
   createTunnelOperationHydrator,
   hydrateTunnelOperation
 };

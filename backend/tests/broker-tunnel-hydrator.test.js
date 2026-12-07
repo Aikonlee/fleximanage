@@ -561,7 +561,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
       // Dispatch through real broker.js -> preDispatchFence -> default tunnel hydrator
       const res = await runWorkerJob(kueJob);
       expect(res.state).toBe('complete');
-      expect(findOneSpy).toHaveBeenCalledTimes(1);
+      // 3 authoritative reads: initial load, after-builder revalidation, and pre-send socket fence
+      expect(findOneSpy).toHaveBeenCalledTimes(3);
       expect(findOneAndUpdateSpy).not.toHaveBeenCalled();
 
       // Device received aggregated [remove-tunnel, add-tunnel] with exact authoritative PSKs
@@ -809,7 +810,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         side: 'deviceA',
         opId: 'op-reprov-1',
         revision: 1,
-        action: 'reprovision'
+        action: 'reprovision',
+        intent: { lifecycleGeneration: 2 }
       });
       const staleJob = await enqueueFromOutbox({
         store: outboxStore,
@@ -852,7 +854,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         const job1 = await enqueueFromOutbox({
           store: outboxStore,
@@ -910,7 +913,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         const job = await enqueueFromOutbox({
           store: outboxStore,
@@ -987,7 +991,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         const job = await enqueueFromOutbox({
           store: outboxStore,
@@ -1018,7 +1023,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         await createDurableIntent({
           store: outboxStore,
@@ -1069,7 +1075,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         const job = await enqueueFromOutbox({
           store: outboxStore,
@@ -1106,7 +1113,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         side: 'deviceA',
         opId: 'op-reprov-1',
         revision: 1,
-        action: 'reprovision'
+        action: 'reprovision',
+        intent: { lifecycleGeneration: 2 }
       });
       const job = await enqueueFromOutbox({
         store: outboxStore,
@@ -1144,7 +1152,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         side: 'deviceA',
         opId: 'op-reprov-1',
         revision: 1,
-        action: 'reprovision'
+        action: 'reprovision',
+        intent: { lifecycleGeneration: 2 }
       });
       const job1 = await enqueueFromOutbox({
         store: outboxStore,
@@ -1178,7 +1187,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         side: 'deviceA',
         opId: 'op-reprov-2',
         revision: 2,
-        action: 'reprovision'
+        action: 'reprovision',
+        intent: { lifecycleGeneration: 2 }
       });
       const job2 = await enqueueFromOutbox({
         store: outboxStore,
@@ -1208,7 +1218,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         side: 'deviceA',
         opId: 'op-reprov-1',
         revision: 1,
-        action: 'reprovision'
+        action: 'reprovision',
+        intent: { lifecycleGeneration: 2 }
       });
       const job = await enqueueFromOutbox({
         store: outboxStore,
@@ -1241,7 +1252,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         const job = await enqueueFromOutbox({
           store: outboxStore,
@@ -1279,7 +1291,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         side: 'deviceA',
         opId: 'op-reprov-1',
         revision: 1,
-        action: 'reprovision'
+        action: 'reprovision',
+        intent: { lifecycleGeneration: 2 }
       });
       const job = await enqueueFromOutbox({
         store: outboxStore,
@@ -1314,7 +1327,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         const job = await enqueueFromOutbox({
           store: outboxStore,
@@ -1374,7 +1388,7 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
         side: 'deviceA',
         revision: 1,
         action: 'reprovision',
-        intent: {}
+        intent: { lifecycleGeneration: 2 }
       };
       const fence = {
         version: 1,
@@ -1445,6 +1459,790 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
     });
   });
 
+  describe('post-builder & immediately-before-socket tunnel revalidation (Finding 1)', () => {
+    test('after-builder operationId mutation without higher outbox rev aborts as stale_rejected',
+      async () => {
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            previousUsePrivateEndpoints: false,
+            lifecycleGeneration: 2,
+            tunnelNum: 7,
+            encryptionMethod: 'psk',
+            trigger: 'reprovision'
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-1',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        // Mutate tunnel.endpointReprovision.operationId DURING async prepareTunnelAddJob
+        // (via DevicesModel.aggregate), WITHOUT inserting any higher outbox revision.
+        devicesAggregateSpy.mockImplementationOnce(() => ({
+          allowDiskUse: jest.fn(async () => {
+            const mutated = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+            mutated.endpointReprovision.operationId = 'op-reprov-superseding-no-outbox';
+            tunnelStore.set(tunnelId, mutated);
+            return [];
+          })
+        }));
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('complete');
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+        expect(record.status).toBe('stale_rejected');
+        expect(record.dispatchToken).toBeNull();
+        expect(record.requiresSyncBarrier).toBe(false);
+        expect(findOneSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      });
+
+    test('after-builder reprovision state terminal vs failed mutation without higher outbox rev',
+      async () => {
+        // Case A: terminal state ('rolled_back') during builder -> stale_rejected
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2,
+            tunnelNum: 7,
+            encryptionMethod: 'psk'
+          }
+        });
+        const jobTerminal = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-1',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        devicesAggregateSpy.mockImplementationOnce(() => ({
+          allowDiskUse: jest.fn(async () => {
+            const mutated = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+            mutated.endpointReprovision.state = 'rolled_back';
+            tunnelStore.set(tunnelId, mutated);
+            return [];
+          })
+        }));
+
+        const resTerminal = await runWorkerJob(jobTerminal);
+        expect(resTerminal.state).toBe('complete');
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+        const recTerminal = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+        expect(recTerminal.status).toBe('stale_rejected');
+        expect(recTerminal.requiresSyncBarrier).toBe(false);
+
+        // Case B: non-dispatchable 'failed' state during builder -> fails closed as 'failed'
+        const freshDoc = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+        freshDoc.endpointReprovision.operationId = 'op-reprov-2';
+        tunnelStore.set(tunnelId, freshDoc);
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-2',
+          revision: 2,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2,
+            tunnelNum: 7,
+            encryptionMethod: 'psk'
+          }
+        });
+        const jobFailed = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-2',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        devicesAggregateSpy.mockImplementationOnce(() => ({
+          allowDiskUse: jest.fn(async () => {
+            const mutated = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+            mutated.endpointReprovision.operationId = 'op-reprov-2';
+            mutated.endpointReprovision.state = 'failed';
+            tunnelStore.set(tunnelId, mutated);
+            return [];
+          })
+        }));
+
+        const resFailed = await runWorkerJob(jobFailed);
+        expect(resFailed.state).toBe('failed');
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+        const recFailed = await outboxStore.findOne({ opId: 'op-reprov-2', machineId: machineA });
+        expect(recFailed.status).toBe('failed');
+        expect(recFailed.requiresSyncBarrier).toBe(false);
+      });
+
+    test('after-builder lifecycleGeneration bump without higher rev aborts as stale_rejected',
+      async () => {
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2,
+            tunnelNum: 7,
+            encryptionMethod: 'psk'
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-1',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        devicesAggregateSpy.mockImplementationOnce(() => ({
+          allowDiskUse: jest.fn(async () => {
+            const mutated = buildAuthoritativeTunnelDoc({
+              orgId,
+              tunnelId,
+              machineA,
+              machineB,
+              lifecycleGeneration: 3
+            });
+            mutated.endpointReprovision.tunnelGeneration = 3;
+            tunnelStore.set(tunnelId, mutated);
+            return [];
+          })
+        }));
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('complete');
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+        expect(record.status).toBe('stale_rejected');
+        expect(record.requiresSyncBarrier).toBe(false);
+      });
+
+    test('pre-socket fence aborts stale tunnel mutation occurring after hydrator returns',
+      async () => {
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2,
+            tunnelNum: 7,
+            encryptionMethod: 'psk'
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-1',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        // Reads 1 (initial) and 2 (after-builder) see valid op-reprov-1.
+        // Read 3 (immediately-before-socket verifyPreSendFence) sees mutated operationId
+        // WITHOUT any higher outbox revision.
+        let readCount = 0;
+        findOneSpy.mockImplementation(() => makeChainableQuery(() => {
+          readCount += 1;
+          const doc = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+          if (readCount >= 3) {
+            doc.endpointReprovision.operationId = 'op-newer-pre-socket';
+          }
+          return doc;
+        }));
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('complete');
+        expect(readCount).toBe(3);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+        expect(record.status).toBe('stale_rejected');
+        expect(record.dispatchToken).toBeNull();
+        expect(record.requiresSyncBarrier).toBe(false);
+      });
+
+    test('pre-socket fence fails closed on non-stale DB/entity error without sending',
+      async () => {
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2,
+            tunnelNum: 7,
+            encryptionMethod: 'psk'
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-1',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        let readCount = 0;
+        findOneSpy.mockImplementation(() => makeChainableQuery(async () => {
+          readCount += 1;
+          if (readCount >= 3) {
+            throw new Error(`Mongo pre-send error near ${CANARY_PSKS.key1}`);
+          }
+          return buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+        }));
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('failed');
+        expect(readCount).toBe(3);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+        expect(record.status).toBe('failed');
+        expect(record.requiresSyncBarrier).toBe(false);
+        expect(record.lastError).not.toContain(CANARY_PSKS.key1);
+        expect(record.lastError).toContain('[REDACTED]');
+      });
+
+    test('direct verifyPreSendFence rejects stale tunnel state without higher outbox revision',
+      async () => {
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2
+          }
+        });
+        const fence = {
+          version: 1,
+          opId: 'op-reprov-1',
+          revision: 1,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          action: 'reprovision'
+        };
+        const claim = await preDispatchFence.claimForDispatch({ outboxStore, fence });
+        expect(claim.allowed).toBe(true);
+
+        // Mutate tunnel state to completed without creating any higher outbox revision
+        const mutated = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+        mutated.endpointReprovision.state = 'completed';
+        tunnelStore.set(tunnelId, mutated);
+
+        const check = await preDispatchFence.verifyPreSendFence({
+          outboxStore,
+          record: claim.record,
+          fence,
+          dispatchToken: claim.dispatchToken
+        });
+        expect(check.allowed).toBe(false);
+        expect(check.staleRevision).toBe(true);
+        expect(check.code).toBe('OPERATION_ALREADY_TERMINAL');
+      });
+
+    test('mid-dispatch pre-send fence aborts before task 2 and raises sync barrier on mutation',
+      async () => {
+        // Custom hydrator paired with tunnel pre-send validator returning 2 unaggregated tasks
+        const baseHydrator = createTunnelOperationHydrator({
+          tunnelsModel: TunnelsModel,
+          prepareTunnelRemoveJob: jest.fn(async () => [
+            [{ entity: 'agent', message: 'remove-tunnel', params: { 'tunnel-id': 7 } }],
+            [{ entity: 'agent', message: 'remove-tunnel', params: { 'tunnel-id': 7 } }]
+          ]),
+          prepareTunnelAddJob: jest.fn(async () => [
+            [{
+              entity: 'agent',
+              message: 'add-tunnel',
+              params: {
+                ipsec: {
+                  'local-sa': { 'crypto-key': CANARY_PSKS.key1, 'integr-key': CANARY_PSKS.key2 },
+                  'remote-sa': { 'crypto-key': CANARY_PSKS.key3, 'integr-key': CANARY_PSKS.key4 }
+                }
+              }
+            }],
+            [{ entity: 'agent', message: 'add-tunnel', params: {} }]
+          ])
+        });
+        const twoTaskHydrator = async (record, fence, ctx) => {
+          const aggregated = await baseHydrator(record, fence, ctx);
+          return aggregated[0].params.requests;
+        };
+        twoTaskHydrator.verifyPreSend = baseHydrator.verifyPreSend;
+        preDispatchFence.configureRuntime({
+          outboxStore,
+          hydrators: { tunnel: twoTaskHydrator }
+        });
+
+        mockDeviceSendMessage.mockImplementationOnce(async () => {
+          // After task 1 succeeds, bump lifecycleGeneration without higher outbox revision
+          const mutated = buildAuthoritativeTunnelDoc({
+            orgId,
+            tunnelId,
+            machineA,
+            machineB,
+            lifecycleGeneration: 3
+          });
+          mutated.endpointReprovision.tunnelGeneration = 3;
+          tunnelStore.set(tunnelId, mutated);
+          return { ok: 1, message: 'removed' };
+        });
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-1',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('failed');
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+        const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+        expect(record.status).toBe('ambiguous');
+        expect(record.requiresSyncBarrier).toBe(true);
+        expect(record.completedTaskCount).toBe(1);
+        expect(record.totalTaskCount).toBe(2);
+      });
+
+    test('post-revalidation dispatch lease expiry fails closed as ambiguous without sending',
+      async () => {
+        preDispatchFence.configureRuntime({
+          outboxStore,
+          dispatchLeaseMs: 40
+        });
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-reprov-1',
+          revision: 1,
+          action: 'reprovision',
+          intent: {
+            targetUsePrivateEndpoints: true,
+            lifecycleGeneration: 2
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-reprov-1',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        // Simulate the immediately-before-socket authoritative tunnel read stalling past lease
+        let readCount = 0;
+        findOneSpy.mockImplementation(() => makeChainableQuery(async () => {
+          readCount += 1;
+          if (readCount === 3) {
+            await new Promise((resolve) => setTimeout(resolve, 75));
+          }
+          return buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+        }));
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('failed');
+        expect(readCount).toBe(3);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+        expect(record.status).toBe('ambiguous');
+        expect(record.requiresSyncBarrier).toBe(true);
+        expect(record.lastError).toMatch(/dispatch_lease_expired_before_send/);
+      });
+
+    test('materialized PSK drift before socket send fails closed without sending', async () => {
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: tunnelId,
+        machineId: machineA,
+        side: 'deviceA',
+        opId: 'op-reprov-1',
+        revision: 1,
+        action: 'reprovision',
+        intent: {
+          targetUsePrivateEndpoints: true,
+          lifecycleGeneration: 2
+        }
+      });
+      const job = await enqueueFromOutbox({
+        store: outboxStore,
+        queue: deviceQueues,
+        opId: 'op-reprov-1',
+        machineId: machineA,
+        org: orgId,
+        username: 'admin'
+      });
+
+      let readCount = 0;
+      findOneSpy.mockImplementation(() => makeChainableQuery(() => {
+        readCount += 1;
+        const doc = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+        if (readCount >= 3) {
+          doc.tunnelKeys = {
+            ...CANARY_PSKS,
+            key1: '00001111222233334444555566667777'
+          };
+        }
+        return doc;
+      }));
+
+      const res = await runWorkerJob(job);
+      expect(res.state).toBe('failed');
+      expect(readCount).toBe(3);
+      expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+      const record = await outboxStore.findOne({ opId: 'op-reprov-1', machineId: machineA });
+      expect(record.status).toBe('failed');
+      expect(record.requiresSyncBarrier).toBe(false);
+      expect(record.lastError).toMatch(/drifted after task materialization/i);
+    });
+  });
+
+  describe('mandatory lifecycleGeneration & tunnel slot reuse protection (Finding 2)', () => {
+    test.each(['remove', 'add', 'reprovision', 'rollback'])(
+      'omitted intent.lifecycleGeneration fails closed for %s before loading secrets or sending',
+      async (action) => {
+        const doc = buildAuthoritativeTunnelDoc({ orgId, tunnelId, machineA, machineB });
+        doc.endpointReprovision.operationId = `op-missing-gen-${action}`;
+        if (action === 'rollback') {
+          doc.endpointReprovision.action = 'rollback';
+          doc.endpointReprovision.state = 'rollback_queued';
+          doc.endpointReprovision.targetUsePrivateEndpoints = false;
+        }
+        tunnelStore.set(tunnelId, doc);
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: `op-missing-gen-${action}`,
+          revision: 1,
+          action,
+          intent: { tunnelNum: 7 }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: `op-missing-gen-${action}`,
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('failed');
+        expect(findOneSpy).not.toHaveBeenCalled();
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({
+          opId: `op-missing-gen-${action}`,
+          machineId: machineA
+        });
+        expect(record.status).toBe('failed');
+        expect(record.requiresSyncBarrier).toBe(false);
+        expect(record.lastError).toMatch(/lifecycleGeneration/i);
+      }
+    );
+
+    test('old remove without lifecycleGeneration cannot hydrate against reused active tunnel slot',
+      async () => {
+        // Tunnel slot was deleted and reused/reactivated at lifecycleGeneration 4 with same num=7
+        const reusedDoc = buildAuthoritativeTunnelDoc({
+          orgId,
+          tunnelId,
+          machineA,
+          machineB,
+          isActive: true,
+          lifecycleGeneration: 4,
+          endpointReprovision: null
+        });
+        tunnelStore.set(tunnelId, reusedDoc);
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-old-remove-no-gen',
+          revision: 1,
+          action: 'remove',
+          intent: { tunnelNum: 7 }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-old-remove-no-gen',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('failed');
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({
+          opId: 'op-old-remove-no-gen',
+          machineId: machineA
+        });
+        expect(record.status).toBe('failed');
+        expect(record.requiresSyncBarrier).toBe(false);
+      });
+
+    test('old remove with prior lifecycleGeneration aborts as stale_rejected on reused slot',
+      async () => {
+        // Remove captured gen 2; slot was deleted (gen 3) and reused/reactivated (gen 4)
+        const reusedDoc = buildAuthoritativeTunnelDoc({
+          orgId,
+          tunnelId,
+          machineA,
+          machineB,
+          isActive: true,
+          lifecycleGeneration: 4,
+          endpointReprovision: null
+        });
+        tunnelStore.set(tunnelId, reusedDoc);
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-old-remove-gen-2',
+          revision: 1,
+          action: 'remove',
+          intent: {
+            lifecycleGeneration: 2,
+            tunnelNum: 7,
+            trigger: 'api'
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-old-remove-gen-2',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('complete');
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({
+          opId: 'op-old-remove-gen-2',
+          machineId: machineA
+        });
+        expect(record.status).toBe('stale_rejected');
+        expect(record.dispatchToken).toBeNull();
+        expect(record.requiresSyncBarrier).toBe(false);
+      });
+
+    test('remove aborts as stale_rejected if slot is reused after builder or before socket send',
+      async () => {
+        // Initial read sees deleted tunnel at generation 3 matching remove intent.
+        // Subsequent revalidation read sees slot reused/reactivated at generation 4.
+        let readCount = 0;
+        findOneSpy.mockImplementation(() => makeChainableQuery(() => {
+          readCount += 1;
+          return buildAuthoritativeTunnelDoc({
+            orgId,
+            tunnelId,
+            machineA,
+            machineB,
+            isActive: readCount >= 2,
+            lifecycleGeneration: readCount >= 2 ? 4 : 3,
+            endpointReprovision: null
+          });
+        }));
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-remove-race-slot-reuse',
+          revision: 1,
+          action: 'remove',
+          intent: {
+            lifecycleGeneration: 3,
+            tunnelNum: 7,
+            trigger: 'api'
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-remove-race-slot-reuse',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('complete');
+        expect(readCount).toBeGreaterThanOrEqual(2);
+        expect(mockDeviceSendMessage).not.toHaveBeenCalled();
+
+        const record = await outboxStore.findOne({
+          opId: 'op-remove-race-slot-reuse',
+          machineId: machineA
+        });
+        expect(record.status).toBe('stale_rejected');
+        expect(record.requiresSyncBarrier).toBe(false);
+      });
+
+    test('remove on inactive deleted tunnel succeeds when captured lifecycleGeneration matches',
+      async () => {
+        mockDeviceSendMessage.mockResolvedValue({ ok: 1, message: 'removed' });
+        const deletedDoc = buildAuthoritativeTunnelDoc({
+          orgId,
+          tunnelId,
+          machineA,
+          machineB,
+          isActive: false,
+          lifecycleGeneration: 3,
+          endpointReprovision: null
+        });
+        tunnelStore.set(tunnelId, deletedDoc);
+
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: tunnelId,
+          machineId: machineA,
+          side: 'deviceA',
+          opId: 'op-remove-deleted-gen-3',
+          revision: 1,
+          action: 'remove',
+          intent: {
+            lifecycleGeneration: 3,
+            tunnelNum: 7,
+            trigger: 'api'
+          }
+        });
+        const job = await enqueueFromOutbox({
+          store: outboxStore,
+          queue: deviceQueues,
+          opId: 'op-remove-deleted-gen-3',
+          machineId: machineA,
+          org: orgId,
+          username: 'admin'
+        });
+
+        const res = await runWorkerJob(job);
+        expect(res.state).toBe('complete');
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+        expect(mockDeviceSendMessage.mock.calls[0][2]).toEqual({
+          entity: 'agent',
+          message: 'remove-tunnel',
+          params: { 'tunnel-id': 7 }
+        });
+      });
+  });
+
   describe('legacy behavior with feature flags OFF', () => {
     test('real configs.js keeps both Phase 1 and Phase 2 flags OFF by default', () => {
       const savedFence = process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED;
@@ -1503,7 +2301,8 @@ describe('Phase 3: Production tunnel operation hydrator (broker memory-only)', (
           side: 'deviceA',
           opId: 'op-reprov-1',
           revision: 1,
-          action: 'reprovision'
+          action: 'reprovision',
+          intent: { lifecycleGeneration: 2 }
         });
         const fencedJob = await enqueueFromOutbox({
           store: outboxStore,

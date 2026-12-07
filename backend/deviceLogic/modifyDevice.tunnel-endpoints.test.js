@@ -21,7 +21,7 @@ jest.mock('./validators', () => ({
   validateDhcpConfig: jest.fn(() => ({ valid: true }))
 }));
 const mockTunnelsFind = jest.fn();
-const mockTunnelsUpdateMany = jest.fn(async () => ({}));
+const mockTunnelsUpdateMany = jest.fn(async () => ({ matchedCount: 1, modifiedCount: 1 }));
 jest.mock('../models/tunnels', () => ({
   find: mockTunnelsFind,
   updateMany: mockTunnelsUpdateMany,
@@ -408,4 +408,72 @@ describe('modifyDevice local tunnel rebuild guard and gateway-only production pa
       expect(mockTunnelsUpdateMany).not.toHaveBeenCalled();
       expect(mockAddJob).not.toHaveBeenCalled();
     });
+
+  it('R2: does not queue conflicting rebuild or clear concurrent reprovision lock ' +
+     'acquired after initial read',
+  async () => {
+    const origIfcA = makeWanIfc(ifcAId, '192.168.100.171', '129.203.198.205', '51000');
+    const origIfcB = makeWanIfc(ifcBId, '192.168.100.155', '116.147.67.118', '51001');
+    const origDevA = makeDevice(devAId, 'x4-machine', origIfcA);
+    const origDevB = makeDevice(devBId, 'x1-machine', origIfcB);
+    const newDevA = makeDevice(devAId, 'x4-machine', {
+      ...origIfcA,
+      PublicIP: '129.203.198.206',
+      PublicPort: '52000'
+    });
+
+    // Initial read sees pendingTunnelModification=false, endpointReprovision=null
+    setupDbTunnel(newDevA, origDevB, { usePrivateEndpoints: false });
+
+    // Live DB transitions concurrently to active reprovision lock before modifyDevice runs
+    const liveDbTunnel = {
+      _id: tunnelId.toString(),
+      org: orgId.toString(),
+      pendingTunnelModification: true,
+      endpointReprovision: { state: 'preparing', operationId: 'concurrent-reprov-1' }
+    };
+
+    const matchesLive = (filter) => {
+      if (filter.pendingTunnelModification?.$ne === true &&
+          liveDbTunnel.pendingTunnelModification === true) {
+        return false;
+      }
+      if (filter.pendingTunnelModification === true &&
+          liveDbTunnel.pendingTunnelModification !== true) {
+        return false;
+      }
+      const nin = filter['endpointReprovision.state']?.$nin;
+      if (Array.isArray(nin) && nin.includes(liveDbTunnel.endpointReprovision?.state)) {
+        return false;
+      }
+      return true;
+    };
+
+    mockTunnelsUpdateMany.mockImplementation(async (filter, update) => {
+      if (!matchesLive(filter)) {
+        return { matchedCount: 0, modifiedCount: 0 };
+      }
+      if (update.$set && 'pendingTunnelModification' in update.$set) {
+        liveDbTunnel.pendingTunnelModification = update.$set.pendingTunnelModification;
+      }
+      return { matchedCount: 1, modifiedCount: 1 };
+    });
+
+    await modifyDevice.apply([origDevA], { username: 'tester' }, {
+      org: orgId.toString(),
+      newDevice: newDevA
+    });
+
+    // Concurrent reprovision lock MUST remain true and NO conflicting tunnel rebuild jobs queued
+    expect(liveDbTunnel.pendingTunnelModification).toBe(true);
+    expect(mockAddJob).not.toHaveBeenCalled();
+
+    // Verify release call (if ever invoked) guards against ACTIVE_REPROVISION_STATES
+    for (const [filter, update] of mockTunnelsUpdateMany.mock.calls) {
+      if (update.$set?.pendingTunnelModification === false) {
+        expect(filter['endpointReprovision.state']?.$nin).toContain('preparing');
+        expect(filter['endpointReprovision.state']?.$nin).toContain('queued');
+      }
+    }
+  });
 });

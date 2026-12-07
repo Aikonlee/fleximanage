@@ -525,14 +525,20 @@ describe('Authorized POST /api/devices/apply targeted tunnel private-endpoint wo
     };
 
     jest.spyOn(Tunnels, 'bulkWrite').mockImplementation(async (ops) => {
+      let matchedCount = 0;
+      let modifiedCount = 0;
       for (const op of ops) {
         if (op.updateOne) {
           const targetId = op.updateOne.filter._id.toString();
           const row = tunnelStore.find(t => t._id.toString() === targetId);
-          if (row) applyMongoUpdate(row, op.updateOne.update);
+          if (row) {
+            applyMongoUpdate(row, op.updateOne.update);
+            matchedCount += 1;
+            modifiedCount += 1;
+          }
         }
       }
-      return { acknowledged: true };
+      return { acknowledged: true, matchedCount, modifiedCount };
     });
 
     jest.spyOn(Tunnels, 'findOneAndUpdate').mockImplementation((query, update) => {

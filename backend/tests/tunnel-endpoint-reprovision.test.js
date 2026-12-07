@@ -191,6 +191,12 @@ function normVal (v) {
   return v;
 }
 
+function toComparable (v) {
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === 'string') return Date.parse(v);
+  return v;
+}
+
 function matchCondition (actual, expected) {
   if (expected && typeof expected === 'object' && !(expected instanceof mongoose.Types.ObjectId) &&
       !(expected instanceof Date) && !Array.isArray(expected)) {
@@ -208,6 +214,14 @@ function matchCondition (actual, expected) {
       } else if (op === '$exists') {
         const exists = actual !== undefined;
         if (exists !== Boolean(val)) return false;
+      } else if (op === '$lte' || op === '$lt' || op === '$gte' || op === '$gt') {
+        const a = toComparable(actual);
+        const b = toComparable(val);
+        if (a == null || Number.isNaN(a)) return false;
+        if (op === '$lte' && !(a <= b)) return false;
+        if (op === '$lt' && !(a < b)) return false;
+        if (op === '$gte' && !(a >= b)) return false;
+        if (op === '$gt' && !(a > b)) return false;
       } else {
         throw new Error(`Unsupported query operator in test store: ${op}`);
       }
@@ -551,18 +565,28 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
       interfaceB: tX1X4.interfaceB.toString()
     };
 
-    mockAddJob.mockImplementation(async (machineId, username, oId, message, response) => {
+    mockAddJob.mockImplementation(async (
+      machineId, username, oId, message, response, options = {}
+    ) => {
       const id = String(1000 + nextJobSeq++);
       const job = {
         id,
         type: machineId,
         _state: 'inactive',
         _error: null,
+        _removeOnComplete: options.removeOnComplete === true,
         data: {
           message,
           response,
           metadata: { target: machineId, username, org: oId }
-        }
+        },
+        set: jest.fn((field, val, cb) => {
+          if (field === 'data') {
+            job.data = typeof val === 'string' ? JSON.parse(val) : val;
+          }
+          if (typeof cb === 'function') cb(null);
+          return job;
+        })
       };
       jobsById.set(id, job);
       return job;
@@ -1688,7 +1712,11 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
       urlPath: reprovUrl(),
       body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
     });
-    expect(fastBErrRes.status).toBe(202);
+    expect(fastBErrRes.status).toBe(502);
+    expect(fastBErrRes.body.status).toBe('failed');
+    expect(fastBErrRes.body.reprovisioned).toBe(false);
+    expect(fastBErrRes.body.rollbackRequired).toBe(true);
+    expect(fastBErrRes.body.message).toContain('Fast broker reject on B');
     expect(tX1X4.endpointReprovision.deviceB.status).toBe('failed');
     expect(tX1X4.endpointReprovision.deviceB.error).toBe('Fast broker reject on B');
     expect(tX1X4.endpointReprovision.state).toBe('failed');
@@ -1739,7 +1767,10 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
       body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
     });
     Tunnels.findOneAndUpdate.mockImplementation(origFindOneAndUpdate);
-    expect(midRaceRes.status).toBe(202);
+    expect(midRaceRes.status).toBe(502);
+    expect(midRaceRes.body.status).toBe('failed');
+    expect(midRaceRes.body.reprovisioned).toBe(false);
+    expect(midRaceRes.body.rollbackRequired).toBe(true);
     expect(injectedMidRace).toBe(true);
     // CAS refused preparing -> queued and reconciled to failed!
     expect(tX1X4.endpointReprovision.deviceB.status).toBe('removed');
@@ -1806,4 +1837,400 @@ describe('One-tunnel endpoint reprovision/rollback durable state machine', () =>
     expect(tX1X4.advancedOptions.usePrivateEndpoints).toBe(false);
     assertOtherFivePairsUntouched();
   });
+
+  it('R1: duplicate POST during live preparing/finalize (fast callback or >30s active lease) ' +
+     'returns 409 without mutation; abandoned expired lease recovers via rollback',
+  async () => {
+    const defaultAddJob = mockAddJob.getMockImplementation();
+    let releaseQueueB;
+    const queueBStarted = new Promise((resolve) => {
+      mockAddJob
+        .mockImplementationOnce(async (...args) => {
+          const jobA = await defaultAddJob(...args);
+          jobA._state = 'complete';
+          // Fast callback completes Device A while Request 1 is still preparing
+          await dispatcher.complete(jobA.id, jobA.data.response);
+          return jobA;
+        })
+        .mockImplementationOnce(async (...args) => {
+          const jobB = await defaultAddJob(...args);
+          resolve();
+          await new Promise(resolve => { releaseQueueB = resolve; });
+          jobB._state = 'complete';
+          await dispatcher.complete(jobB.id, jobB.data.response);
+          return jobB;
+        });
+    });
+
+    const req1Promise = httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    let req1Res;
+    try {
+      await queueBStarted;
+
+      // Simulate >30s elapsed on updatedAt while preparing lease is still active
+      expect(tX1X4.endpointReprovision.state).toBe('preparing');
+      expect(tX1X4.endpointReprovision.deviceA.status).toBe('completed');
+      expect(tX1X4.endpointReprovision.leaseExpiresAt).toBeTruthy();
+      tX1X4.endpointReprovision.updatedAt = new Date(Date.now() - 45000).toISOString();
+
+      const opSnapshotBeforeDup = JSON.stringify(tX1X4.endpointReprovision);
+      const getJobCallsBefore = mockGetJobById.mock.calls.length;
+
+      // Duplicate POST during live preparing/finalize returns 409 with zero mutation
+      const dupRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(dupRes.status).toBe(409);
+      expect(mockGetJobById.mock.calls.length).toBe(getJobCallsBefore);
+      expect(JSON.stringify(tX1X4.endpointReprovision)).toBe(opSnapshotBeforeDup);
+      expect(tX1X4.endpointReprovision.state).toBe('preparing');
+
+      // Concurrent rollback while preparing lease is active also returns 409 without mutation
+      const rbWhileActive = await httpRequest({
+        method: 'POST',
+        urlPath: rollbackUrl(),
+        body: { target: canaryTargetGuard() }
+      });
+      expect(rbWhileActive.status).toBe(409);
+      expect(tX1X4.endpointReprovision.state).toBe('preparing');
+    } finally {
+      if (releaseQueueB) releaseQueueB();
+      req1Res = await req1Promise;
+    }
+    expect(req1Res.status).toBe(202);
+    expect(tX1X4.endpointReprovision.state).toBe('completed');
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    expect(tX1X4.endpointReprovision.leaseExpiresAt).toBeNull();
+    assertCanaryIdentityPreserved(true);
+
+    // Abandoned preparing recovery: simulate crashed process whose lease expired
+    const staleIso = new Date(Date.now() - 120000).toISOString();
+    tX1X4.pendingTunnelModification = true;
+    tX1X4.advancedOptions.usePrivateEndpoints = false;
+    tX1X4.endpointReprovision = {
+      operationId: 'abandoned-op-1',
+      tunnelGeneration: 0,
+      action: 'reprovision',
+      state: 'preparing',
+      previousUsePrivateEndpoints: false,
+      targetUsePrivateEndpoints: true,
+      requestedBy: 'ops-admin',
+      startedAt: staleIso,
+      updatedAt: staleIso,
+      leaseExpiresAt: new Date(Date.now() - 1000).toISOString(),
+      completedAt: null,
+      lastError: '',
+      deviceA: {
+        machineId: 'x1-machine',
+        jobId: 'abandoned-a',
+        status: 'queued',
+        error: '',
+        updatedAt: staleIso
+      },
+      deviceB: {
+        machineId: 'x4-machine',
+        jobId: null,
+        status: 'pending',
+        error: '',
+        updatedAt: staleIso
+      }
+    };
+
+    // Duplicate forward POST still returns 409 without mutating abandoned op
+    const dupAbandoned = await httpRequest({
+      method: 'POST',
+      urlPath: reprovUrl(),
+      body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+    });
+    expect(dupAbandoned.status).toBe(409);
+    expect(tX1X4.endpointReprovision.state).toBe('preparing');
+
+    // Readback reports rollbackRequired=true, inFlight=false for expired lease
+    const abandonedReadback = await httpRequest({
+      method: 'GET',
+      urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+    });
+    expect(abandonedReadback.status).toBe(200);
+    expect(abandonedReadback.body.readback.rollbackRequired).toBe(true);
+    expect(abandonedReadback.body.readback.inFlight).toBe(false);
+
+    // Rollback recovers abandoned preparing op and restores both devices
+    mockAddJob.mockClear();
+    const rbRecovered = await httpRequest({
+      method: 'POST',
+      urlPath: rollbackUrl(),
+      body: { target: canaryTargetGuard() }
+    });
+    expect(rbRecovered.status).toBe(202);
+    expect(rbRecovered.body.ids).toHaveLength(2);
+    const [rbA, rbB] = rbRecovered.body.ids;
+    await dispatcher.complete(rbA, jobsById.get(rbA).data.response);
+    await dispatcher.complete(rbB, jobsById.get(rbB).data.response);
+    expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+    expect(tX1X4.pendingTunnelModification).toBe(false);
+    assertCanaryIdentityPreserved(false);
+    assertOtherFivePairsUntouched();
+  });
+
+  it('R4: distinguishes Redis/queue getJobById error (unknown) from confirmed absence (missing)',
+    async () => {
+      const startRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(startRes.status).toBe(202);
+
+      // Simulate Redis error during strict getJobById lookup
+      mockGetJobById.mockRejectedValue(new Error('ECONNREFUSED redis unavailable'));
+
+      const statusRes = await httpRequest({
+        method: 'GET',
+        urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+      });
+      expect(statusRes.status).toBe(200);
+      expect(statusRes.body.readback.deviceA.queueJobState).toBe('unknown');
+      expect(statusRes.body.readback.deviceB.queueJobState).toBe('unknown');
+      expect(statusRes.body.readback.rollbackRequired).toBe(false);
+      expect(statusRes.body.readback.inFlight).toBe(true);
+
+      // Strict lookup flag must be passed to getJobById
+      expect(mockGetJobById).toHaveBeenCalledWith(startRes.body.ids[0], true);
+
+      // Reconcile / rollback during Redis outage MUST NOT falsely mark sides removed/failed
+      const rbDuringOutage = await httpRequest({
+        method: 'POST',
+        urlPath: rollbackUrl(),
+        body: { target: canaryTargetGuard() }
+      });
+      expect(rbDuringOutage.status).toBe(409);
+      expect(tX1X4.endpointReprovision.state).toBe('queued');
+      expect(tX1X4.endpointReprovision.deviceA.status).toBe('queued');
+      expect(tX1X4.endpointReprovision.deviceB.status).toBe('queued');
+    });
+
+  it('R5: uses removeOnComplete:true with durable DB terminal status and scrubs PSK on failure',
+    async () => {
+      const startRes = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(startRes.status).toBe(202);
+      expect(mockAddJob).toHaveBeenCalledTimes(2);
+      for (const call of mockAddJob.mock.calls) {
+        expect(call[5].removeOnComplete).toBe(true);
+      }
+
+      const [jobAId, jobBId] = startRes.body.ids;
+      const jobA = jobsById.get(jobAId);
+      const jobB = jobsById.get(jobBId);
+
+      // Simulate Kue removing completed jobs from Redis upon completion
+      await dispatcher.complete(jobAId, jobA.data.response);
+      jobsById.delete(jobAId);
+      await dispatcher.complete(jobBId, jobB.data.response);
+      jobsById.delete(jobBId);
+
+      // Durable terminal status preserved in DB; readback shows converged and no rollbackRequired
+      expect(tX1X4.endpointReprovision.state).toBe('completed');
+      expect(tX1X4.pendingTunnelModification).toBe(false);
+      const doneReadback = await httpRequest({
+        method: 'GET',
+        urlPath: `/api/tunnels/${tX1X4._id.toString()}/endpoint-reprovision?org=${orgId.toString()}`
+      });
+      expect(doneReadback.status).toBe(200);
+      expect(doneReadback.body.readback.converged).toBe(true);
+      expect(doneReadback.body.readback.rollbackRequired).toBe(false);
+      expect(doneReadback.body.readback.deviceA.dbStatus).toBe('completed');
+      expect(doneReadback.body.readback.deviceA.queueJobState).toBe('removed_on_complete');
+      expect(doneReadback.body.readback.deviceB.queueJobState).toBe('removed_on_complete');
+      assertNoKeysLeaked(doneReadback.raw);
+
+      // Start rollback and fail Job B -> failed job remaining in Redis MUST have PSK scrubbed
+      mockAddJob.mockClear();
+      const rbRes = await httpRequest({
+        method: 'POST',
+        urlPath: rollbackUrl(),
+        body: { target: canaryTargetGuard() }
+      });
+      expect(rbRes.status).toBe(202);
+      const [, rbJobBId] = rbRes.body.ids;
+      const rbJobB = jobsById.get(rbJobBId);
+      rbJobB._state = 'failed';
+      await dispatcher.error(rbJobBId, rbJobB.data.response);
+
+      expect(rbJobB.set).toHaveBeenCalledWith('data', expect.any(String), expect.any(Function));
+      assertNoKeysLeaked(rbJobB.data);
+    });
+
+  it('R6: fast side failure during rollback finalize reports 502 rollback_failed, not 202 pending',
+    async () => {
+      // Move canary to private first
+      const fwd = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      await dispatcher.complete(fwd.body.ids[0], jobsById.get(fwd.body.ids[0]).data.response);
+      await dispatcher.complete(fwd.body.ids[1], jobsById.get(fwd.body.ids[1]).data.response);
+      expect(tX1X4.endpointReprovision.state).toBe('completed');
+
+      const defaultAddJob = mockAddJob.getMockImplementation();
+      mockAddJob.mockClear();
+      mockAddJob
+        .mockImplementationOnce(defaultAddJob)
+        .mockImplementationOnce(async (...args) => {
+          const jobB = await defaultAddJob(...args);
+          jobB._state = 'failed';
+          await dispatcher.error(jobB.id, {
+            ...jobB.data.response,
+            data: {
+              ...jobB.data.response.data,
+              error: 'Fast rollback failure on B'
+            }
+          });
+          return jobB;
+        });
+
+      const rbFastFail = await httpRequest({
+        method: 'POST',
+        urlPath: rollbackUrl(),
+        body: { target: canaryTargetGuard() }
+      });
+      expect(rbFastFail.status).toBe(502);
+      expect(rbFastFail.body.status).toBe('rollback_failed');
+      expect(rbFastFail.body.reprovisioned).toBe(false);
+      expect(rbFastFail.body.rollbackRequired).toBe(true);
+      expect(rbFastFail.body.message).toContain('Fast rollback failure on B');
+      expect(tX1X4.endpointReprovision.state).toBe('rollback_failed');
+      expect(tX1X4.pendingTunnelModification).toBe(true);
+    });
+
+  it('R7: backward-compatibility for legacy tunnels missing lifecycleGeneration/tunnelGeneration',
+    async () => {
+      // 1. Legacy active tunnel with missing lifecycleGeneration completes reprovision + rollback
+      delete tX1X4.lifecycleGeneration;
+      const startLegacy = await httpRequest({
+        method: 'POST',
+        urlPath: reprovUrl(),
+        body: { usePrivateEndpoints: true, target: canaryTargetGuard() }
+      });
+      expect(startLegacy.status).toBe(202);
+      const [legA, legB] = startLegacy.body.ids;
+      await dispatcher.complete(legA, jobsById.get(legA).data.response);
+      await dispatcher.complete(legB, jobsById.get(legB).data.response);
+      expect(tX1X4.endpointReprovision.state).toBe('completed');
+      expect(tX1X4.pendingTunnelModification).toBe(false);
+      assertCanaryIdentityPreserved(true);
+
+      // 2. Legacy in-flight doc missing both lifecycleGeneration and op tunnelGeneration
+      const nowIso = new Date().toISOString();
+      delete tX1X4.lifecycleGeneration;
+      tX1X4.pendingTunnelModification = true;
+      tX1X4.advancedOptions.usePrivateEndpoints = false;
+      tX1X4.endpointReprovision = {
+        operationId: 'legacy-inflight-op',
+        action: 'reprovision',
+        state: 'queued',
+        previousUsePrivateEndpoints: false,
+        targetUsePrivateEndpoints: true,
+        requestedBy: 'ops-admin',
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+        lastError: '',
+        deviceA: {
+          machineId: 'x1-machine',
+          jobId: 'leg-job-a',
+          status: 'queued',
+          error: '',
+          updatedAt: nowIso
+        },
+        deviceB: {
+          machineId: 'x4-machine',
+          jobId: 'leg-job-b',
+          status: 'queued',
+          error: '',
+          updatedAt: nowIso
+        }
+      };
+
+      // Legacy callback missing tunnelGeneration on gen-0 legacy doc completes and commits cleanly
+      await dispatcher.complete('leg-job-a', {
+        method: 'tunnelEndpointReprovision',
+        data: {
+          tunnelId: tX1X4._id.toString(),
+          org: orgId.toString(),
+          operationId: 'legacy-inflight-op',
+          side: 'deviceA'
+        }
+      });
+      expect(tX1X4.endpointReprovision.deviceA.status).toBe('completed');
+      await dispatcher.complete('leg-job-b', {
+        method: 'tunnelEndpointReprovision',
+        data: {
+          tunnelId: tX1X4._id.toString(),
+          org: orgId.toString(),
+          operationId: 'legacy-inflight-op',
+          side: 'deviceB'
+        }
+      });
+      expect(tX1X4.endpointReprovision.state).toBe('completed');
+      expect(tX1X4.pendingTunnelModification).toBe(false);
+      assertCanaryIdentityPreserved(true);
+
+      // 3. Legacy failed doc missing lifecycleGeneration + tunnelGeneration rolls back cleanly
+      delete tX1X4.lifecycleGeneration;
+      tX1X4.pendingTunnelModification = true;
+      tX1X4.advancedOptions.usePrivateEndpoints = false;
+      tX1X4.endpointReprovision = {
+        operationId: 'legacy-failed-op',
+        action: 'reprovision',
+        state: 'queued',
+        previousUsePrivateEndpoints: false,
+        targetUsePrivateEndpoints: true,
+        requestedBy: 'ops-admin',
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+        lastError: '',
+        deviceA: {
+          machineId: 'x1-machine',
+          jobId: 'leg-fail-a',
+          status: 'completed',
+          error: '',
+          updatedAt: nowIso
+        },
+        deviceB: {
+          machineId: 'x4-machine',
+          jobId: 'leg-fail-b',
+          status: 'queued',
+          error: '',
+          updatedAt: nowIso
+        }
+      };
+      jobsById.set('leg-fail-b', { id: 'leg-fail-b', _state: 'failed', _error: 'Timeout' });
+
+      mockAddJob.mockClear();
+      const rbLegacy = await httpRequest({
+        method: 'POST',
+        urlPath: rollbackUrl(),
+        body: { target: canaryTargetGuard() }
+      });
+      expect(rbLegacy.status).toBe(202);
+      const [rbLA, rbLB] = rbLegacy.body.ids;
+      await dispatcher.complete(rbLA, jobsById.get(rbLA).data.response);
+      await dispatcher.complete(rbLB, jobsById.get(rbLB).data.response);
+      expect(tX1X4.endpointReprovision.state).toBe('rolled_back');
+      expect(tX1X4.pendingTunnelModification).toBe(false);
+      assertCanaryIdentityPreserved(false);
+      assertOtherFivePairsUntouched();
+    });
 });

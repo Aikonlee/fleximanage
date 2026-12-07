@@ -21,6 +21,8 @@ const deviceQueues = require('../utils/deviceQueue')(
   configs.get('redisUrl')
 );
 const {
+  ACTIVE_REPROVISION_STATES,
+  hasActiveTunnelOperation,
   prepareTunnelAddJob,
   prepareTunnelRemoveJob
 } = require('../deviceLogic/tunnels');
@@ -673,9 +675,9 @@ const queueModifyDeviceJob = async (
         continue;
       }
       // this could happen if both interfaces are modified at the same time
-      // we need to skip adding duplicated jobs
-      if (tunnel.pendingTunnelModification) {
-        logger.warn('The tunnel is rebuilt from another modification request', {
+      // or if an endpoint reprovision/rollback operation holds the tunnel lock
+      if (hasActiveTunnelOperation(tunnel)) {
+        logger.warn('The tunnel is rebuilt from another modification or reprovision request', {
           params: loggerParams
         });
         continue;
@@ -757,11 +759,24 @@ const queueModifyDeviceJob = async (
         continue;
       }
 
-      _addTunnelTasks(tasks, tunnel, removeTasksDeviceA, removeTasksDeviceB);
-      _addTunnelTasks(tasks, tunnel, addTasksDeviceA, addTasksDeviceB);
+      const lockResult = await setTunnelsPendingInDB([tunnel._id], org, true);
+      const lockAcquired = Boolean(
+        lockResult && (
+          (typeof lockResult.modifiedCount === 'number' && lockResult.modifiedCount > 0) ||
+          (lockResult.modifiedCount === undefined &&
+            typeof lockResult.nModified === 'number' && lockResult.nModified > 0)
+        )
+      );
+      if (!lockAcquired) {
+        logger.warn('Skipping tunnel rebuild: concurrent modification or reprovision lock active', {
+          params: loggerParams
+        });
+        continue;
+      }
 
       modifiedTunnelIds.push(tunnel._id);
-      await setTunnelsPendingInDB([tunnel._id], org, true);
+      _addTunnelTasks(tasks, tunnel, removeTasksDeviceA, removeTasksDeviceB);
+      _addTunnelTasks(tasks, tunnel, addTasksDeviceA, addTasksDeviceB);
     }
 
     // at this point, list of jobs is ready.
@@ -850,8 +865,21 @@ const setJobPendingInDB = (deviceID, org, flag) => {
  * @return {Promise}          a promise for updating the flab in the database
  */
 const setTunnelsPendingInDB = (tunnelIDs, org, flag) => {
+  const filter = flag
+    ? {
+        _id: { $in: tunnelIDs },
+        org: org,
+        pendingTunnelModification: { $ne: true },
+        'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+      }
+    : {
+        _id: { $in: tunnelIDs },
+        org: org,
+        pendingTunnelModification: true,
+        'endpointReprovision.state': { $nin: ACTIVE_REPROVISION_STATES }
+      };
   return tunnelsModel.updateMany(
-    { _id: { $in: tunnelIDs }, org: org },
+    filter,
     { $set: { pendingTunnelModification: flag } },
     { upsert: false }
   );

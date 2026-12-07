@@ -179,6 +179,10 @@ const endpointReprovisionSchema = new Schema({
     type: Date,
     default: null
   },
+  leaseExpiresAt: {
+    type: Date,
+    default: null
+  },
   completedAt: {
     type: Date,
     default: null

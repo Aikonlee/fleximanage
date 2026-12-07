@@ -754,13 +754,24 @@ class DeviceQueues {
 
   /**
    * Returns the job object according to the job id.
-   * @param  {string}  jobId  Id of the job to be retrieved
+   * When strict=true, resolves null only for confirmed missing jobs and rejects
+   * on Redis/queue errors so callers can distinguish unknown from absent.
+   * @param  {string}  jobId   Id of the job to be retrieved
+   * @param  {boolean} strict  Whether to propagate non-missing queue errors
    */
   getJobById (jobId, strict = false) {
     return new Promise((resolve, reject) => {
-      kue.Job.get(jobId, async (err, job) => {
-        if (err) resolve(null);
-        return resolve(job);
+      kue.Job.get(jobId, (err, job) => {
+        if (err) {
+          const msg = typeof err === 'string' ? err : err?.message;
+          const isConfirmedMissing = typeof msg === 'string' &&
+            /^job ".*" doesnt exist$/.test(msg);
+          if (strict && !isConfirmedMissing) {
+            return reject(err);
+          }
+          return resolve(null);
+        }
+        return resolve(job || null);
       });
     });
   }

@@ -10,7 +10,11 @@ jest.mock('../models/tunnelids', () => ({}));
 jest.mock('../models/devices', () => ({ devices: {} }));
 jest.mock('../models/peers', () => ({}));
 jest.mock('../models/validators', () => ({ validateOSPFArea: jest.fn() }));
-jest.mock('../utils/deviceQueue', () => () => ({}));
+const mockAddJob = jest.fn(async (machineId) => ({
+  id: `job-${machineId}`,
+  data: { message: { tasks: [{ params: { 'tunnel-id': 1 } }] } }
+}));
+jest.mock('../utils/deviceQueue', () => () => ({ addJob: mockAddJob }));
 jest.mock('../logging/logging', () => () => mockLogger);
 jest.mock('../notifications/notifications', () => () => ({
   resolveNotificationsOfDeletedTunnels: jest.fn().mockResolvedValue()
@@ -183,4 +187,54 @@ describe('applyTunnelDel error confidentiality', () => {
     expect(logged).not.toContain('"stack"');
     expect(logged).not.toContain(SECRET);
   });
+});
+
+describe('applyTunnelDel bulkWrite CAS mismatch fail-closed', () => {
+  const makeActiveTunnel = (over = {}) => makeTunnel({
+    isPending: false,
+    isActive: true,
+    advancedOptions: { routing: 'ospf' },
+    interfaceA: 'ifcA1',
+    interfaceB: 'ifcB1',
+    deviceA: {
+      _id: 'devA1',
+      machineId: 'A',
+      hostname: 'devA',
+      staticroutes: [],
+      interfaces: [{ _id: 'ifcA1', name: 'wan0' }]
+    },
+    deviceB: {
+      _id: 'devB1',
+      machineId: 'B',
+      hostname: 'devB',
+      staticroutes: [],
+      interfaces: [{ _id: 'ifcB1', name: 'wan0' }]
+    },
+    ...over
+  });
+
+  test('R3: fails closed with zero remove jobs queued and exposes CAS mismatch on 0 modified',
+    async () => {
+      tunnelsModel.bulkWrite.mockResolvedValue({ matchedCount: 0, modifiedCount: 0 });
+      const res = await run(makeActiveTunnel());
+
+      expect(tunnelsModel.bulkWrite).toHaveBeenCalledTimes(1);
+      expect(mockAddJob).not.toHaveBeenCalled();
+      expect(res.ids).toEqual([]);
+      expect(res.status).toBe('partially completed');
+      expect(res.dbUpdate).toEqual({
+        requested: 1,
+        matchedCount: 0,
+        modifiedCount: 0,
+        casMismatch: true
+      });
+      expect(res.message).toContain('modification/reprovision');
+    });
+
+  test('R3: fails closed and propagates error without queuing remove jobs when bulkWrite throws',
+    async () => {
+      tunnelsModel.bulkWrite.mockRejectedValue(new Error('mongo write error'));
+      await expect(run(makeActiveTunnel())).rejects.toThrow('mongo write error');
+      expect(mockAddJob).not.toHaveBeenCalled();
+    });
 });

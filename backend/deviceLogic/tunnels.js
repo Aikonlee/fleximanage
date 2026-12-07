@@ -1639,20 +1639,40 @@ const updateTunnelIsConnected = (
 };
 
 const bulkUpdate = async (updateOps) => {
-  if (updateOps.length) {
-    try {
-      const { matchedCount, modifiedCount } = await tunnelsModel.bulkWrite(updateOps);
-      if (modifiedCount !== updateOps.length) {
-        logger.error('Updated tunnels count does not match requested',
-          { params: { matchedCount, modifiedCount, updateOps } }
-        );
-      }
-    } catch (err) {
-      logger.warn('Failed to update tunnels in database', {
-        params: { message: err.message }
+  if (!updateOps.length) {
+    return {
+      requested: 0,
+      matchedCount: 0,
+      modifiedCount: 0,
+      casMismatch: false
+    };
+  }
+  try {
+    const result = await tunnelsModel.bulkWrite(updateOps);
+    const matchedCount = typeof result?.matchedCount === 'number' ? result.matchedCount : 0;
+    const modifiedCount = typeof result?.modifiedCount === 'number' ? result.modifiedCount : 0;
+    const casMismatch = matchedCount !== updateOps.length || modifiedCount !== updateOps.length;
+    if (casMismatch) {
+      logger.error('Updated tunnels count does not match requested (CAS mismatch)', {
+        params: {
+          requested: updateOps.length,
+          matchedCount,
+          modifiedCount
+        }
       });
     }
-  };
+    return {
+      requested: updateOps.length,
+      matchedCount,
+      modifiedCount,
+      casMismatch
+    };
+  } catch (err) {
+    logger.warn('Failed to update tunnels in database', {
+      params: { message: err.message }
+    });
+    throw err;
+  }
 };
 
 /**
@@ -1744,25 +1764,67 @@ const applyTunnelDel = async (devices, user, data) => {
     const org = await resolveOrgForTunnelDeletion(tunnelsArray[0].org, data.org);
     const userName = user.username;
 
-    const delPromises = [];
+    const reasons = [];
+    const addReason = (msg) => {
+      if (msg && !reasons.includes(msg)) {
+        reasons.push(msg);
+      }
+    };
+
+    const eligible = [];
     const updateOps = [];
     tunnelsArray.forEach(tunnel => {
       try {
-        const delPromise = delTunnel(tunnel, userName, org, updateOps);
-        delPromises.push(delPromise);
+        const op = prepareTunnelDeletionOp(tunnel, org);
+        eligible.push(tunnel);
+        updateOps.push(op);
       } catch (err) {
         logger.error('Delete tunnel error',
           { params: { tunnelID: tunnel._id, error: err.message } }
         );
+        addReason(err.message);
       }
     });
+
+    // Fail closed: atomically deactivate eligible tunnels in DB BEFORE queueing remove jobs
+    const dbUpdate = await bulkUpdate(updateOps);
+    let confirmedTunnels = [];
+    if (!dbUpdate.casMismatch) {
+      confirmedTunnels = eligible;
+    } else {
+      addReason(
+        'Cannot delete tunnel because it is no longer active or a ' +
+        'modification/reprovision operation became active concurrently'
+      );
+      if (dbUpdate.modifiedCount > 0 && typeof tunnelsModel.find === 'function') {
+        try {
+          const eligibleIds = eligible.map(t => t._id);
+          const inactiveRows = await tunnelsModel.find({
+            _id: { $in: eligibleIds },
+            org: org._id,
+            isActive: false
+          });
+          if (Array.isArray(inactiveRows) && inactiveRows.length === dbUpdate.modifiedCount) {
+            const inactiveIdSet = new Set(inactiveRows.map(r => String(r._id)));
+            confirmedTunnels = eligible.filter(t => inactiveIdSet.has(String(t._id)));
+          }
+        } catch (verifyErr) {
+          logger.error('Failed to verify partially deactivated tunnels after CAS mismatch', {
+            params: { error: verifyErr.message }
+          });
+        }
+      }
+    }
+
+    const delPromises = confirmedTunnels.map(tunnel =>
+      queueDeletedTunnelRemoval(tunnel, userName)
+    );
 
     if (delPromises.length > 1000) {
       logger.debug('More than 1000 jobs in progress', { params: { tunnels: delPromises.length } });
       const message = 'More than 1000 jobs in progress, check the result on the Jobs page.';
       Promise.allSettled(delPromises).then(promiseStatus => {
         let failed = 0;
-        bulkUpdate(updateOps);
         promiseStatus.forEach(elem => {
           if (elem.status !== 'fulfilled') {
             failed++;
@@ -1776,30 +1838,35 @@ const applyTunnelDel = async (devices, user, data) => {
           { params: { completed, failed, durationMs: Date.now() - startedAt } }
         );
       });
-      return { ids: [], status: 'unknown', message };
+      return { ids: [], status: 'unknown', message, dbUpdate };
     }
 
     const promiseStatus = await Promise.allSettled(delPromises);
-    bulkUpdate(updateOps);
 
-    const { fulfilled, reasons } = promiseStatus.reduce(({ fulfilled, reasons }, elem) => {
-      if (elem.status === 'fulfilled') {
-        const job = elem.value;
-        if (job && Array.isArray(job) && job.length > 0) {
-          fulfilled.push(...job);
-        }
-      } else {
-        const errorMsg = elem.reason && typeof elem.reason === 'object'
-          ? elem.reason.message
-          : String(elem.reason);
-        if (!reasons.includes(errorMsg)) {
-          reasons.push(errorMsg);
-        }
-      };
-      return { fulfilled, reasons };
-    }, { fulfilled: [], reasons: [] });
-    const status = fulfilled.length < tunnelsArray.length
-      ? 'partially completed' : 'completed';
+    const { fulfilled, succeededCount } = promiseStatus.reduce(
+      ({ fulfilled, succeededCount }, elem) => {
+        if (elem.status === 'fulfilled') {
+          succeededCount += 1;
+          const job = elem.value;
+          if (job && Array.isArray(job) && job.length > 0) {
+            fulfilled.push(...job);
+          }
+        } else {
+          const errorMsg = elem.reason && typeof elem.reason === 'object'
+            ? elem.reason.message
+            : String(elem.reason);
+          addReason(errorMsg);
+        };
+        return { fulfilled, succeededCount };
+      },
+      { fulfilled: [], succeededCount: 0 }
+    );
+    const hasIncompleteDeletion = (
+      reasons.length > 0 ||
+      dbUpdate.casMismatch ||
+      succeededCount < tunnelsArray.length
+    );
+    const status = hasIncompleteDeletion ? 'partially completed' : 'completed';
 
     const ids = fulfilled.map(job => job && job.id ? job.id : null).filter(id => id);
     let message = 'tunnel deletion jobs added.';
@@ -1813,14 +1880,19 @@ const applyTunnelDel = async (devices, user, data) => {
     }
 
     const deletedTunnelNumbers = fulfilled
-      .filter(job => job && job.data && job.data.message && job.data.message.tasks && job.data.message.tasks[0])
+      .filter(job => job?.data?.message?.tasks?.[0])
       .map(job => job.data.message.tasks[0].params['tunnel-id'].toString());
 
     // resolve tunnel notifications
     await notificationsMgr.resolveNotificationsOfDeletedTunnels(
       deletedTunnelNumbers, data.org, true);
 
-    return { ids: fulfilled.filter(job => job && job.id).map(job => job.id), status, message };
+    return {
+      ids: fulfilled.filter(job => job && job.id).map(job => job.id),
+      status,
+      message,
+      dbUpdate
+    };
   } else {
     logger.error('Delete tunnels failed. No tunnels\' ids provided or no devices found',
       { params: { tunnelIds, devices } });
@@ -1829,14 +1901,10 @@ const applyTunnelDel = async (devices, user, data) => {
 };
 
 /**
- * Deletes a single tunnel.
- * @param  {object}   tunnel     the tunnel object
- * @param  {string}   user       the user id of the requesting user
- * @param  {string}   org        the user's organization
- * @return {array}    jobs created
+ * Validates a single tunnel for deletion and constructs its atomic CAS deactivation op.
  */
-const delTunnel = async (tunnel, user, org, updateOps) => {
-  const { _id, isPending, num, deviceA, deviceB, peer } = tunnel;
+const prepareTunnelDeletionOp = (tunnel, org) => {
+  const { _id, num, deviceA, deviceB } = tunnel;
 
   if (hasActiveTunnelOperation(tunnel)) {
     throw new Error(
@@ -1845,7 +1913,6 @@ const delTunnel = async (tunnel, user, org, updateOps) => {
   }
 
   // Check if tunnel used by any static route
-  // const organization = await organizations.findOne({ _id: org }).lean();
   const { ip1, ip2 } = generateTunnelParams(num, org.tunnelRange);
   [...(deviceA?.staticroutes ?? []), ...(deviceB?.staticroutes ?? [])].forEach(s => {
     if ([ip1, ip2].includes(s.gateway)) {
@@ -1861,7 +1928,7 @@ const delTunnel = async (tunnel, user, org, updateOps) => {
     }
   });
 
-  updateOps.push({
+  return {
     updateOne: {
       filter: {
         _id,
@@ -1884,7 +1951,15 @@ const delTunnel = async (tunnel, user, org, updateOps) => {
       },
       upsert: false
     }
-  });
+  };
+};
+
+/**
+ * Queues remove-tunnel jobs and clears in-memory status for a tunnel already
+ * atomically deactivated in MongoDB.
+ */
+const queueDeletedTunnelRemoval = async (tunnel, user) => {
+  const { isPending, num, deviceA, deviceB, peer } = tunnel;
 
   let tunnelJobs = [];
 
@@ -2650,5 +2725,6 @@ module.exports = {
   prepareTunnelRemoveJob: prepareTunnelRemoveJob,
   sendAddTunnelsJobs: sendAddTunnelsJobs,
   getTunnelConfigDependencies: getTunnelConfigDependencies,
-  ACTIVE_REPROVISION_STATES: ACTIVE_REPROVISION_STATES
+  ACTIVE_REPROVISION_STATES: ACTIVE_REPROVISION_STATES,
+  hasActiveTunnelOperation: hasActiveTunnelOperation
 };

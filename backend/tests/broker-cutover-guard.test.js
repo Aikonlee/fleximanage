@@ -109,8 +109,73 @@ const preDispatchFence = require('../broker/preDispatchFence');
 const tunnelEndpointReprovision = require('../deviceLogic/tunnelEndpointReprovision');
 const cutoverGuard = require('../broker/cutoverGuard');
 
+// Faithful in-memory transactional Mongo connection mock supporting replica-set sessions
+function createInMemoryTransactionDb () {
+  const activeSessions = new Set();
+  const createdSessions = [];
+
+  const db = {
+    _sessions: createdSessions,
+    _activeSessions: activeSessions,
+    startSession: jest.fn(async () => {
+      const staged = [];
+      let inTxn = false;
+      let ended = false;
+      let txOptions = null;
+
+      const session = {
+        id: `mock-session-${createdSessions.length + 1}`,
+        _db: db,
+        _staged: staged,
+        get txOptions () {
+          return txOptions;
+        },
+        inTransaction: jest.fn(() => inTxn),
+        startTransaction: jest.fn((options = {}) => {
+          if (ended) throw new Error('Cannot start transaction on ended session');
+          if (inTxn) throw new Error('Transaction already in progress');
+          inTxn = true;
+          txOptions = options;
+          activeSessions.add(session);
+        }),
+        commitTransaction: jest.fn(async () => {
+          if (!inTxn) throw new Error('No transaction in progress');
+          // Verify unique scope constraints atomically at commit time
+          for (const entry of staged) {
+            if (entry.targetDocs.some((d) => d.scope === entry.doc.scope)) {
+              const err = new Error('E11000 duplicate key error: scope');
+              err.code = 11000;
+              throw err;
+            }
+          }
+          for (const entry of staged) {
+            entry.targetDocs.push(entry.doc);
+          }
+          staged.length = 0;
+          inTxn = false;
+          activeSessions.delete(session);
+        }),
+        abortTransaction: jest.fn(async () => {
+          staged.length = 0;
+          inTxn = false;
+          activeSessions.delete(session);
+        }),
+        endSession: jest.fn(async () => {
+          staged.length = 0;
+          inTxn = false;
+          ended = true;
+          activeSessions.delete(session);
+        })
+      };
+      createdSessions.push(session);
+      return session;
+    })
+  };
+  return db;
+}
+
 // Faithful in-memory Mongo CAS store for DispatchCutoverState
-function createInMemoryCutoverStore () {
+function createInMemoryCutoverStore ({ db = null } = {}) {
   const docs = [];
 
   const matches = (doc, filter = {}) => {
@@ -147,34 +212,72 @@ function createInMemoryCutoverStore () {
   };
 
   return {
+    db,
     _docs: docs,
     async findOne (filter) {
       const found = docs.find((d) => matches(d, filter));
       return clone(found);
     },
-    async create (doc) {
-      if (docs.some((d) => d.scope === doc.scope)) {
-        const err = new Error('E11000 duplicate key error: scope');
-        err.code = 11000;
-        throw err;
+    async create (docOrDocs, options = {}) {
+      const isArray = Array.isArray(docOrDocs);
+      const session = options && options.session ? options.session : null;
+      if (session && !isArray) {
+        throw new Error(
+          'Mongoose Model.create() requires an array as the first argument when passing { session }'
+        );
       }
-      const defaultGate = {
-        attested: false,
-        attestedBy: '',
-        attestedAt: null,
-        drainingEpoch: null,
-        oldWorkersTerminatedConfirmed: false,
-        kueDrainVerifiedConfirmed: false,
-        attestationTicket: '',
-        notes: ''
-      };
-      const stored = {
-        _id: new mongoose.Types.ObjectId(),
-        ...doc,
-        quiescenceGate: doc.quiescenceGate ? { ...doc.quiescenceGate } : defaultGate
-      };
-      docs.push(stored);
-      return clone(stored);
+      const items = isArray ? docOrDocs : [docOrDocs];
+      const results = [];
+      for (const doc of items) {
+        if (session && session.inTransaction()) {
+          // Check write conflict against any other active uncommitted transaction on same scope
+          for (const other of session._db._activeSessions) {
+            if (other !== session && other._staged.some(
+              (s) => s.targetDocs === docs && s.doc.scope === doc.scope
+            )) {
+              const conflictErr = new Error('WriteConflict during concurrent transaction');
+              conflictErr.code = 112;
+              conflictErr.codeName = 'WriteConflict';
+              conflictErr.errorLabels = ['TransientTransactionError'];
+              throw conflictErr;
+            }
+          }
+          if (
+            docs.some((d) => d.scope === doc.scope) ||
+            session._staged.some((s) => s.targetDocs === docs && s.doc.scope === doc.scope)
+          ) {
+            const err = new Error('E11000 duplicate key error: scope');
+            err.code = 11000;
+            throw err;
+          }
+        } else if (docs.some((d) => d.scope === doc.scope)) {
+          const err = new Error('E11000 duplicate key error: scope');
+          err.code = 11000;
+          throw err;
+        }
+        const defaultGate = {
+          attested: false,
+          attestedBy: '',
+          attestedAt: null,
+          drainingEpoch: null,
+          oldWorkersTerminatedConfirmed: false,
+          kueDrainVerifiedConfirmed: false,
+          attestationTicket: '',
+          notes: ''
+        };
+        const stored = {
+          _id: new mongoose.Types.ObjectId(),
+          ...doc,
+          quiescenceGate: doc.quiescenceGate ? { ...doc.quiescenceGate } : defaultGate
+        };
+        if (session && session.inTransaction()) {
+          session._staged.push({ targetDocs: docs, doc: stored });
+        } else {
+          docs.push(stored);
+        }
+        results.push(clone(stored));
+      }
+      return isArray ? results : results[0];
     },
     async findOneAndUpdate (filter, update, options = {}) {
       const idx = docs.findIndex((d) => matches(d, filter));
@@ -187,7 +290,7 @@ function createInMemoryCutoverStore () {
 }
 
 // Faithful in-memory Mongo store for DispatchCutoverMarker (durable monotonic watermark)
-function createInMemoryMarkerStore () {
+function createInMemoryMarkerStore ({ db = null } = {}) {
   const docs = [];
 
   const matches = (doc, filter = {}) => {
@@ -208,20 +311,57 @@ function createInMemoryMarkerStore () {
   };
 
   return {
+    db,
     _docs: docs,
     async findOne (filter = {}) {
       const found = docs.find((d) => matches(d, filter));
       return found ? { ...found } : null;
     },
-    async create (doc) {
-      if (docs.some((d) => d.scope === doc.scope)) {
-        const err = new Error('E11000 duplicate key error: scope');
-        err.code = 11000;
-        throw err;
+    async create (docOrDocs, options = {}) {
+      const isArray = Array.isArray(docOrDocs);
+      const session = options && options.session ? options.session : null;
+      if (session && !isArray) {
+        throw new Error(
+          'Mongoose Model.create() requires an array as the first argument when passing { session }'
+        );
       }
-      const stored = { _id: new mongoose.Types.ObjectId(), ...doc };
-      docs.push(stored);
-      return { ...stored };
+      const items = isArray ? docOrDocs : [docOrDocs];
+      const results = [];
+      for (const doc of items) {
+        if (session && session.inTransaction()) {
+          for (const other of session._db._activeSessions) {
+            if (other !== session && other._staged.some(
+              (s) => s.targetDocs === docs && s.doc.scope === doc.scope
+            )) {
+              const conflictErr = new Error('WriteConflict during concurrent transaction');
+              conflictErr.code = 112;
+              conflictErr.codeName = 'WriteConflict';
+              conflictErr.errorLabels = ['TransientTransactionError'];
+              throw conflictErr;
+            }
+          }
+          if (
+            docs.some((d) => d.scope === doc.scope) ||
+            session._staged.some((s) => s.targetDocs === docs && s.doc.scope === doc.scope)
+          ) {
+            const err = new Error('E11000 duplicate key error: scope');
+            err.code = 11000;
+            throw err;
+          }
+        } else if (docs.some((d) => d.scope === doc.scope)) {
+          const err = new Error('E11000 duplicate key error: scope');
+          err.code = 11000;
+          throw err;
+        }
+        const stored = { _id: new mongoose.Types.ObjectId(), ...doc };
+        if (session && session.inTransaction()) {
+          session._staged.push({ targetDocs: docs, doc: stored });
+        } else {
+          docs.push(stored);
+        }
+        results.push({ ...stored });
+      }
+      return isArray ? results : results[0];
     },
     async findOneAndUpdate (filter, update, options = {}) {
       const idx = docs.findIndex((d) => matches(d, filter));
@@ -249,7 +389,7 @@ function createInMemoryMarkerStore () {
 }
 
 // Faithful in-memory Mongo store for DispatchWorkerCapability
-function createInMemoryWorkerStore () {
+function createInMemoryWorkerStore ({ db = null } = {}) {
   const docs = [];
 
   const matches = (doc, filter = {}) => {
@@ -266,6 +406,7 @@ function createInMemoryWorkerStore () {
   };
 
   return {
+    db,
     _docs: docs,
     async find (filter = {}) {
       return docs.filter((d) => matches(d, filter)).map((d) => ({ ...d }));
@@ -434,6 +575,7 @@ function makeQueryChain (doc) {
 }
 
 describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed admission', () => {
+  let txDb;
   let cutoverStore;
   let markerStore;
   let workerStore;
@@ -444,9 +586,10 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     mockConfigState.brokerOutboxRelayEnabled = false;
     mockConfigState.brokerCutoverGuardEnabled = false;
 
-    cutoverStore = createInMemoryCutoverStore();
-    markerStore = createInMemoryMarkerStore();
-    workerStore = createInMemoryWorkerStore();
+    txDb = createInMemoryTransactionDb();
+    cutoverStore = createInMemoryCutoverStore({ db: txDb });
+    markerStore = createInMemoryMarkerStore({ db: txDb });
+    workerStore = createInMemoryWorkerStore({ db: txDb });
 
     preDispatchFence.resetRuntime();
     tunnelEndpointReprovision.resetOutboxRuntime();
@@ -2311,13 +2454,13 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     );
 
     test(
-      'initializeCutoverState fails closed without self-heal when crash leaves marker missing ' +
-      'during initial partial write, and startup remains blocked',
+      'initializeCutoverState aborts the replica-set transaction on second write failure so ' +
+      'NEITHER DispatchCutoverState nor DispatchCutoverMarker is committed',
       async () => {
         expect(cutoverStore._docs).toHaveLength(0);
         expect(markerStore._docs).toHaveLength(0);
 
-        // Simulate crash / DB error between DispatchCutoverState and DispatchCutoverMarker writes
+        const stateCreateSpy = jest.spyOn(cutoverStore, 'create');
         const markerCreateSpy = jest.spyOn(markerStore, 'create')
           .mockRejectedValueOnce(new Error('Simulated process crash before marker write'));
 
@@ -2327,17 +2470,160 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           workerStore,
           updatedBy: 'ops-admin',
           reason: 'initial baseline write'
-        })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_PARTIAL_WRITE', status: 503 });
+        })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_TXN_ABORTED', status: 503 });
+
+        // Single replica-set session with majority write concern was used & aborted cleanly
+        expect(txDb.startSession).toHaveBeenCalledTimes(1);
+        const session = txDb._sessions[0];
+        expect(session.startTransaction).toHaveBeenCalledWith(expect.objectContaining({
+          writeConcern: expect.objectContaining({ w: 'majority' })
+        }));
+        expect(stateCreateSpy).toHaveBeenCalledWith(
+          [expect.objectContaining({
+            scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+            mode: 'legacy',
+            epoch: 0
+          })],
+          { session }
+        );
+        expect(markerCreateSpy).toHaveBeenCalledWith(
+          [expect.objectContaining({
+            scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+            highestMode: 'legacy',
+            highestEpoch: 0,
+            highestRank: 0,
+            baselineInitialized: true
+          })],
+          { session }
+        );
+        expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(session.commitTransaction).not.toHaveBeenCalled();
+        expect(session.endSession).toHaveBeenCalledTimes(1);
 
         markerCreateSpy.mockRestore();
 
-        // State doc remains without live DB repair/rollback; marker is still missing
-        expect(cutoverStore._docs).toHaveLength(1);
-        expect(cutoverStore._docs[0].mode).toBe('legacy');
-        expect(cutoverStore._docs[0].epoch).toBe(0);
+        // NEITHER record may be stranded after abort
+        expect(cutoverStore._docs).toHaveLength(0);
         expect(markerStore._docs).toHaveLength(0);
 
-        // Fresh process startup MUST block on missing marker
+        // First-write failure also aborts cleanly and leaves neither record
+        stateCreateSpy.mockRejectedValueOnce(new Error('Simulated primary write error'));
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'first write failure'
+        })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_TXN_ABORTED', status: 503 });
+        expect(txDb._sessions[1].abortTransaction).toHaveBeenCalledTimes(1);
+        expect(txDb._sessions[1].commitTransaction).not.toHaveBeenCalled();
+        expect(txDb._sessions[1].endSession).toHaveBeenCalledTimes(1);
+        expect(cutoverStore._docs).toHaveLength(0);
+        expect(markerStore._docs).toHaveLength(0);
+
+        // Subsequent retry succeeds atomically in a new transaction
+        const initialized = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'clean retry after abort'
+        });
+        expect(initialized).toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+        expect(txDb._sessions[2].commitTransaction).toHaveBeenCalledTimes(1);
+        expect(txDb._sessions[2].endSession).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    test(
+      'initializeCutoverState fails closed when replica-set transactions are unavailable or ' +
+      'unsupported (NEVER falls back to two nontransactional writes)',
+      async () => {
+        // 1. Missing db / startSession
+        const noSessionCutover = createInMemoryCutoverStore({ db: null });
+        const noSessionMarker = createInMemoryMarkerStore({ db: null });
+        const noSessStateSpy = jest.spyOn(noSessionCutover, 'create');
+        const noSessMarkerSpy = jest.spyOn(noSessionMarker, 'create');
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore: noSessionCutover,
+          markerStore: noSessionMarker,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'no session available'
+        })).rejects.toMatchObject({ code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 });
+        expect(noSessStateSpy).not.toHaveBeenCalled();
+        expect(noSessMarkerSpy).not.toHaveBeenCalled();
+        expect(noSessionCutover._docs).toHaveLength(0);
+        expect(noSessionMarker._docs).toHaveLength(0);
+
+        // 2. Mismatched connections between DispatchCutoverState and DispatchCutoverMarker
+        const dbA = createInMemoryTransactionDb();
+        const dbB = createInMemoryTransactionDb();
+        const mismatchedState = createInMemoryCutoverStore({ db: dbA });
+        const mismatchedMarker = createInMemoryMarkerStore({ db: dbB });
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore: mismatchedState,
+          markerStore: mismatchedMarker,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'mismatched connections'
+        })).rejects.toMatchObject({
+          code: 'CUTOVER_TRANSACTION_CONNECTION_MISMATCH',
+          status: 503
+        });
+        expect(dbA.startSession).not.toHaveBeenCalled();
+        expect(dbB.startSession).not.toHaveBeenCalled();
+        expect(mismatchedState._docs).toHaveLength(0);
+        expect(mismatchedMarker._docs).toHaveLength(0);
+
+        // 3. Standalone MongoDB rejecting transactions (Mongo IllegalOperation code 20)
+        const standaloneDb = createInMemoryTransactionDb();
+        const standaloneState = createInMemoryCutoverStore({ db: standaloneDb });
+        const standaloneMarker = createInMemoryMarkerStore({ db: standaloneDb });
+        const standaloneErr = new Error(
+          'Transaction numbers are only allowed on a replica set member or mongos'
+        );
+        standaloneErr.code = 20;
+        standaloneErr.codeName = 'IllegalOperation';
+        const standaloneStateCreateSpy = jest.spyOn(standaloneState, 'create')
+          .mockRejectedValueOnce(standaloneErr);
+        const standaloneMarkerCreateSpy = jest.spyOn(standaloneMarker, 'create');
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore: standaloneState,
+          markerStore: standaloneMarker,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'standalone mongo unsupported'
+        })).rejects.toMatchObject({ code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 });
+
+        expect(standaloneStateCreateSpy).toHaveBeenCalledTimes(1);
+        expect(standaloneMarkerCreateSpy).not.toHaveBeenCalled();
+        expect(standaloneState._docs).toHaveLength(0);
+        expect(standaloneMarker._docs).toHaveLength(0);
+        expect(standaloneDb._sessions[0].abortTransaction).toHaveBeenCalledTimes(1);
+        expect(standaloneDb._sessions[0].endSession).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    test(
+      'initializeCutoverState fails closed without self-heal on pre-existing partial pair ' +
+      '(state-only without marker) and startup remains blocked',
+      async () => {
+        // Pre-existing legacy state doc without marker (e.g. legacy partial write / deleted marker)
+        cutoverStore._docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          mode: 'legacy',
+          epoch: 0,
+          minGuardVersion: 1
+        });
+        expect(markerStore._docs).toHaveLength(0);
+
         cutoverGuard.resetRuntime();
         cutoverGuard.configureRuntime({
           cutoverStore,
@@ -2354,7 +2640,6 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
         expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
 
-        // Re-running initializeCutoverState MUST NOT self-heal the missing marker
         const retryMarkerCreateSpy = jest.spyOn(markerStore, 'create');
         const retryMarkerUpdateSpy = jest.spyOn(markerStore, 'findOneAndUpdate');
         await expect(cutoverGuard.initializeCutoverState({
@@ -2362,11 +2647,12 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           markerStore,
           workerStore,
           updatedBy: 'ops-admin',
-          reason: 'retry after partial write'
+          reason: 'retry with pre-existing partial state'
         })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING', status: 409 });
 
         expect(retryMarkerCreateSpy).not.toHaveBeenCalled();
         expect(retryMarkerUpdateSpy).not.toHaveBeenCalled();
+        expect(txDb.startSession).not.toHaveBeenCalled();
         expect(markerStore._docs).toHaveLength(0);
 
         // Startup STILL blocks until separate manually authorized recovery
@@ -2385,7 +2671,7 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-partial-init-blocked');
 
         // Concurrent duplicate-key race (E11000) when another writer left state without marker
-        // MUST also fail closed without self-healing the marker
+        // MUST abort txn and fail closed without self-healing the marker
         const findOneSpy = jest.spyOn(cutoverStore, 'findOne')
           .mockResolvedValueOnce(null);
         await expect(cutoverGuard.initializeCutoverState({
@@ -2399,6 +2685,119 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         expect(retryMarkerCreateSpy).not.toHaveBeenCalled();
         expect(retryMarkerUpdateSpy).not.toHaveBeenCalled();
         expect(markerStore._docs).toHaveLength(0);
+        expect(txDb._sessions[0].abortTransaction).toHaveBeenCalledTimes(1);
+        expect(txDb._sessions[0].endSession).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    test(
+      'initializeCutoverState handles concurrent initializers safely (WriteConflict & E11000) ' +
+      'converging to an intact epoch-0 pair and rejecting concurrent partial/advanced states',
+      async () => {
+        // Case 1: Two concurrent initializers overlapping inside txns -> WriteConflict (112)
+        let releaseFirstBeforeMarker;
+        const firstEnteredMarker = new Promise((resolve) => {
+          const origMarkerCreate = markerStore.create.bind(markerStore);
+          let intercepted = false;
+          jest.spyOn(markerStore, 'create').mockImplementation(async (docOrDocs, opts) => {
+            if (!intercepted) {
+              intercepted = true;
+              resolve();
+              await new Promise((_resolve) => { releaseFirstBeforeMarker = _resolve; });
+            }
+            return origMarkerCreate(docOrDocs, opts);
+          });
+        });
+
+        const p1 = cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-1',
+          reason: 'concurrent initializer 1'
+        });
+
+        // Wait until initializer 1 has staged DispatchCutoverState and paused before marker write
+        await firstEnteredMarker;
+
+        const p2 = cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-2',
+          reason: 'concurrent initializer 2'
+        });
+
+        // Release initializer 1 so it commits while initializer 2 hits WriteConflict & retries
+        releaseFirstBeforeMarker();
+
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(r1).toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(r2).toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+        expect(markerStore._docs[0]).toMatchObject({
+          highestMode: 'legacy',
+          highestEpoch: 0,
+          highestRank: 0,
+          baselineInitialized: true
+        });
+        jest.restoreAllMocks();
+
+        // Case 2: Concurrent E11000 after winner committed intact epoch-0 pair -> idempotent
+        const findOneNullOnce = jest.spyOn(cutoverStore, 'findOne').mockResolvedValueOnce(null);
+        const markerNullOnce = jest.spyOn(markerStore, 'findOne').mockResolvedValueOnce(null);
+        const r3 = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-3',
+          reason: 'concurrent E11000 intact pair'
+        });
+        findOneNullOnce.mockRestore();
+        markerNullOnce.mockRestore();
+        expect(r3).toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+
+        // Case 3: Concurrent E11000 on marker when marker-only partial pair exists -> abort state
+        // insert & fail closed without stranding state
+        cutoverStore._docs.length = 0;
+        const markerNullForPartial = jest.spyOn(markerStore, 'findOne').mockResolvedValueOnce(null);
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-4',
+          reason: 'concurrent E11000 on pre-existing marker-only partial pair'
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_INIT', status: 409 });
+        markerNullForPartial.mockRestore();
+        // Transaction aborted: our DispatchCutoverState insert MUST NOT be stranded!
+        expect(cutoverStore._docs).toHaveLength(0);
+        expect(markerStore._docs).toHaveLength(1);
+
+        // Case 4: Concurrent E11000 when state has already advanced to draining -> fail closed
+        cutoverStore._docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          mode: 'draining',
+          epoch: 1,
+          minGuardVersion: 1
+        });
+        markerStore._docs[0].highestMode = 'draining';
+        markerStore._docs[0].highestEpoch = 1;
+        markerStore._docs[0].highestRank = 1;
+        const stateNullForAdv = jest.spyOn(cutoverStore, 'findOne').mockResolvedValueOnce(null);
+        const markerNullForAdv = jest.spyOn(markerStore, 'findOne').mockResolvedValueOnce(null);
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-5',
+          reason: 'concurrent E11000 on advanced state'
+        })).rejects.toMatchObject({ code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 });
+        stateNullForAdv.mockRestore();
+        markerNullForAdv.mockRestore();
       }
     );
 
@@ -2536,6 +2935,7 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         expect(third.mode).toBe('legacy');
         expect(third.epoch).toBe(0);
 
+        expect(txDb.startSession).toHaveBeenCalledTimes(1);
         expect(stateCreateSpy).not.toHaveBeenCalled();
         expect(stateUpdateSpy).not.toHaveBeenCalled();
         expect(markerCreateSpy).not.toHaveBeenCalled();
@@ -2551,6 +2951,27 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           configs: mockConfigs
         })).resolves.toMatchObject({ mode: 'legacy', epoch: 0 });
         expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(true);
+      }
+    );
+
+    test(
+      'production Mongoose cutover models share the same mainDB connection with startSession()',
+      () => {
+        const isolatedConn = mongoose.createConnection();
+        let models;
+        jest.isolateModules(() => {
+          jest.doMock('../mongoConns.js', () => () => ({
+            getMainDB: () => isolatedConn
+          }));
+          models = require('../models/dispatchCutoverState');
+        });
+        expect(models.DispatchCutoverState.db).toBe(isolatedConn);
+        expect(models.DispatchCutoverMarker.db).toBe(isolatedConn);
+        expect(models.DispatchWorkerCapability.db).toBe(isolatedConn);
+        expect(models.DispatchCutoverState.db).toBe(models.DispatchCutoverMarker.db);
+        expect(typeof models.DispatchCutoverState.db.startSession).toBe('function');
+        expect(typeof models.DispatchCutoverState.create).toBe('function');
+        expect(typeof models.DispatchCutoverMarker.create).toBe('function');
       }
     );
   });

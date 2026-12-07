@@ -1196,154 +1196,123 @@ async function assertAllWorkersSupportGuard ({
   };
 }
 
-async function createInitialBaselineMarker ({
-  markerStore,
-  scope,
-  updatedBy,
-  reason,
-  now
-}) {
-  const markerDoc = {
-    scope,
-    highestMode: CUTOVER_MODES.LEGACY,
-    highestEpoch: 0,
-    highestRank: CUTOVER_MODE_RANK.legacy,
-    baselineInitialized: true,
-    baselineInitializedAt: now,
-    lastAdvancedAt: null,
-    updatedBy,
-    lastTransitionReason: reason,
-    updatedAt: now
-  };
-  try {
-    let created;
-    if (typeof markerStore.create === 'function') {
-      created = await markerStore.create(markerDoc);
-    } else if (typeof markerStore.findOneAndUpdate === 'function') {
-      created = await markerStore.findOneAndUpdate(
-        { scope },
-        { $setOnInsert: markerDoc },
-        { upsert: true, new: true }
-      );
-    } else {
-      throw new CutoverTransitionError(
-        'Durable cutover marker store requires create() or findOneAndUpdate()',
-        { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE', status: 503 }
-      );
-    }
-    const validatedMarker = validateMarkerRecord(created, scope, { updateHighWater: true });
-    if (
-      validatedMarker.highestMode !== CUTOVER_MODES.LEGACY ||
-      validatedMarker.highestEpoch !== 0 ||
-      validatedMarker.highestRank !== 0 ||
-      validatedMarker.baselineInitialized !== true
-    ) {
-      throw new CutoverTransitionError(
-        `Refusing baseline marker creation for "${scope}": durable monotonic marker has ` +
-        `already advanced to ${validatedMarker.highestMode} ` +
-        `(epoch=${validatedMarker.highestEpoch}); ` +
-        'separate manually authorized recovery is required',
-        { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
-      );
-    }
-    return validatedMarker;
-  } catch (err) {
-    if (err && err.code === 11000) {
-      const concurrent = await readCutoverMarker({
-        markerStore,
-        scope,
-        updateHighWater: true
-      });
-      if (concurrent) {
-        if (
-          concurrent.highestMode === CUTOVER_MODES.LEGACY &&
-          concurrent.highestEpoch === 0 &&
-          concurrent.highestRank === 0 &&
-          concurrent.baselineInitialized === true
-        ) {
-          return concurrent;
-        }
-        throw new CutoverTransitionError(
-          `Refusing baseline marker creation for "${scope}": durable monotonic marker has ` +
-          `already advanced to ${concurrent.highestMode} (epoch=${concurrent.highestEpoch}); ` +
-          'separate manually authorized recovery is required',
-          { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
-        );
-      }
-    }
-    if (err instanceof CutoverTransitionError || err instanceof CutoverAdmissionError) {
-      throw err;
-    }
-    const errMsg = err && err.message ? err.message : err;
+const BASELINE_TXN_OPTIONS = Object.freeze({
+  readConcern: { level: 'snapshot' },
+  writeConcern: { w: 'majority' }
+});
+const MAX_BASELINE_TXN_ATTEMPTS = 5;
+const TXN_UNSUPPORTED_MESSAGE_PATTERN = new RegExp(
+  '(transaction numbers are only allowed|transactions are not supported|' +
+  'sessions are not supported|only allowed on a replica set|' +
+  'does not support.*transaction|not supported in transaction|' +
+  'replica set.*transaction)',
+  'i'
+);
+
+function isDuplicateKeyError (err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.code === 11000) return true;
+  if (Array.isArray(err.writeErrors) && err.writeErrors.some((w) => w && w.code === 11000)) {
+    return true;
+  }
+  return false;
+}
+
+function isTransactionUnsupportedError (err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.code === 20 || err.code === 263 || err.code === 303) return true;
+  if (err.name === 'MongoCompatibilityError') return true;
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return TXN_UNSUPPORTED_MESSAGE_PATTERN.test(msg);
+}
+
+function isTransientTransactionError (err) {
+  if (!err || typeof err !== 'object') return false;
+  if (
+    typeof err.hasErrorLabel === 'function' &&
+    err.hasErrorLabel('TransientTransactionError')
+  ) {
+    return true;
+  }
+  if (Array.isArray(err.errorLabels) && err.errorLabels.includes('TransientTransactionError')) {
+    return true;
+  }
+  if (err.code === 112 || err.codeName === 'WriteConflict') return true;
+  return false;
+}
+
+function resolveBaselineTransactionDb (store, mStore) {
+  const stateDb = store && store.db ? store.db : null;
+  const markerDb = mStore && mStore.db ? mStore.db : null;
+  if (!stateDb || !markerDb) {
     throw new CutoverTransitionError(
-      `Failed to write paired durable monotonic marker for "${scope}" after writing ` +
-      `DispatchCutoverState (legacy, epoch=0): ${errMsg}. Failing closed without self-heal ` +
-      'or live DB repair; separate manually authorized recovery is required',
-      { code: 'CUTOVER_BASELINE_PARTIAL_WRITE', status: 503 }
+      'Atomic baseline initialization requires both DispatchCutoverState and ' +
+      'DispatchCutoverMarker to share a MongoDB connection supporting startSession() for a ' +
+      'replica-set transaction; failing closed without falling back to non-transactional writes',
+      { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
+    );
+  }
+  if (stateDb !== markerDb) {
+    throw new CutoverTransitionError(
+      'Atomic baseline initialization requires DispatchCutoverState and ' +
+      'DispatchCutoverMarker to share the same MongoDB connection/session; failing closed ' +
+      'without falling back to non-transactional writes',
+      { code: 'CUTOVER_TRANSACTION_CONNECTION_MISMATCH', status: 503 }
+    );
+  }
+  if (typeof stateDb.startSession !== 'function') {
+    throw new CutoverTransitionError(
+      'MongoDB connection does not expose startSession() for replica-set baseline transaction; ' +
+      'failing closed without falling back to non-transactional writes',
+      { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
+    );
+  }
+  return stateDb;
+}
+
+function assertValidTransactionSession (session) {
+  if (
+    !session ||
+    typeof session.startTransaction !== 'function' ||
+    typeof session.commitTransaction !== 'function' ||
+    typeof session.abortTransaction !== 'function' ||
+    typeof session.endSession !== 'function'
+  ) {
+    throw new CutoverTransitionError(
+      'MongoDB session does not support startTransaction/commitTransaction/abortTransaction/' +
+      'endSession; failing closed without falling back to non-transactional writes',
+      { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
     );
   }
 }
 
-/**
- * Explicit one-time baseline initialization for pre-cutover legacy clusters.
- *
- * STRICT PREREQUISITES & FAIL-CLOSED INVARIANTS:
- * - ONLY creates the paired epoch-0 legacy baseline (`DispatchCutoverState` at
- *   `mode: 'legacy', epoch: 0` AND `DispatchCutoverMarker` at
- *   `highestMode: 'legacy', highestEpoch: 0, highestRank: 0, baselineInitialized: true`)
- *   when BOTH records are absent, in-process high-water marks have not advanced, and
- *   no `DispatchWorkerCapability` records exist for the scope.
- * - Idempotent ONLY when BOTH records already exist and form an intact epoch-0 legacy pair.
- * - If EITHER record is missing while the other exists (including a crash between state and
- *   marker writes or a partial restore / marker deletion), or if either record has already
- *   advanced beyond legacy (epoch 0), this function FAILS CLOSED without recreating,
- *   repairing, or rolling back any database record. Separate manually authorized operational
- *   recovery is required.
- */
-async function initializeCutoverState ({
-  cutoverStore = null,
-  markerStore = null,
-  workerStore = null,
-  scope = SCOPED_REPROVISION_SCOPE,
-  minGuardVersion = CUTOVER_GUARD_VERSION,
-  updatedBy = '',
-  reason = 'Initialize legacy cutover baseline',
-  now = new Date()
-} = {}) {
-  assertValidScope(scope);
-  const actor = assertSafeOperatorString(updatedBy, 'updatedBy');
-  const safeReason = assertSafeOperatorString(reason, 'reason', 256);
-  if (!Number.isInteger(minGuardVersion) || minGuardVersion < 1) {
-    throw new CutoverTransitionError('minGuardVersion must be a positive integer', {
-      code: 'INVALID_GUARD_VERSION',
-      status: 400
-    });
+async function safeAbortTransaction (session) {
+  if (!session || typeof session.abortTransaction !== 'function') return;
+  try {
+    if (typeof session.inTransaction === 'function' && !session.inTransaction()) {
+      return;
+    }
+    await session.abortTransaction();
+  } catch {
+    // Ignore abort errors when server already aborted or standalone rejected transaction start
   }
+}
 
-  const store = getCutoverStore(cutoverStore);
-  if (!store || typeof store.findOne !== 'function' || typeof store.create !== 'function') {
-    throw new CutoverTransitionError(
-      'Durable cutover store with findOne() and create() is required',
-      { code: 'CUTOVER_STORE_UNAVAILABLE', status: 503 }
-    );
+async function safeEndSession (session) {
+  if (!session || typeof session.endSession !== 'function') return;
+  try {
+    await session.endSession();
+  } catch {
+    // Ignore session cleanup errors after primary failure
   }
-  const mStore = getMarkerStore(markerStore);
-  if (
-    !mStore ||
-    typeof mStore.findOne !== 'function' ||
-    (typeof mStore.create !== 'function' && typeof mStore.findOneAndUpdate !== 'function')
-  ) {
-    throw new CutoverTransitionError(
-      'Durable cutover marker store with findOne() and create()/findOneAndUpdate() is required',
-      { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE', status: 503 }
-    );
-  }
+}
 
-  const existingMarker = await readCutoverMarker({
-    markerStore: mStore,
-    scope,
-    updateHighWater: true
-  });
+function evaluateExistingBaselinePair ({
+  existingState,
+  existingMarker,
+  scope,
+  updateHighWater = true
+}) {
   if (existingMarker && (existingMarker.highestEpoch > 0 || existingMarker.highestRank > 0)) {
     throw new CutoverTransitionError(
       `Refusing to initialize legacy baseline for "${scope}": durable monotonic marker has ` +
@@ -1353,9 +1322,8 @@ async function initializeCutoverState ({
     );
   }
 
-  const existing = await store.findOne({ scope });
-  if (existing) {
-    const validated = validateCutoverRecord(existing, scope);
+  if (existingState) {
+    const validated = validateCutoverRecord(existingState, scope, { updateHighWater });
     if (
       validated.mode !== CUTOVER_MODES.LEGACY ||
       validated.epoch !== 0 ||
@@ -1416,6 +1384,24 @@ async function initializeCutoverState ({
     );
   }
 
+  return null;
+}
+
+async function verifyPreBaselineConditions ({ store, mStore, wStore, scope }) {
+  const existingMarker = await readCutoverMarker({
+    markerStore: mStore,
+    scope,
+    updateHighWater: true
+  });
+  const existingState = await store.findOne({ scope });
+  const evaluated = evaluateExistingBaselinePair({
+    existingState,
+    existingMarker,
+    scope,
+    updateHighWater: true
+  });
+  if (evaluated) return evaluated;
+
   const prevStateHighWater = highWaterByScope.get(scope);
   if (prevStateHighWater && (prevStateHighWater.epoch > 0 || prevStateHighWater.rank > 0)) {
     throw new CutoverTransitionError(
@@ -1435,7 +1421,6 @@ async function initializeCutoverState ({
     );
   }
 
-  const wStore = getWorkerStore(workerStore);
   const existingWorkers = await queryWorkers(wStore, { scope });
   if (Array.isArray(existingWorkers) && existingWorkers.length > 0) {
     throw new CutoverTransitionError(
@@ -1446,87 +1431,256 @@ async function initializeCutoverState ({
     );
   }
 
-  let validated;
-  try {
-    const created = await store.create({
-      scope,
-      mode: CUTOVER_MODES.LEGACY,
-      epoch: 0,
-      minGuardVersion,
-      drainingStartedAt: null,
-      fencedOnlyActivatedAt: null,
-      quiescenceGate: {
-        attested: false,
-        attestedBy: '',
-        attestedAt: null,
-        drainingEpoch: null,
-        oldWorkersTerminatedConfirmed: false,
-        kueDrainVerifiedConfirmed: false,
-        attestationTicket: '',
-        notes: '',
-        expectedNewWorkerIds: [],
-        expectedOldWorkerIds: [],
-        oldWorkerEvidence: [],
-        operatorEvidenceUnverifiableByDb: true
-      },
-      updatedBy: actor,
-      lastTransitionReason: safeReason,
-      createdAt: now,
-      updatedAt: now
+  return null;
+}
+
+/**
+ * Explicit one-time baseline initialization for pre-cutover legacy clusters.
+ *
+ * STRICT PREREQUISITES & FAIL-CLOSED INVARIANTS:
+ * - Requires a MongoDB replica set supporting multi-document transactions with majority write
+ *   concern (`writeConcern: { w: 'majority' }`). Both baseline inserts (`DispatchCutoverState`
+ *   at `mode: 'legacy', epoch: 0` AND `DispatchCutoverMarker` at
+ *   `highestMode: 'legacy', highestEpoch: 0, highestRank: 0, baselineInitialized: true`) execute
+ *   inside ONE replica-set transaction/session with `{ session }` passed explicitly to both
+ *   model operations, aborting on either failure so neither record is stranded.
+ * - Fails closed if transactions/sessions are unsupported or unavailable — NEVER falls back to
+ *   two non-transactional writes.
+ * - ONLY creates the paired epoch-0 legacy baseline when BOTH records are absent, in-process
+ *   high-water marks have not advanced, and no `DispatchWorkerCapability` records exist for the
+ *   scope.
+ * - Idempotent ONLY when BOTH records already exist and form an intact epoch-0 legacy pair
+ *   (including converging cleanly after concurrent initializer unique-index/write conflicts).
+ * - If EITHER record is missing while the other exists (pre-existing partial pair, marker/state
+ *   deletion, or partial restore), or if either record has already advanced beyond legacy
+ *   (epoch 0), this function FAILS CLOSED without recreating, repairing, or self-healing any
+ *   database record. Separate manually authorized operational recovery is required.
+ */
+async function initializeCutoverState ({
+  cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  minGuardVersion = CUTOVER_GUARD_VERSION,
+  updatedBy = '',
+  reason = 'Initialize legacy cutover baseline',
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  const actor = assertSafeOperatorString(updatedBy, 'updatedBy');
+  const safeReason = assertSafeOperatorString(reason, 'reason', 256);
+  if (!Number.isInteger(minGuardVersion) || minGuardVersion < 1) {
+    throw new CutoverTransitionError('minGuardVersion must be a positive integer', {
+      code: 'INVALID_GUARD_VERSION',
+      status: 400
     });
-    validated = validateCutoverRecord(created, scope);
-  } catch (err) {
-    if (err && err.code === 11000) {
-      const [concurrent, concurrentMarker] = await Promise.all([
+  }
+
+  const store = getCutoverStore(cutoverStore);
+  if (!store || typeof store.findOne !== 'function' || typeof store.create !== 'function') {
+    throw new CutoverTransitionError(
+      'Durable cutover store with findOne() and create() is required',
+      { code: 'CUTOVER_STORE_UNAVAILABLE', status: 503 }
+    );
+  }
+  const mStore = getMarkerStore(markerStore);
+  if (!mStore || typeof mStore.findOne !== 'function' || typeof mStore.create !== 'function') {
+    throw new CutoverTransitionError(
+      'Durable cutover marker store with findOne() and create() is required',
+      { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE', status: 503 }
+    );
+  }
+  const wStore = getWorkerStore(workerStore);
+
+  const preExisting = await verifyPreBaselineConditions({ store, mStore, wStore, scope });
+  if (preExisting) return preExisting;
+
+  const txDb = resolveBaselineTransactionDb(store, mStore);
+
+  const stateDoc = {
+    scope,
+    mode: CUTOVER_MODES.LEGACY,
+    epoch: 0,
+    minGuardVersion,
+    drainingStartedAt: null,
+    fencedOnlyActivatedAt: null,
+    quiescenceGate: {
+      attested: false,
+      attestedBy: '',
+      attestedAt: null,
+      drainingEpoch: null,
+      oldWorkersTerminatedConfirmed: false,
+      kueDrainVerifiedConfirmed: false,
+      attestationTicket: '',
+      notes: '',
+      expectedNewWorkerIds: [],
+      expectedOldWorkerIds: [],
+      oldWorkerEvidence: [],
+      operatorEvidenceUnverifiableByDb: true
+    },
+    updatedBy: actor,
+    lastTransitionReason: safeReason,
+    createdAt: now,
+    updatedAt: now
+  };
+
+  const markerDoc = {
+    scope,
+    highestMode: CUTOVER_MODES.LEGACY,
+    highestEpoch: 0,
+    highestRank: CUTOVER_MODE_RANK.legacy,
+    baselineInitialized: true,
+    baselineInitializedAt: now,
+    lastAdvancedAt: null,
+    updatedBy: actor,
+    lastTransitionReason: safeReason,
+    updatedAt: now
+  };
+
+  for (let attempt = 1; attempt <= MAX_BASELINE_TXN_ATTEMPTS; attempt += 1) {
+    if (attempt > 1) {
+      const retryVerified = await verifyPreBaselineConditions({ store, mStore, wStore, scope });
+      if (retryVerified) return retryVerified;
+    }
+
+    let session = null;
+    let txnError = null;
+    try {
+      try {
+        session = await txDb.startSession();
+      } catch (err) {
+        const errMsg = err && err.message ? err.message : err;
+        if (isTransactionUnsupportedError(err)) {
+          throw new CutoverTransitionError(
+            `Replica-set transactions are unsupported for "${scope}": ${errMsg}. ` +
+            'Failing closed without falling back to non-transactional writes',
+            { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+          );
+        }
+        throw new CutoverTransitionError(
+          `Failed to start MongoDB session for atomic baseline initialization of "${scope}": ` +
+          `${errMsg}. Failing closed without falling back to non-transactional writes`,
+          { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
+        );
+      }
+
+      assertValidTransactionSession(session);
+
+      try {
+        session.startTransaction(BASELINE_TXN_OPTIONS);
+      } catch (err) {
+        const errMsg = err && err.message ? err.message : err;
+        if (isTransactionUnsupportedError(err)) {
+          throw new CutoverTransitionError(
+            `Replica-set transactions are unsupported for "${scope}": ${errMsg}. ` +
+            'Failing closed without falling back to non-transactional writes',
+            { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+          );
+        }
+        throw new CutoverTransitionError(
+          `Failed to start replica-set transaction for "${scope}": ${errMsg}. ` +
+          'Failing closed without falling back to non-transactional writes',
+          { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
+        );
+      }
+
+      const createdStateRes = await store.create([stateDoc], { session });
+      const createdState = Array.isArray(createdStateRes) ? createdStateRes[0] : createdStateRes;
+      const validatedState = validateCutoverRecord(createdState, scope, {
+        updateHighWater: false
+      });
+
+      const createdMarkerRes = await mStore.create([markerDoc], { session });
+      const createdMarker = Array.isArray(createdMarkerRes)
+        ? createdMarkerRes[0]
+        : createdMarkerRes;
+      const validatedMarker = validateMarkerRecord(createdMarker, scope, {
+        updateHighWater: false
+      });
+
+      if (
+        validatedMarker.highestMode !== CUTOVER_MODES.LEGACY ||
+        validatedMarker.highestEpoch !== 0 ||
+        validatedMarker.highestRank !== 0 ||
+        validatedMarker.baselineInitialized !== true
+      ) {
+        throw new CutoverTransitionError(
+          `Refusing baseline commit for "${scope}": created durable marker ` +
+          `(${validatedMarker.highestMode}, epoch=${validatedMarker.highestEpoch}) is not an ` +
+          'intact legacy (epoch=0) baseline',
+          { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 }
+        );
+      }
+
+      await session.commitTransaction();
+
+      // Update in-process high-water marks ONLY after majority commit succeeds
+      validateCutoverRecord(createdState, scope, { updateHighWater: true });
+      validateMarkerRecord(createdMarker, scope, { updateHighWater: true });
+      return validatedState;
+    } catch (err) {
+      await safeAbortTransaction(session);
+      txnError = err;
+    } finally {
+      await safeEndSession(session);
+    }
+
+    if (txnError instanceof CutoverTransitionError || txnError instanceof CutoverAdmissionError) {
+      throw txnError;
+    }
+
+    if (isTransactionUnsupportedError(txnError)) {
+      const errMsg = txnError && txnError.message ? txnError.message : txnError;
+      throw new CutoverTransitionError(
+        `Replica-set transactions are required for atomic baseline initialization of "${scope}" ` +
+        `(${errMsg}); failing closed without falling back to non-transactional writes`,
+        { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+      );
+    }
+
+    if (isTransientTransactionError(txnError)) {
+      if (attempt < MAX_BASELINE_TXN_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+        continue;
+      }
+      const converged = await verifyPreBaselineConditions({ store, mStore, wStore, scope });
+      if (converged) return converged;
+      const errMsg = txnError && txnError.message ? txnError.message : txnError;
+      throw new CutoverTransitionError(
+        'Atomic baseline initialization transaction hit repeated transient conflicts for ' +
+        `"${scope}": ${errMsg}. Neither DispatchCutoverState nor DispatchCutoverMarker was ` +
+        'committed',
+        { code: 'CUTOVER_BASELINE_TXN_CONFLICT', status: 503 }
+      );
+    }
+
+    if (isDuplicateKeyError(txnError)) {
+      const [concurrentState, concurrentMarker] = await Promise.all([
         store.findOne({ scope }),
         readCutoverMarker({ markerStore: mStore, scope, updateHighWater: true })
       ]);
-      if (concurrent) {
-        const concurrentValidated = validateCutoverRecord(concurrent, scope);
-        if (
-          concurrentValidated.mode === CUTOVER_MODES.LEGACY &&
-          concurrentValidated.epoch === 0 &&
-          concurrentValidated.rank === 0 &&
-          concurrentMarker &&
-          concurrentMarker.highestMode === CUTOVER_MODES.LEGACY &&
-          concurrentMarker.highestEpoch === 0 &&
-          concurrentMarker.highestRank === 0 &&
-          concurrentMarker.baselineInitialized === true
-        ) {
-          return concurrentValidated;
-        }
-        const concurrentAdvanced =
-          concurrentValidated.mode !== CUTOVER_MODES.LEGACY ||
-          concurrentValidated.epoch !== 0 ||
-          concurrentValidated.rank !== 0;
-        const code = !concurrentMarker
-          ? (concurrentAdvanced ? 'CUTOVER_MARKER_MISSING_AFTER_ADVANCE' : 'CUTOVER_MARKER_MISSING')
-          : (concurrentAdvanced
-              ? 'CUTOVER_STATE_ALREADY_ADVANCED'
-              : 'CUTOVER_MONOTONICITY_MARKER_VIOLATION');
-        const markerSummary = concurrentMarker
-          ? `${concurrentMarker.highestMode} (epoch=${concurrentMarker.highestEpoch})`
-          : 'missing';
-        throw new CutoverTransitionError(
-          `Refusing baseline initialization for "${scope}" after concurrent state write: ` +
-          `state=${concurrentValidated.mode} (epoch=${concurrentValidated.epoch}), ` +
-          `marker=${markerSummary}; failing closed without self-heal — separate manually ` +
-          'authorized recovery is required',
-          { code, status: 409 }
-        );
-      }
+      const evaluated = evaluateExistingBaselinePair({
+        existingState: concurrentState,
+        existingMarker: concurrentMarker,
+        scope,
+        updateHighWater: true
+      });
+      if (evaluated) return evaluated;
+      throw new CutoverTransitionError(
+        `Atomic baseline initialization for "${scope}" encountered a unique index conflict and ` +
+        'aborted, but neither baseline record is currently present; failing closed',
+        { code: 'CUTOVER_BASELINE_TXN_ABORTED', status: 503 }
+      );
     }
-    throw err;
-  }
 
-  await createInitialBaselineMarker({
-    markerStore: mStore,
-    scope,
-    updatedBy: actor,
-    reason: safeReason,
-    now
-  });
-  return validated;
+    const errMsg = txnError && txnError.message ? txnError.message : txnError;
+    throw new CutoverTransitionError(
+      `Atomic baseline initialization transaction aborted for "${scope}": ${errMsg}. ` +
+      'Neither DispatchCutoverState nor DispatchCutoverMarker was committed; failing closed ' +
+      'without fallback to non-transactional writes',
+      { code: 'CUTOVER_BASELINE_TXN_ABORTED', status: 503 }
+    );
+  }
 }
 
 async function transitionToDraining ({

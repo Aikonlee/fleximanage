@@ -1,6 +1,25 @@
 /** @jest-environment node */
 'use strict';
 
+// Load ESM cidr-tools through Node rather than Jest 29's CJS loader.
+jest.mock(
+  'cidr-tools',
+  () => process.getBuiltinModule('module').createRequire(__filename)('cidr-tools')
+);
+
+// Keep strictly offline: prevent Mongoose models from opening live MongoDB connections.
+jest.mock('../mongoConns', () => {
+  const mongooseLib = require('mongoose');
+  const main = mongooseLib.createConnection();
+  const analytics = mongooseLib.createConnection();
+  const vpn = mongooseLib.createConnection();
+  return () => ({
+    getMainDB: () => main,
+    getAnalyticsDB: () => analytics,
+    getVpnDB: () => vpn
+  });
+});
+
 const mongoose = require('mongoose');
 
 const CANARY_KEYS = {

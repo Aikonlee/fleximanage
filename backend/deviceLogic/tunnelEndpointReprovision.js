@@ -21,12 +21,6 @@ const {
   getSameReachableLanSubnet,
   shouldUsePrivateTunnelIps
 } = require('./tunnelEndpointSelection');
-const {
-  createDurableIntent,
-  enqueueFromOutbox,
-  validateFenceFields,
-  validateOutboxIntent
-} = require('../broker/dispatchOutbox');
 
 const DISPATCHER_METHOD = 'tunnelEndpointReprovision';
 
@@ -63,6 +57,10 @@ function isDurableOutboxEnabled (configsObj = outboxRuntime.configs || configs) 
 function getOutboxStore () {
   if (outboxRuntime.outboxStore) return outboxRuntime.outboxStore;
   return require('../models/deviceDispatchOutbox');
+}
+
+function getDispatchOutbox () {
+  return require('../broker/dispatchOutbox');
 }
 
 function getActiveQueue () {
@@ -1111,6 +1109,7 @@ function buildSideOutboxIntent ({ tunnel, side }) {
     intentMetadata.encryptionMethod = tunnel.encryptionMethod;
   }
 
+  const { validateFenceFields, validateOutboxIntent } = getDispatchOutbox();
   const validatedFence = validateFenceFields({
     opId: operationId,
     revision,
@@ -1136,6 +1135,7 @@ function buildSideOutboxIntent ({ tunnel, side }) {
 }
 
 async function persistAndEnqueueSideOutbox ({ outboxStore, queue, intentSpec, username }) {
+  const { createDurableIntent, enqueueFromOutbox } = getDispatchOutbox();
   try {
     await createDurableIntent({
       store: outboxStore,

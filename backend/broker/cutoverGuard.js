@@ -692,7 +692,9 @@ function validateMarkerRecord (doc, scope = SCOPED_REPROVISION_SCOPE, {
 async function readCutoverMarker ({
   markerStore = null,
   scope = SCOPED_REPROVISION_SCOPE,
-  updateHighWater = true
+  updateHighWater = true,
+  session = null,
+  primaryMajority = false
 } = {}) {
   assertValidScope(scope);
   const store = getMarkerStore(markerStore);
@@ -705,7 +707,7 @@ async function readCutoverMarker ({
 
   let doc;
   try {
-    doc = await store.findOne({ scope });
+    doc = await findOneRecord(store, { scope }, { session, primaryMajority });
   } catch (err) {
     const errMsg = err && err.message ? err.message : err;
     throw new CutoverAdmissionError(
@@ -1031,17 +1033,43 @@ async function readCutoverState ({
   };
 }
 
-async function queryWorkers (workerStore, filter) {
+function applyQueryOptions (query, { session = null, primaryMajority = false } = {}) {
+  if (!query || typeof query !== 'object') return query;
+  if (session && typeof query.session === 'function') {
+    query.session(session);
+  }
+  if (!session && primaryMajority) {
+    if (typeof query.read === 'function') query.read('primary');
+    if (typeof query.readConcern === 'function') query.readConcern('majority');
+  }
+  return query;
+}
+
+async function findOneRecord (store, filter, { session = null, primaryMajority = false } = {}) {
+  const query = store.findOne(filter);
+  applyQueryOptions(query, { session, primaryMajority });
+  if (query && typeof query.lean === 'function') {
+    return query.lean();
+  }
+  return query;
+}
+
+async function queryWorkers (
+  workerStore,
+  filter,
+  { session = null, primaryMajority = false } = {}
+) {
   if (!workerStore || typeof workerStore.find !== 'function') {
     throw new CutoverCompatibilityError('Durable worker capability store with find() is required', {
       code: 'WORKER_STORE_UNAVAILABLE'
     });
   }
-  const result = workerStore.find(filter);
-  if (result && typeof result.lean === 'function') {
-    return result.lean();
+  const query = workerStore.find(filter);
+  applyQueryOptions(query, { session, primaryMajority });
+  if (query && typeof query.lean === 'function') {
+    return query.lean();
   }
-  return result;
+  return query;
 }
 
 /**
@@ -1201,6 +1229,9 @@ const BASELINE_TXN_OPTIONS = Object.freeze({
   writeConcern: { w: 'majority' }
 });
 const MAX_BASELINE_TXN_ATTEMPTS = 5;
+const MAX_BASELINE_COMMIT_RETRIES = 5;
+const BASELINE_COMMIT_RETRY_DELAY_MS = 20;
+const BASELINE_COMMIT_RETRY_BUDGET_MS = 5000;
 const TXN_UNSUPPORTED_MESSAGE_PATTERN = new RegExp(
   '(transaction numbers are only allowed|transactions are not supported|' +
   'sessions are not supported|only allowed on a replica set|' +
@@ -1241,36 +1272,64 @@ function isTransientTransactionError (err) {
   return false;
 }
 
-function resolveBaselineTransactionDb (store, mStore) {
-  const stateDb = store && store.db ? store.db : null;
-  const markerDb = mStore && mStore.db ? mStore.db : null;
-  if (!stateDb || !markerDb) {
-    throw new CutoverTransitionError(
-      'Atomic baseline initialization requires both DispatchCutoverState and ' +
-      'DispatchCutoverMarker to share a MongoDB connection supporting startSession() for a ' +
-      'replica-set transaction; failing closed without falling back to non-transactional writes',
+function isUnknownTransactionCommitResult (err) {
+  if (!err || typeof err !== 'object') return false;
+  if (
+    typeof err.hasErrorLabel === 'function' &&
+    err.hasErrorLabel('UnknownTransactionCommitResult')
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(err.errorLabels) &&
+    err.errorLabels.includes('UnknownTransactionCommitResult')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveSharedTransactionDb (stores, {
+  operationLabel,
+  storeNames,
+  ErrorClass = CutoverTransitionError
+}) {
+  const dbs = stores.map((s) => (s && s.db ? s.db : null));
+  if (dbs.some((d) => !d)) {
+    throw new ErrorClass(
+      `${operationLabel} requires ${storeNames} to share a MongoDB connection supporting ` +
+      'startSession() for a replica-set transaction; failing closed without falling back to ' +
+      'non-transactional writes',
       { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
     );
   }
-  if (stateDb !== markerDb) {
-    throw new CutoverTransitionError(
-      'Atomic baseline initialization requires DispatchCutoverState and ' +
-      'DispatchCutoverMarker to share the same MongoDB connection/session; failing closed ' +
-      'without falling back to non-transactional writes',
+  const sharedDb = dbs[0];
+  if (dbs.some((d) => d !== sharedDb)) {
+    throw new ErrorClass(
+      `${operationLabel} requires ${storeNames} to share the same MongoDB connection/session; ` +
+      'failing closed without falling back to non-transactional writes',
       { code: 'CUTOVER_TRANSACTION_CONNECTION_MISMATCH', status: 503 }
     );
   }
-  if (typeof stateDb.startSession !== 'function') {
-    throw new CutoverTransitionError(
-      'MongoDB connection does not expose startSession() for replica-set baseline transaction; ' +
+  if (typeof sharedDb.startSession !== 'function') {
+    throw new ErrorClass(
+      `MongoDB connection does not expose startSession() for ${operationLabel}; ` +
       'failing closed without falling back to non-transactional writes',
       { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
     );
   }
-  return stateDb;
+  return sharedDb;
 }
 
-function assertValidTransactionSession (session) {
+function resolveBaselineTransactionDb (store, mStore) {
+  return resolveSharedTransactionDb([store, mStore], {
+    operationLabel: 'Atomic baseline initialization',
+    storeNames: 'both DispatchCutoverState and DispatchCutoverMarker',
+    ErrorClass: CutoverTransitionError
+  });
+}
+
+function assertValidTransactionSession (session, { ErrorClass = CutoverTransitionError } = {}) {
   if (
     !session ||
     typeof session.startTransaction !== 'function' ||
@@ -1278,11 +1337,130 @@ function assertValidTransactionSession (session) {
     typeof session.abortTransaction !== 'function' ||
     typeof session.endSession !== 'function'
   ) {
-    throw new CutoverTransitionError(
+    throw new ErrorClass(
       'MongoDB session does not support startTransaction/commitTransaction/abortTransaction/' +
       'endSession; failing closed without falling back to non-transactional writes',
       { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
     );
+  }
+}
+
+async function commitSessionWithRetry (session, {
+  maxRetries = MAX_BASELINE_COMMIT_RETRIES,
+  retryDelayMs = BASELINE_COMMIT_RETRY_DELAY_MS,
+  retryBudgetMs = BASELINE_COMMIT_RETRY_BUDGET_MS
+} = {}) {
+  const deadline = Date.now() + retryBudgetMs;
+  let lastError = null;
+  let sawUnknownCommitResult = false;
+  let attempts = 0;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+    attempts = attempt;
+    try {
+      await session.commitTransaction();
+      return {
+        committed: true,
+        error: null,
+        sawUnknownCommitResult,
+        attempts
+      };
+    } catch (err) {
+      lastError = err;
+      if (isUnknownTransactionCommitResult(err)) {
+        sawUnknownCommitResult = true;
+        const remainingMs = deadline - Date.now();
+        if (attempt < maxRetries && remainingMs > 0) {
+          const backoffMs = Math.min(retryDelayMs * attempt, remainingMs);
+          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          continue;
+        }
+      }
+      break;
+    }
+  }
+
+  return {
+    committed: false,
+    error: lastError,
+    sawUnknownCommitResult,
+    attempts
+  };
+}
+
+async function readBackPrimaryMajorityEpoch0Baseline ({ store, mStore, scope }) {
+  let stateDoc = null;
+  let markerDoc = null;
+  try {
+    [stateDoc, markerDoc] = await Promise.all([
+      findOneRecord(store, { scope }, { primaryMajority: true }),
+      findOneRecord(mStore, { scope }, { primaryMajority: true })
+    ]);
+    // Avoid false partial-pair classification from a torn non-transactional read across a
+    // concurrent atomic commit: re-read both once if only one side was observed.
+    if (Boolean(stateDoc) !== Boolean(markerDoc)) {
+      [stateDoc, markerDoc] = await Promise.all([
+        findOneRecord(store, { scope }, { primaryMajority: true }),
+        findOneRecord(mStore, { scope }, { primaryMajority: true })
+      ]);
+    }
+  } catch (err) {
+    return {
+      proven: false,
+      reason: `primary majority read-back failed: ${err && err.message ? err.message : err}`,
+      stateDoc: null,
+      markerDoc: null
+    };
+  }
+
+  if (!stateDoc || !markerDoc) {
+    const statePresent = Boolean(stateDoc);
+    const markerPresent = Boolean(markerDoc);
+    return {
+      proven: false,
+      reason: `primary majority read-back observed statePresent=${statePresent}, ` +
+        `markerPresent=${markerPresent}`,
+      stateDoc,
+      markerDoc
+    };
+  }
+
+  try {
+    const validatedState = validateCutoverRecord(stateDoc, scope, { updateHighWater: false });
+    const validatedMarker = validateMarkerRecord(markerDoc, scope, { updateHighWater: false });
+    if (
+      validatedState.mode === CUTOVER_MODES.LEGACY &&
+      validatedState.epoch === 0 &&
+      validatedState.rank === 0 &&
+      validatedMarker.highestMode === CUTOVER_MODES.LEGACY &&
+      validatedMarker.highestEpoch === 0 &&
+      validatedMarker.highestRank === 0 &&
+      validatedMarker.baselineInitialized === true
+    ) {
+      return {
+        proven: true,
+        stateDoc,
+        markerDoc,
+        validatedState,
+        validatedMarker
+      };
+    }
+    return {
+      proven: false,
+      reason: 'primary majority read-back observed non-epoch-0 pair ' +
+        `(state=${validatedState.mode}:${validatedState.epoch}, ` +
+        `marker=${validatedMarker.highestMode}:${validatedMarker.highestEpoch})`,
+      stateDoc,
+      markerDoc
+    };
+  } catch (err) {
+    return {
+      proven: false,
+      reason: 'primary majority read-back validation failed: ' +
+        `${err && err.message ? err.message : err}`,
+      stateDoc,
+      markerDoc
+    };
   }
 }
 
@@ -1388,12 +1566,28 @@ function evaluateExistingBaselinePair ({
 }
 
 async function verifyPreBaselineConditions ({ store, mStore, wStore, scope }) {
-  const existingMarker = await readCutoverMarker({
-    markerStore: mStore,
-    scope,
-    updateHighWater: true
-  });
-  const existingState = await store.findOne({ scope });
+  let [existingState, existingMarker] = await Promise.all([
+    findOneRecord(store, { scope }, { primaryMajority: true }),
+    readCutoverMarker({
+      markerStore: mStore,
+      scope,
+      updateHighWater: true,
+      primaryMajority: true
+    })
+  ]);
+  // Guard against a torn read straddling a concurrent atomic baseline commit before classifying
+  // a state-only or marker-only partial pair.
+  if (Boolean(existingState) !== Boolean(existingMarker)) {
+    [existingState, existingMarker] = await Promise.all([
+      findOneRecord(store, { scope }, { primaryMajority: true }),
+      readCutoverMarker({
+        markerStore: mStore,
+        scope,
+        updateHighWater: true,
+        primaryMajority: true
+      })
+    ]);
+  }
   const evaluated = evaluateExistingBaselinePair({
     existingState,
     existingMarker,
@@ -1421,7 +1615,7 @@ async function verifyPreBaselineConditions ({ store, mStore, wStore, scope }) {
     );
   }
 
-  const existingWorkers = await queryWorkers(wStore, { scope });
+  const existingWorkers = await queryWorkers(wStore, { scope }, { primaryMajority: true });
   if (Array.isArray(existingWorkers) && existingWorkers.length > 0) {
     throw new CutoverTransitionError(
       `Refusing baseline initialization for "${scope}": ${existingWorkers.length} ` +
@@ -1520,6 +1714,7 @@ async function initializeCutoverState ({
     },
     updatedBy: actor,
     lastTransitionReason: safeReason,
+    registrationSeq: 0,
     createdAt: now,
     updatedAt: now
   };
@@ -1545,6 +1740,8 @@ async function initializeCutoverState ({
 
     let session = null;
     let txnError = null;
+    let commitAttempted = false;
+    let commitOutcome = null;
     try {
       try {
         session = await txDb.startSession();
@@ -1584,6 +1781,21 @@ async function initializeCutoverState ({
         );
       }
 
+      // Defense-in-depth check for pre-existing worker rows committed before this snapshot
+      // (including stopped workers). We NEVER rely on this snapshot read as a phantom lock:
+      // serialization with concurrent registerWorkerCapability() is enforced by requiring
+      // registration to transact against a committed intact state+marker baseline and write
+      // the per-scope DispatchCutoverState coordination document.
+      const txnExistingWorkers = await queryWorkers(wStore, { scope }, { session });
+      if (Array.isArray(txnExistingWorkers) && txnExistingWorkers.length > 0) {
+        throw new CutoverTransitionError(
+          `Refusing baseline initialization for "${scope}": ${txnExistingWorkers.length} ` +
+          'DispatchWorkerCapability record(s) already exist while DispatchCutoverState is ' +
+          'missing; separate manually authorized recovery is required',
+          { code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS', status: 409 }
+        );
+      }
+
       const createdStateRes = await store.create([stateDoc], { session });
       const createdState = Array.isArray(createdStateRes) ? createdStateRes[0] : createdStateRes;
       const validatedState = validateCutoverRecord(createdState, scope, {
@@ -1612,17 +1824,104 @@ async function initializeCutoverState ({
         );
       }
 
-      await session.commitTransaction();
+      commitAttempted = true;
+      commitOutcome = await commitSessionWithRetry(session);
 
-      // Update in-process high-water marks ONLY after majority commit succeeds
-      validateCutoverRecord(createdState, scope, { updateHighWater: true });
-      validateMarkerRecord(createdMarker, scope, { updateHighWater: true });
-      return validatedState;
+      if (commitOutcome.committed) {
+        // Update in-process high-water marks ONLY after majority commit succeeds
+        validateCutoverRecord(createdState, scope, { updateHighWater: true });
+        validateMarkerRecord(createdMarker, scope, { updateHighWater: true });
+        return validatedState;
+      }
     } catch (err) {
-      await safeAbortTransaction(session);
+      // ONLY abort on definite pre-commit failure. Once commitTransaction() has been attempted,
+      // the transaction may have committed on the server; never abort or falsely claim rollback.
+      if (!commitAttempted) {
+        await safeAbortTransaction(session);
+      }
       txnError = err;
     } finally {
       await safeEndSession(session);
+    }
+
+    if (commitAttempted && commitOutcome && !commitOutcome.committed) {
+      const commitErr = commitOutcome.error;
+
+      if (!commitOutcome.sawUnknownCommitResult && isTransactionUnsupportedError(commitErr)) {
+        const errMsg = commitErr && commitErr.message ? commitErr.message : commitErr;
+        throw new CutoverTransitionError(
+          `Replica-set transactions are required for atomic baseline initialization of "${scope}"` +
+          ` (${errMsg}); failing closed without falling back to non-transactional writes`,
+          { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+        );
+      }
+
+      if (
+        !commitOutcome.sawUnknownCommitResult &&
+        commitOutcome.attempts === 1 &&
+        isDuplicateKeyError(commitErr)
+      ) {
+        const [concurrentState, concurrentMarker] = await Promise.all([
+          findOneRecord(store, { scope }, { primaryMajority: true }),
+          readCutoverMarker({
+            markerStore: mStore,
+            scope,
+            updateHighWater: true,
+            primaryMajority: true
+          })
+        ]);
+        const evaluated = evaluateExistingBaselinePair({
+          existingState: concurrentState,
+          existingMarker: concurrentMarker,
+          scope,
+          updateHighWater: true
+        });
+        if (evaluated) return evaluated;
+        throw new CutoverTransitionError(
+          `Atomic baseline initialization for "${scope}" encountered a unique index conflict at ` +
+          'commit and did not observe an intact baseline pair; failing closed',
+          { code: 'CUTOVER_BASELINE_TXN_ABORTED', status: 503 }
+        );
+      }
+
+      if (
+        !commitOutcome.sawUnknownCommitResult &&
+        commitOutcome.attempts === 1 &&
+        isTransientTransactionError(commitErr)
+      ) {
+        if (attempt < MAX_BASELINE_TXN_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+          continue;
+        }
+        const converged = await verifyPreBaselineConditions({ store, mStore, wStore, scope });
+        if (converged) return converged;
+        const errMsg = commitErr && commitErr.message ? commitErr.message : commitErr;
+        throw new CutoverTransitionError(
+          'Atomic baseline initialization transaction hit repeated transient conflicts for ' +
+          `"${scope}": ${errMsg}. Neither DispatchCutoverState nor DispatchCutoverMarker was ` +
+          'committed',
+          { code: 'CUTOVER_BASELINE_TXN_CONFLICT', status: 503 }
+        );
+      }
+
+      // UnknownTransactionCommitResult (after bounded same-session commit retries) or other
+      // unacknowledged commit failure: perform primary majority read-back of state+marker.
+      // Classify intact epoch-0 pair as proven baseline; otherwise fail closed with distinct
+      // CUTOVER_BASELINE_COMMIT_UNKNOWN (NEVER falsely claiming rollback).
+      const readBack = await readBackPrimaryMajorityEpoch0Baseline({ store, mStore, scope });
+      if (readBack.proven) {
+        validateCutoverRecord(readBack.stateDoc, scope, { updateHighWater: true });
+        validateMarkerRecord(readBack.markerDoc, scope, { updateHighWater: true });
+        return readBack.validatedState;
+      }
+
+      const errMsg = commitErr && commitErr.message ? commitErr.message : commitErr;
+      throw new CutoverTransitionError(
+        `Atomic baseline initialization commit outcome is unknown for "${scope}" after ` +
+        `${commitOutcome.attempts} commit attempt(s) on the same session (${errMsg}); ` +
+        `${readBack.reason}. Cannot claim rollback — verify durable primary state manually`,
+        { code: 'CUTOVER_BASELINE_COMMIT_UNKNOWN', status: 503 }
+      );
     }
 
     if (txnError instanceof CutoverTransitionError || txnError instanceof CutoverAdmissionError) {
@@ -1656,8 +1955,13 @@ async function initializeCutoverState ({
 
     if (isDuplicateKeyError(txnError)) {
       const [concurrentState, concurrentMarker] = await Promise.all([
-        store.findOne({ scope }),
-        readCutoverMarker({ markerStore: mStore, scope, updateHighWater: true })
+        findOneRecord(store, { scope }, { primaryMajority: true }),
+        readCutoverMarker({
+          markerStore: mStore,
+          scope,
+          updateHighWater: true,
+          primaryMajority: true
+        })
       ]);
       const evaluated = evaluateExistingBaselinePair({
         existingState: concurrentState,
@@ -1675,9 +1979,9 @@ async function initializeCutoverState ({
 
     const errMsg = txnError && txnError.message ? txnError.message : txnError;
     throw new CutoverTransitionError(
-      `Atomic baseline initialization transaction aborted for "${scope}": ${errMsg}. ` +
-      'Neither DispatchCutoverState nor DispatchCutoverMarker was committed; failing closed ' +
-      'without fallback to non-transactional writes',
+      `Atomic baseline initialization transaction aborted before commit for "${scope}": ` +
+      `${errMsg}. Neither DispatchCutoverState nor DispatchCutoverMarker was committed; ` +
+      'failing closed without fallback to non-transactional writes',
       { code: 'CUTOVER_BASELINE_TXN_ABORTED', status: 503 }
     );
   }
@@ -1965,6 +2269,8 @@ async function transitionToFencedOnly ({
 }
 
 async function registerWorkerCapability ({
+  cutoverStore = null,
+  markerStore = null,
   workerStore = null,
   workerId = runtime.workerId,
   scope = SCOPED_REPROVISION_SCOPE,
@@ -1990,36 +2296,278 @@ async function registerWorkerCapability ({
   }
   const safeWorkerId = assertSafeOperatorString(workerId, 'workerId');
   const cfg = resolveConfigs(configs);
-  const store = getWorkerStore(workerStore);
-  if (!store || typeof store.findOneAndUpdate !== 'function') {
+  const cStore = getCutoverStore(cutoverStore);
+  const mStore = getMarkerStore(markerStore);
+  const wStore = getWorkerStore(workerStore);
+  if (!cStore || typeof cStore.findOneAndUpdate !== 'function') {
+    throw new CutoverCompatibilityError(
+      'Durable cutover store with findOneAndUpdate() is required for worker registration',
+      { code: 'CUTOVER_STORE_UNAVAILABLE' }
+    );
+  }
+  if (!mStore || typeof mStore.findOne !== 'function') {
+    throw new CutoverCompatibilityError(
+      'Durable cutover marker store with findOne() is required for worker registration',
+      { code: 'CUTOVER_MARKER_STORE_UNAVAILABLE' }
+    );
+  }
+  if (!wStore || typeof wStore.findOneAndUpdate !== 'function') {
     throw new CutoverCompatibilityError(
       'Durable worker capability store with findOneAndUpdate() is required',
       { code: 'WORKER_STORE_UNAVAILABLE' }
     );
   }
 
-  return store.findOneAndUpdate(
-    { workerId: safeWorkerId },
-    {
-      $setOnInsert: {
-        workerId: safeWorkerId,
-        processStartedAt: now
-      },
-      $set: {
-        scope,
-        role,
-        supportsCutoverGuard: supportsCutoverGuard === true,
-        guardVersion: Number.isInteger(guardVersion) && guardVersion >= 0 ? guardVersion : 0,
-        cutoverGuardEnabled: isCutoverGuardFlagEnabled(cfg),
-        preDispatchFenceEnabled: Boolean(cfg.get('brokerPreDispatchFenceEnabled', 'boolean')),
-        outboxRelayEnabled: Boolean(cfg.get('brokerOutboxRelayEnabled', 'boolean')),
-        lastHeartbeatAt: now,
-        status,
-        updatedAt: now
+  const txDb = resolveSharedTransactionDb([cStore, mStore, wStore], {
+    operationLabel: 'Worker capability registration',
+    storeNames: 'DispatchCutoverState, DispatchCutoverMarker, and DispatchWorkerCapability',
+    ErrorClass: CutoverCompatibilityError
+  });
+
+  for (let attempt = 1; attempt <= MAX_BASELINE_TXN_ATTEMPTS; attempt += 1) {
+    let session = null;
+    let txnError = null;
+    let commitAttempted = false;
+    let commitOutcome = null;
+
+    try {
+      try {
+        session = await txDb.startSession();
+      } catch (err) {
+        const errMsg = err && err.message ? err.message : err;
+        if (isTransactionUnsupportedError(err)) {
+          throw new CutoverCompatibilityError(
+            `Replica-set transactions are unsupported for worker registration of "${scope}": ` +
+            `${errMsg}`,
+            { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+          );
+        }
+        throw new CutoverCompatibilityError(
+          `Failed to start MongoDB session for worker registration of "${scope}": ${errMsg}`,
+          { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
+        );
       }
-    },
-    { upsert: true, new: true }
-  );
+
+      assertValidTransactionSession(session, { ErrorClass: CutoverCompatibilityError });
+
+      try {
+        session.startTransaction(BASELINE_TXN_OPTIONS);
+      } catch (err) {
+        const errMsg = err && err.message ? err.message : err;
+        if (isTransactionUnsupportedError(err)) {
+          throw new CutoverCompatibilityError(
+            `Replica-set transactions are unsupported for worker registration of "${scope}": ` +
+            `${errMsg}`,
+            { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+          );
+        }
+        throw new CutoverCompatibilityError(
+          `Failed to start replica-set transaction for worker registration of "${scope}": ` +
+          `${errMsg}`,
+          { code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 }
+        );
+      }
+
+      // Require a COMMITTED intact state+marker baseline AND write-lock the per-scope
+      // DispatchCutoverState coordination document (upsert: false) inside this snapshot+majority
+      // transaction before upserting DispatchWorkerCapability. Missing, uncommitted, partial, or
+      // regressed baseline fails closed with NO worker row inserted.
+      const stateDoc = await cStore.findOneAndUpdate(
+        { scope },
+        { $inc: { registrationSeq: 1 } },
+        { new: true, session }
+      );
+      const markerDoc = await findOneRecord(mStore, { scope }, { session });
+
+      if (!stateDoc) {
+        if (markerDoc) {
+          let validatedMarker;
+          try {
+            validatedMarker = validateMarkerRecord(markerDoc, scope, { updateHighWater: false });
+          } catch (err) {
+            throw new CutoverCompatibilityError(err.message, {
+              code: err.code || 'CUTOVER_MARKER_INVALID',
+              status: 503
+            });
+          }
+          if (validatedMarker.highestEpoch > 0 || validatedMarker.highestRank > 0) {
+            throw new CutoverCompatibilityError(
+              `Refusing worker capability registration for "${scope}": DispatchCutoverState is ` +
+              `missing after durable marker advanced to ${validatedMarker.highestMode} ` +
+              `(epoch=${validatedMarker.highestEpoch})`,
+              { code: 'CUTOVER_STATE_MISSING_AFTER_ADVANCE', status: 503 }
+            );
+          }
+          throw new CutoverCompatibilityError(
+            `Refusing worker capability registration for "${scope}": DispatchCutoverState is ` +
+            'missing while durable monotonic marker exists (partial baseline)',
+            { code: 'CUTOVER_STATE_MISSING_AFTER_INIT', status: 503 }
+          );
+        }
+
+        const existingWorkers = await queryWorkers(wStore, { scope }, { session });
+        if (Array.isArray(existingWorkers) && existingWorkers.length > 0) {
+          throw new CutoverCompatibilityError(
+            `Refusing worker capability registration for "${scope}": committed cutover baseline ` +
+            `is missing while ${existingWorkers.length} DispatchWorkerCapability record(s) exist`,
+            { code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS', status: 503 }
+          );
+        }
+
+        throw new CutoverCompatibilityError(
+          `Refusing worker capability registration for "${scope}": committed intact cutover ` +
+          'baseline (DispatchCutoverState + DispatchCutoverMarker) is not initialized; run ' +
+          'initializeCutoverState first',
+          { code: 'CUTOVER_BASELINE_UNINITIALIZED', status: 503 }
+        );
+      }
+
+      let validatedState;
+      try {
+        validatedState = validateCutoverRecord(stateDoc, scope, { updateHighWater: false });
+      } catch (err) {
+        throw new CutoverCompatibilityError(err.message, {
+          code: err.code || 'CUTOVER_STATE_INVALID',
+          status: 503
+        });
+      }
+
+      if (!markerDoc) {
+        throw new CutoverCompatibilityError(
+          `Refusing worker capability registration for "${scope}": durable monotonic cutover ` +
+          `marker is missing while DispatchCutoverState is ${validatedState.mode} ` +
+          `(epoch=${validatedState.epoch}); partial baseline cannot accept worker registration`,
+          { code: 'CUTOVER_MARKER_MISSING', status: 503 }
+        );
+      }
+
+      let validatedMarker;
+      try {
+        validatedMarker = validateMarkerRecord(markerDoc, scope, { updateHighWater: false });
+      } catch (err) {
+        throw new CutoverCompatibilityError(err.message, {
+          code: err.code || 'CUTOVER_MARKER_INVALID',
+          status: 503
+        });
+      }
+
+      if (
+        validatedState.epoch < validatedMarker.highestEpoch ||
+        validatedState.rank < validatedMarker.highestRank
+      ) {
+        throw new CutoverCompatibilityError(
+          `Refusing worker capability registration for "${scope}": DispatchCutoverState ` +
+          `(${validatedState.mode}, epoch=${validatedState.epoch}) regressed below durable ` +
+          `marker (${validatedMarker.highestMode}, epoch=${validatedMarker.highestEpoch})`,
+          { code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 503 }
+        );
+      }
+
+      const registered = await wStore.findOneAndUpdate(
+        { workerId: safeWorkerId },
+        {
+          $setOnInsert: {
+            workerId: safeWorkerId,
+            processStartedAt: now
+          },
+          $set: {
+            scope,
+            role,
+            supportsCutoverGuard: supportsCutoverGuard === true,
+            guardVersion: Number.isInteger(guardVersion) && guardVersion >= 0 ? guardVersion : 0,
+            cutoverGuardEnabled: isCutoverGuardFlagEnabled(cfg),
+            preDispatchFenceEnabled: Boolean(cfg.get('brokerPreDispatchFenceEnabled', 'boolean')),
+            outboxRelayEnabled: Boolean(cfg.get('brokerOutboxRelayEnabled', 'boolean')),
+            lastHeartbeatAt: now,
+            status,
+            updatedAt: now
+          }
+        },
+        { upsert: true, new: true, session }
+      );
+
+      commitAttempted = true;
+      commitOutcome = await commitSessionWithRetry(session);
+
+      if (commitOutcome.committed) {
+        return registered;
+      }
+    } catch (err) {
+      if (!commitAttempted) {
+        await safeAbortTransaction(session);
+      }
+      txnError = err;
+    } finally {
+      await safeEndSession(session);
+    }
+
+    if (commitAttempted && commitOutcome && !commitOutcome.committed) {
+      const commitErr = commitOutcome.error;
+      if (!commitOutcome.sawUnknownCommitResult && isTransactionUnsupportedError(commitErr)) {
+        const errMsg = commitErr && commitErr.message ? commitErr.message : commitErr;
+        throw new CutoverCompatibilityError(
+          `Replica-set transactions are required for worker registration of "${scope}" (${errMsg})`,
+          { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+        );
+      }
+      if (
+        !commitOutcome.sawUnknownCommitResult &&
+        commitOutcome.attempts === 1 &&
+        isTransientTransactionError(commitErr)
+      ) {
+        if (attempt < MAX_BASELINE_TXN_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+          continue;
+        }
+        const errMsg = commitErr && commitErr.message ? commitErr.message : commitErr;
+        throw new CutoverCompatibilityError(
+          `Worker capability registration for "${scope}" hit repeated transient conflicts: ` +
+          `${errMsg}`,
+          { code: 'CUTOVER_WORKER_REGISTRATION_CONFLICT', status: 503 }
+        );
+      }
+      const errMsg = commitErr && commitErr.message ? commitErr.message : commitErr;
+      throw new CutoverCompatibilityError(
+        `Worker capability registration commit outcome is unknown for "${scope}" after ` +
+        `${commitOutcome.attempts} commit attempt(s) on the same session (${errMsg}); ` +
+        'cannot claim rollback',
+        { code: 'CUTOVER_WORKER_REGISTRATION_COMMIT_UNKNOWN', status: 503 }
+      );
+    }
+
+    if (
+      txnError instanceof CutoverCompatibilityError ||
+      txnError instanceof CutoverAdmissionError
+    ) {
+      throw txnError;
+    }
+
+    if (isTransactionUnsupportedError(txnError)) {
+      const errMsg = txnError && txnError.message ? txnError.message : txnError;
+      throw new CutoverCompatibilityError(
+        `Replica-set transactions are required for worker registration of "${scope}" (${errMsg})`,
+        { code: 'CUTOVER_TRANSACTION_UNSUPPORTED', status: 503 }
+      );
+    }
+
+    if (isTransientTransactionError(txnError)) {
+      if (attempt < MAX_BASELINE_TXN_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+        continue;
+      }
+      const errMsg = txnError && txnError.message ? txnError.message : txnError;
+      throw new CutoverCompatibilityError(
+        `Worker capability registration for "${scope}" hit repeated transient conflicts: ${errMsg}`,
+        { code: 'CUTOVER_WORKER_REGISTRATION_CONFLICT', status: 503 }
+      );
+    }
+
+    const errMsg = txnError && txnError.message ? txnError.message : txnError;
+    throw new CutoverCompatibilityError(
+      `Worker capability registration transaction aborted before commit for "${scope}": ${errMsg}`,
+      { code: 'CUTOVER_WORKER_REGISTRATION_ABORTED', status: 503 }
+    );
+  }
 }
 
 async function validateStartupCompatibility ({

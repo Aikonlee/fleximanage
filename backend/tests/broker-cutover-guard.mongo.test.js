@@ -219,4 +219,369 @@ suite('Cutover Step 1 isolated MongoDB replica-set baseline initialization', () 
       })).rejects.toMatchObject({ code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 409 });
     }
   );
+
+  test(
+    'handles commitTransaction UnknownTransactionCommitResult after real replica-set commit ' +
+    'via same-session retry and primary majority read-back without aborting, and classifies ' +
+    'unproven unknown commit as CUTOVER_BASELINE_COMMIT_UNKNOWN',
+    async () => {
+      const makeUnknownCommitErr = (msg) => {
+        const err = new Error(msg);
+        err.errorLabels = ['UnknownTransactionCommitResult'];
+        err.hasErrorLabel = (label) => err.errorLabels.includes(label);
+        return err;
+      };
+
+      // Case 1: Real replica-set commit succeeds on attempt 1, ACK is lost with
+      // UnknownTransactionCommitResult on ALL bounded retries -> NEVER aborts, primary majority
+      // read-back proves intact epoch-0 baseline pair
+      const origStartSession = connection.startSession.bind(connection);
+      let capturedSession = null;
+      let commitCalls = 0;
+      let abortCalls = 0;
+      const startSessionSpy = jest.spyOn(connection, 'startSession')
+        .mockImplementationOnce(async (...args) => {
+          const session = await origStartSession(...args);
+          capturedSession = session;
+          const origCommit = session.commitTransaction.bind(session);
+          const origAbort = session.abortTransaction.bind(session);
+          let realCommitted = false;
+          session.commitTransaction = async (...cArgs) => {
+            commitCalls += 1;
+            if (!realCommitted) {
+              realCommitted = true;
+              await origCommit(...cArgs);
+            }
+            throw makeUnknownCommitErr('Simulated lost ACK after real replica-set commit');
+          };
+          session.abortTransaction = async (...aArgs) => {
+            abortCalls += 1;
+            return origAbort(...aArgs);
+          };
+          return session;
+        });
+
+      const proven = await cutoverGuard.initializeCutoverState({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        updatedBy: 'ops-integration',
+        reason: 'lost ACK after real commit'
+      });
+
+      startSessionSpy.mockRestore();
+      expect(capturedSession).toBeTruthy();
+      expect(proven).toMatchObject({ mode: 'legacy', epoch: 0 });
+      expect(commitCalls).toBe(5);
+      expect(abortCalls).toBe(0);
+      expect(await DispatchCutoverState.countDocuments({})).toBe(1);
+      expect(await DispatchCutoverMarker.countDocuments({})).toBe(1);
+
+      // Case 2: Real replica-set commit never becomes visible while commitTransaction throws
+      // UnknownTransactionCommitResult -> NEVER aborts or claims rollback, throws COMMIT_UNKNOWN
+      await Promise.all([
+        DispatchCutoverState.deleteMany({}),
+        DispatchCutoverMarker.deleteMany({})
+      ]);
+      cutoverGuard.resetRuntime();
+
+      let unknownCommitCalls = 0;
+      let unknownAbortCalls = 0;
+      const startSessionSpy2 = jest.spyOn(connection, 'startSession')
+        .mockImplementationOnce(async (...args) => {
+          const session = await origStartSession(...args);
+          const origAbort = session.abortTransaction.bind(session);
+          session.commitTransaction = async () => {
+            unknownCommitCalls += 1;
+            throw makeUnknownCommitErr('Simulated lost commit request before primary ack');
+          };
+          session.abortTransaction = async (...aArgs) => {
+            unknownAbortCalls += 1;
+            return origAbort(...aArgs);
+          };
+          return session;
+        });
+
+      let unknownErr = null;
+      try {
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore: DispatchCutoverState,
+          markerStore: DispatchCutoverMarker,
+          workerStore: DispatchWorkerCapability,
+          updatedBy: 'ops-integration',
+          reason: 'unproven unknown commit'
+        });
+      } catch (err) {
+        unknownErr = err;
+      }
+
+      startSessionSpy2.mockRestore();
+      expect(unknownErr).toBeTruthy();
+      expect(unknownErr.code).toBe('CUTOVER_BASELINE_COMMIT_UNKNOWN');
+      expect(unknownErr.status).toBe(503);
+      expect(unknownErr.message).not.toMatch(/Neither DispatchCutoverState nor/i);
+      expect(unknownCommitCalls).toBe(5);
+      expect(unknownAbortCalls).toBe(0);
+      expect(await DispatchCutoverState.countDocuments({})).toBe(0);
+      expect(await DispatchCutoverMarker.countDocuments({})).toBe(0);
+    }
+  );
+
+  test(
+    'barrier-based init-before-commit vs registerWorkerCapability ordering fails registration ' +
+    'closed with zero worker rows while init commits intact epoch-0 baseline',
+    async () => {
+      const regConfigs = {
+        get: (k) => ({
+          brokerCutoverGuardEnabled: false,
+          brokerPreDispatchFenceEnabled: false,
+          brokerOutboxRelayEnabled: false
+        }[k])
+      };
+
+      const origStartSession = connection.startSession.bind(connection);
+      let releaseInitCommit;
+      let signalInitBeforeCommit;
+      const initBeforeCommit = new Promise((resolve) => {
+        signalInitBeforeCommit = resolve;
+      });
+      const startSessionSpy = jest.spyOn(connection, 'startSession')
+        .mockImplementationOnce(async (...args) => {
+          const session = await origStartSession(...args);
+          const origCommit = session.commitTransaction.bind(session);
+          session.commitTransaction = async (...cArgs) => {
+            signalInitBeforeCommit();
+            await new Promise((resolve) => { releaseInitCommit = resolve; });
+            return origCommit(...cArgs);
+          };
+          return session;
+        });
+
+      const initPromise = cutoverGuard.initializeCutoverState({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        updatedBy: 'ops-integration',
+        reason: 'barrier init paused before commit'
+      });
+
+      // Wait until init has staged BOTH state + marker inside its real replica-set txn
+      await initBeforeCommit;
+      startSessionSpy.mockRestore();
+
+      // Concurrent worker registration MUST NOT see uncommitted baseline and MUST fail closed
+      await expect(cutoverGuard.registerWorkerCapability({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        workerId: 'worker-race-before-commit',
+        configs: regConfigs
+      })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_UNINITIALIZED', status: 503 });
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(0);
+
+      releaseInitCommit();
+      const initResult = await initPromise;
+      expect(initResult).toMatchObject({ mode: 'legacy', epoch: 0 });
+      expect(await DispatchCutoverState.countDocuments({})).toBe(1);
+      expect(await DispatchCutoverMarker.countDocuments({})).toBe(1);
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(0);
+    }
+  );
+
+  test(
+    'barrier-based registration-before-init and precheck-gap orderings serialize cleanly, and ' +
+    'partial baseline rejects registration with rollback',
+    async () => {
+      const regConfigs = {
+        get: (k) => ({
+          brokerCutoverGuardEnabled: false,
+          brokerPreDispatchFenceEnabled: false,
+          brokerOutboxRelayEnabled: false
+        }[k])
+      };
+
+      // Sub-case A: Init pauses AFTER zero-worker precheck (right at startSession), while
+      // registerWorkerCapability races on empty DB -> registration fails closed (0 workers),
+      // then init resumes and commits cleanly
+      const origStartSession = connection.startSession.bind(connection);
+      let releaseInitStartSession;
+      let signalInitAfterPrecheck;
+      const initAfterPrecheck = new Promise((resolve) => {
+        signalInitAfterPrecheck = resolve;
+      });
+      const startSpy = jest.spyOn(connection, 'startSession')
+        .mockImplementationOnce(async (...args) => {
+          signalInitAfterPrecheck();
+          await new Promise((resolve) => { releaseInitStartSession = resolve; });
+          return origStartSession(...args);
+        });
+
+      const initPromiseA = cutoverGuard.initializeCutoverState({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        updatedBy: 'ops-integration',
+        reason: 'barrier init paused after zero-worker precheck'
+      });
+
+      await initAfterPrecheck;
+      startSpy.mockRestore();
+
+      await expect(cutoverGuard.registerWorkerCapability({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        workerId: 'worker-race-precheck-gap',
+        configs: regConfigs
+      })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_UNINITIALIZED', status: 503 });
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(0);
+
+      releaseInitStartSession();
+      expect(await initPromiseA).toMatchObject({ mode: 'legacy', epoch: 0 });
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(0);
+
+      // Sub-case B: Reg starts FIRST on empty DB, establishes real snapshot seeing state=null,
+      // pauses at barrier while init runs and commits intact epoch-0 pair -> Reg resumes and
+      // STILL fails closed with 0 workers; subsequent Reg after commit succeeds cleanly
+      await Promise.all([
+        DispatchCutoverState.deleteMany({}),
+        DispatchCutoverMarker.deleteMany({}),
+        DispatchWorkerCapability.deleteMany({})
+      ]);
+      cutoverGuard.resetRuntime();
+
+      const origStateUpdate = DispatchCutoverState.findOneAndUpdate.bind(DispatchCutoverState);
+      let releaseRegAfterNullState;
+      let signalRegObservedNull;
+      const regObservedNull = new Promise((resolve) => {
+        signalRegObservedNull = resolve;
+      });
+      const stateUpdateSpy = jest.spyOn(DispatchCutoverState, 'findOneAndUpdate')
+        .mockImplementationOnce(async (...args) => {
+          const result = await origStateUpdate(...args);
+          signalRegObservedNull();
+          await new Promise((resolve) => { releaseRegAfterNullState = resolve; });
+          return result;
+        });
+
+      const regPromiseB = cutoverGuard.registerWorkerCapability({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        workerId: 'worker-started-before-init',
+        configs: regConfigs
+      });
+
+      await regObservedNull;
+      stateUpdateSpy.mockRestore();
+
+      // Init runs and commits intact epoch-0 baseline while Reg is paused inside its snapshot
+      const initResultB = await cutoverGuard.initializeCutoverState({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        updatedBy: 'ops-integration',
+        reason: 'init commits while earlier reg snapshot paused'
+      });
+      expect(initResultB).toMatchObject({ mode: 'legacy', epoch: 0 });
+
+      releaseRegAfterNullState();
+      await expect(regPromiseB).rejects.toMatchObject({
+        code: 'CUTOVER_BASELINE_UNINITIALIZED',
+        status: 503
+      });
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(0);
+
+      // Post-commit registration succeeds atomically and increments coordination counter
+      const registered = await cutoverGuard.registerWorkerCapability({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        workerId: 'worker-post-commit-ok',
+        configs: regConfigs
+      });
+      expect(registered).toMatchObject({ workerId: 'worker-post-commit-ok', status: 'active' });
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(1);
+      const stateAfterReg = await DispatchCutoverState.findOne({
+        scope: cutoverGuard.SCOPED_REPROVISION_SCOPE
+      }).lean();
+      expect(stateAfterReg.registrationSeq).toBe(1);
+
+      // Partial baseline (marker deleted) rejects new worker registration & rolls back seq
+      await DispatchCutoverMarker.deleteMany({});
+      await expect(cutoverGuard.registerWorkerCapability({
+        cutoverStore: DispatchCutoverState,
+        markerStore: DispatchCutoverMarker,
+        workerStore: DispatchWorkerCapability,
+        workerId: 'worker-partial-rejected',
+        configs: regConfigs
+      })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING', status: 503 });
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(1);
+      const stateAfterPartial = await DispatchCutoverState.findOne({
+        scope: cutoverGuard.SCOPED_REPROVISION_SCOPE
+      }).lean();
+      expect(stateAfterPartial.registrationSeq).toBe(1);
+    }
+  );
+
+  test(
+    'pre-existing stopped worker with missing baseline fails closed for BOTH ' +
+    'initializeCutoverState and registerWorkerCapability on real replica set',
+    async () => {
+      await DispatchWorkerCapability.create({
+        workerId: 'worker-preexisting-stopped',
+        scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+        role: 'all',
+        supportsCutoverGuard: false,
+        guardVersion: 0,
+        cutoverGuardEnabled: false,
+        preDispatchFenceEnabled: false,
+        outboxRelayEnabled: false,
+        status: 'stopped'
+      });
+
+      const regConfigs = {
+        get: (k) => ({
+          brokerCutoverGuardEnabled: false,
+          brokerPreDispatchFenceEnabled: false,
+          brokerOutboxRelayEnabled: false
+        }[k])
+      };
+
+      const [initOutcome, regOutcome] = await Promise.allSettled([
+        cutoverGuard.initializeCutoverState({
+          cutoverStore: DispatchCutoverState,
+          markerStore: DispatchCutoverMarker,
+          workerStore: DispatchWorkerCapability,
+          updatedBy: 'ops-integration',
+          reason: 'reject pre-existing stopped worker'
+        }),
+        cutoverGuard.registerWorkerCapability({
+          cutoverStore: DispatchCutoverState,
+          markerStore: DispatchCutoverMarker,
+          workerStore: DispatchWorkerCapability,
+          workerId: 'worker-new-rejected',
+          configs: regConfigs
+        })
+      ]);
+
+      expect(initOutcome.status).toBe('rejected');
+      expect(initOutcome.reason).toMatchObject({
+        code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS',
+        status: 409
+      });
+      expect(regOutcome.status).toBe('rejected');
+      expect(regOutcome.reason).toMatchObject({
+        code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS',
+        status: 503
+      });
+
+      expect(await DispatchCutoverState.countDocuments({})).toBe(0);
+      expect(await DispatchCutoverMarker.countDocuments({})).toBe(0);
+      expect(await DispatchWorkerCapability.countDocuments({})).toBe(1);
+      const remaining = await DispatchWorkerCapability.find({}).lean();
+      expect(remaining[0].workerId).toBe('worker-preexisting-stopped');
+      expect(remaining[0].status).toBe('stopped');
+    }
+  );
 });

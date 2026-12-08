@@ -109,7 +109,48 @@ const preDispatchFence = require('../broker/preDispatchFence');
 const tunnelEndpointReprovision = require('../deviceLogic/tunnelEndpointReprovision');
 const cutoverGuard = require('../broker/cutoverGuard');
 
-// Faithful in-memory transactional Mongo connection mock supporting replica-set sessions
+// Faithful in-memory transactional Mongo connection mock supporting replica-set sessions,
+// staged inserts/updates/upserts, write conflicts, and query readPreference/readConcern tracking
+function makeMockQuery (executor, readLog = null) {
+  const opts = { readPreference: null, readConcern: null, session: null, lean: false };
+  let promise = null;
+  const run = () => {
+    if (!promise) {
+      if (readLog) readLog.push({ ...opts });
+      promise = Promise.resolve().then(() => executor(opts));
+    }
+    return promise;
+  };
+  const query = {
+    read (pref) {
+      opts.readPreference = pref;
+      return query;
+    },
+    readConcern (level) {
+      opts.readConcern = level;
+      return query;
+    },
+    session (s) {
+      opts.session = s;
+      return query;
+    },
+    lean () {
+      opts.lean = true;
+      return query;
+    },
+    then (resolve, reject) {
+      return run().then(resolve, reject);
+    },
+    catch (reject) {
+      return run().catch(reject);
+    },
+    finally (cb) {
+      return run().finally(cb);
+    }
+  };
+  return query;
+}
+
 function createInMemoryTransactionDb () {
   const activeSessions = new Set();
   const createdSessions = [];
@@ -140,16 +181,26 @@ function createInMemoryTransactionDb () {
         }),
         commitTransaction: jest.fn(async () => {
           if (!inTxn) throw new Error('No transaction in progress');
-          // Verify unique scope constraints atomically at commit time
+          // Verify unique constraints atomically at commit time
           for (const entry of staged) {
-            if (entry.targetDocs.some((d) => d.scope === entry.doc.scope)) {
-              const err = new Error('E11000 duplicate key error: scope');
-              err.code = 11000;
-              throw err;
+            if (entry.op === 'insert') {
+              const uniqueKey = entry.uniqueKey || 'scope';
+              if (entry.targetDocs.some((d) => d[uniqueKey] === entry.doc[uniqueKey])) {
+                const err = new Error(`E11000 duplicate key error: ${uniqueKey}`);
+                err.code = 11000;
+                throw err;
+              }
             }
           }
           for (const entry of staged) {
-            entry.targetDocs.push(entry.doc);
+            if (entry.op === 'insert') {
+              entry.targetDocs.push(entry.doc);
+            } else if (entry.op === 'update') {
+              const idx = entry.targetDocs.findIndex((d) => d._id === entry.docId);
+              if (idx !== -1) {
+                Object.assign(entry.targetDocs[idx], entry.afterDoc);
+              }
+            }
           }
           staged.length = 0;
           inTxn = false;
@@ -177,6 +228,7 @@ function createInMemoryTransactionDb () {
 // Faithful in-memory Mongo CAS store for DispatchCutoverState
 function createInMemoryCutoverStore ({ db = null } = {}) {
   const docs = [];
+  const readLog = [];
 
   const matches = (doc, filter = {}) => {
     for (const [k, cond] of Object.entries(filter)) {
@@ -195,11 +247,18 @@ function createInMemoryCutoverStore ({ db = null } = {}) {
     return true;
   };
 
-  const applySet = (doc, setObj = {}) => {
-    for (const [k, v] of Object.entries(setObj)) {
-      doc[k] = v && typeof v === 'object' && !(v instanceof Date)
-        ? JSON.parse(JSON.stringify(v))
-        : v;
+  const applyUpdate = (doc, update = {}) => {
+    if (update.$set) {
+      for (const [k, v] of Object.entries(update.$set)) {
+        doc[k] = v && typeof v === 'object' && !(v instanceof Date)
+          ? JSON.parse(JSON.stringify(v))
+          : v;
+      }
+    }
+    if (update.$inc) {
+      for (const [k, delta] of Object.entries(update.$inc)) {
+        doc[k] = (typeof doc[k] === 'number' ? doc[k] : 0) + delta;
+      }
     }
   };
 
@@ -214,9 +273,12 @@ function createInMemoryCutoverStore ({ db = null } = {}) {
   return {
     db,
     _docs: docs,
-    async findOne (filter) {
-      const found = docs.find((d) => matches(d, filter));
-      return clone(found);
+    _readLog: readLog,
+    findOne (filter = {}) {
+      return makeMockQuery(() => {
+        const found = docs.find((d) => matches(d, filter));
+        return clone(found);
+      }, readLog);
     },
     async create (docOrDocs, options = {}) {
       const isArray = Array.isArray(docOrDocs);
@@ -233,7 +295,7 @@ function createInMemoryCutoverStore ({ db = null } = {}) {
           // Check write conflict against any other active uncommitted transaction on same scope
           for (const other of session._db._activeSessions) {
             if (other !== session && other._staged.some(
-              (s) => s.targetDocs === docs && s.doc.scope === doc.scope
+              (s) => s.targetDocs === docs && s.scope === doc.scope
             )) {
               const conflictErr = new Error('WriteConflict during concurrent transaction');
               conflictErr.code = 112;
@@ -244,7 +306,9 @@ function createInMemoryCutoverStore ({ db = null } = {}) {
           }
           if (
             docs.some((d) => d.scope === doc.scope) ||
-            session._staged.some((s) => s.targetDocs === docs && s.doc.scope === doc.scope)
+            session._staged.some(
+              (s) => s.op === 'insert' && s.targetDocs === docs && s.doc.scope === doc.scope
+            )
           ) {
             const err = new Error('E11000 duplicate key error: scope');
             err.code = 11000;
@@ -267,11 +331,18 @@ function createInMemoryCutoverStore ({ db = null } = {}) {
         };
         const stored = {
           _id: new mongoose.Types.ObjectId(),
+          registrationSeq: 0,
           ...doc,
           quiescenceGate: doc.quiescenceGate ? { ...doc.quiescenceGate } : defaultGate
         };
         if (session && session.inTransaction()) {
-          session._staged.push({ targetDocs: docs, doc: stored });
+          session._staged.push({
+            op: 'insert',
+            uniqueKey: 'scope',
+            scope: stored.scope,
+            targetDocs: docs,
+            doc: stored
+          });
         } else {
           docs.push(stored);
         }
@@ -280,11 +351,37 @@ function createInMemoryCutoverStore ({ db = null } = {}) {
       return isArray ? results : results[0];
     },
     async findOneAndUpdate (filter, update, options = {}) {
+      const session = options && options.session ? options.session : null;
       const idx = docs.findIndex((d) => matches(d, filter));
       if (idx === -1) return null;
-      const before = clone(docs[idx]);
-      if (update.$set) applySet(docs[idx], update.$set);
-      return options.new ? clone(docs[idx]) : before;
+      const existing = docs[idx];
+      if (session && session.inTransaction()) {
+        for (const other of session._db._activeSessions) {
+          if (other !== session && other._staged.some(
+            (s) => s.targetDocs === docs && (s.docId === existing._id || s.scope === existing.scope)
+          )) {
+            const conflictErr = new Error('WriteConflict during concurrent transaction');
+            conflictErr.code = 112;
+            conflictErr.codeName = 'WriteConflict';
+            conflictErr.errorLabels = ['TransientTransactionError'];
+            throw conflictErr;
+          }
+        }
+        const before = clone(existing);
+        const after = clone(existing);
+        applyUpdate(after, update);
+        session._staged.push({
+          op: 'update',
+          scope: existing.scope,
+          docId: existing._id,
+          targetDocs: docs,
+          afterDoc: after
+        });
+        return options.new ? clone(after) : before;
+      }
+      const before = clone(existing);
+      applyUpdate(existing, update);
+      return options.new ? clone(existing) : before;
     }
   };
 }
@@ -292,6 +389,7 @@ function createInMemoryCutoverStore ({ db = null } = {}) {
 // Faithful in-memory Mongo store for DispatchCutoverMarker (durable monotonic watermark)
 function createInMemoryMarkerStore ({ db = null } = {}) {
   const docs = [];
+  const readLog = [];
 
   const matches = (doc, filter = {}) => {
     for (const [k, cond] of Object.entries(filter)) {
@@ -313,9 +411,12 @@ function createInMemoryMarkerStore ({ db = null } = {}) {
   return {
     db,
     _docs: docs,
-    async findOne (filter = {}) {
-      const found = docs.find((d) => matches(d, filter));
-      return found ? { ...found } : null;
+    _readLog: readLog,
+    findOne (filter = {}) {
+      return makeMockQuery(() => {
+        const found = docs.find((d) => matches(d, filter));
+        return found ? { ...found } : null;
+      }, readLog);
     },
     async create (docOrDocs, options = {}) {
       const isArray = Array.isArray(docOrDocs);
@@ -331,7 +432,7 @@ function createInMemoryMarkerStore ({ db = null } = {}) {
         if (session && session.inTransaction()) {
           for (const other of session._db._activeSessions) {
             if (other !== session && other._staged.some(
-              (s) => s.targetDocs === docs && s.doc.scope === doc.scope
+              (s) => s.targetDocs === docs && s.scope === doc.scope
             )) {
               const conflictErr = new Error('WriteConflict during concurrent transaction');
               conflictErr.code = 112;
@@ -342,7 +443,9 @@ function createInMemoryMarkerStore ({ db = null } = {}) {
           }
           if (
             docs.some((d) => d.scope === doc.scope) ||
-            session._staged.some((s) => s.targetDocs === docs && s.doc.scope === doc.scope)
+            session._staged.some(
+              (s) => s.op === 'insert' && s.targetDocs === docs && s.doc.scope === doc.scope
+            )
           ) {
             const err = new Error('E11000 duplicate key error: scope');
             err.code = 11000;
@@ -355,7 +458,13 @@ function createInMemoryMarkerStore ({ db = null } = {}) {
         }
         const stored = { _id: new mongoose.Types.ObjectId(), ...doc };
         if (session && session.inTransaction()) {
-          session._staged.push({ targetDocs: docs, doc: stored });
+          session._staged.push({
+            op: 'insert',
+            uniqueKey: 'scope',
+            scope: stored.scope,
+            targetDocs: docs,
+            doc: stored
+          });
         } else {
           docs.push(stored);
         }
@@ -391,6 +500,7 @@ function createInMemoryMarkerStore ({ db = null } = {}) {
 // Faithful in-memory Mongo store for DispatchWorkerCapability
 function createInMemoryWorkerStore ({ db = null } = {}) {
   const docs = [];
+  const readLog = [];
 
   const matches = (doc, filter = {}) => {
     for (const [k, cond] of Object.entries(filter)) {
@@ -408,10 +518,15 @@ function createInMemoryWorkerStore ({ db = null } = {}) {
   return {
     db,
     _docs: docs,
-    async find (filter = {}) {
-      return docs.filter((d) => matches(d, filter)).map((d) => ({ ...d }));
+    _readLog: readLog,
+    find (filter = {}) {
+      return makeMockQuery(
+        () => docs.filter((d) => matches(d, filter)).map((d) => ({ ...d })),
+        readLog
+      );
     },
     async findOneAndUpdate (filter, update, options = {}) {
+      const session = options && options.session ? options.session : null;
       const idx = docs.findIndex((d) => matches(d, filter));
       if (idx === -1) {
         if (!options.upsert) return null;
@@ -421,8 +536,29 @@ function createInMemoryWorkerStore ({ db = null } = {}) {
           ...(update.$setOnInsert || {}),
           ...(update.$set || {})
         };
-        docs.push(created);
+        if (session && session.inTransaction()) {
+          session._staged.push({
+            op: 'insert',
+            uniqueKey: 'workerId',
+            scope: created.scope,
+            targetDocs: docs,
+            doc: created
+          });
+        } else {
+          docs.push(created);
+        }
         return { ...created };
+      }
+      if (session && session.inTransaction()) {
+        const after = { ...docs[idx], ...(update.$set || {}) };
+        session._staged.push({
+          op: 'update',
+          scope: after.scope,
+          docId: docs[idx]._id,
+          targetDocs: docs,
+          afterDoc: after
+        });
+        return { ...after };
       }
       Object.assign(docs[idx], update.$set || {});
       return { ...docs[idx] };
@@ -2165,12 +2301,33 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     test(
       'missing DispatchCutoverState with existing DispatchWorkerCapability records fails closed',
       async () => {
+        // Seed a legitimate baseline + registered worker, then simulate out-of-band deletion of
+        // DispatchCutoverState & DispatchCutoverMarker leaving only the worker capability record
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'seed baseline before worker registration'
+        });
         await cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
           workerStore,
           workerId: 'worker-existing-1',
           configs: mockConfigs,
           supportsCutoverGuard: true,
           guardVersion: 1
+        });
+        cutoverStore._docs.length = 0;
+        markerStore._docs.length = 0;
+
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
         });
 
         await expect(cutoverGuard.validateStartupCompatibility({
@@ -2972,6 +3129,432 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         expect(typeof models.DispatchCutoverState.db.startSession).toBe('function');
         expect(typeof models.DispatchCutoverState.create).toBe('function');
         expect(typeof models.DispatchCutoverMarker.create).toBe('function');
+      }
+    );
+
+    test(
+      'commitTransaction UnknownTransactionCommitResult after real commit retries on SAME ' +
+      'session without aborting and returns proven epoch-0 baseline',
+      async () => {
+        const makeUnknownCommitErr = (msg) => {
+          const err = new Error(msg);
+          err.errorLabels = ['UnknownTransactionCommitResult'];
+          err.hasErrorLabel = (label) => err.errorLabels.includes(label);
+          return err;
+        };
+
+        // Case 1: Attempt 1 actually commits BOTH docs, then loses ACK with
+        // UnknownTransactionCommitResult; Attempt 2 on the SAME session acknowledges commit
+        const origStartSession = txDb.startSession.getMockImplementation();
+        txDb.startSession.mockImplementationOnce(async () => {
+          const session = await origStartSession();
+          const origCommit = session.commitTransaction.getMockImplementation();
+          let callCount = 0;
+          session.commitTransaction = jest.fn(async () => {
+            callCount += 1;
+            if (callCount === 1) {
+              await origCommit();
+              throw makeUnknownCommitErr('Socket closed after primary majority commit');
+            }
+            // Retryable commit ACK on same session/transaction
+            return undefined;
+          });
+          return session;
+        });
+
+        const res1 = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'lost ACK recovered on same-session retry'
+        });
+
+        expect(res1).toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(txDb.startSession).toHaveBeenCalledTimes(1);
+        const s1 = txDb._sessions[0];
+        expect(s1.commitTransaction).toHaveBeenCalledTimes(2);
+        expect(s1.abortTransaction).not.toHaveBeenCalled();
+        expect(s1.endSession).toHaveBeenCalledTimes(1);
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+        expect(cutoverGuard.getObservedHighWater()).toMatchObject({ mode: 'legacy', epoch: 0 });
+
+        // Case 2: Attempt 1 actually commits BOTH docs, then ALL bounded commit retries fail
+        // with UnknownTransactionCommitResult -> primary majority read-back proves intact epoch-0
+        cutoverStore._docs.length = 0;
+        markerStore._docs.length = 0;
+        cutoverStore._readLog.length = 0;
+        markerStore._readLog.length = 0;
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        txDb.startSession.mockImplementationOnce(async () => {
+          const session = await origStartSession();
+          const origCommit = session.commitTransaction.getMockImplementation();
+          let committedOnce = false;
+          session.commitTransaction = jest.fn(async () => {
+            if (!committedOnce) {
+              committedOnce = true;
+              await origCommit();
+            }
+            throw makeUnknownCommitErr('Primary stepdown during commit ACK');
+          });
+          return session;
+        });
+
+        const res2 = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'lost ACK exhausted retries then proven by primary majority read-back'
+        });
+
+        expect(res2).toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(txDb.startSession).toHaveBeenCalledTimes(2);
+        const s2 = txDb._sessions[1];
+        expect(s2.commitTransaction).toHaveBeenCalledTimes(5);
+        expect(s2.abortTransaction).not.toHaveBeenCalled();
+        expect(s2.endSession).toHaveBeenCalledTimes(1);
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+        // Last read-back on BOTH stores MUST use primary + majority read concern
+        expect(cutoverStore._readLog[cutoverStore._readLog.length - 1]).toMatchObject({
+          readPreference: 'primary',
+          readConcern: 'majority'
+        });
+        expect(markerStore._readLog[markerStore._readLog.length - 1]).toMatchObject({
+          readPreference: 'primary',
+          readConcern: 'majority'
+        });
+
+        // Case 3: Attempt 1 commits & throws UnknownTransactionCommitResult, retry #2 throws
+        // NoSuchTransaction (251) -> still does NOT abort, primary majority read-back proves pair
+        cutoverStore._docs.length = 0;
+        markerStore._docs.length = 0;
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        txDb.startSession.mockImplementationOnce(async () => {
+          const session = await origStartSession();
+          const origCommit = session.commitTransaction.getMockImplementation();
+          let calls = 0;
+          session.commitTransaction = jest.fn(async () => {
+            calls += 1;
+            if (calls === 1) {
+              await origCommit();
+              throw makeUnknownCommitErr('Network reset after commit');
+            }
+            const noSuchTxn = new Error('Transaction already committed and purged');
+            noSuchTxn.code = 251;
+            noSuchTxn.codeName = 'NoSuchTransaction';
+            throw noSuchTxn;
+          });
+          return session;
+        });
+
+        const res3 = await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'lost ACK then NoSuchTransaction proven by read-back'
+        });
+
+        expect(res3).toMatchObject({ mode: 'legacy', epoch: 0 });
+        const s3 = txDb._sessions[2];
+        expect(s3.commitTransaction).toHaveBeenCalledTimes(2);
+        expect(s3.abortTransaction).not.toHaveBeenCalled();
+        expect(s3.endSession).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    test(
+      'commitTransaction UnknownTransactionCommitResult without proven epoch-0 pair fails closed ' +
+      'with distinct CUTOVER_BASELINE_COMMIT_UNKNOWN and NEVER aborts or claims rollback',
+      async () => {
+        const makeUnknownCommitErr = (msg) => {
+          const err = new Error(msg);
+          err.errorLabels = ['UnknownTransactionCommitResult'];
+          err.hasErrorLabel = (label) => err.errorLabels.includes(label);
+          return err;
+        };
+
+        // Case 1: Commit never became visible on primary majority read-back -> COMMIT_UNKNOWN
+        const origStartSession = txDb.startSession.getMockImplementation();
+        txDb.startSession.mockImplementationOnce(async () => {
+          const session = await origStartSession();
+          session.commitTransaction = jest.fn(async () => {
+            throw makeUnknownCommitErr('Primary unreachable during commit');
+          });
+          return session;
+        });
+
+        let caughtErr = null;
+        try {
+          await cutoverGuard.initializeCutoverState({
+            cutoverStore,
+            markerStore,
+            workerStore,
+            updatedBy: 'ops-admin',
+            reason: 'commit unknown without visible docs'
+          });
+        } catch (err) {
+          caughtErr = err;
+        }
+
+        expect(caughtErr).toBeTruthy();
+        expect(caughtErr.code).toBe('CUTOVER_BASELINE_COMMIT_UNKNOWN');
+        expect(caughtErr.status).toBe(503);
+        expect(caughtErr.message).not.toMatch(/Neither DispatchCutoverState nor/i);
+        expect(caughtErr.message).toMatch(/unknown|Cannot claim rollback/i);
+        const s1 = txDb._sessions[0];
+        expect(s1.commitTransaction).toHaveBeenCalledTimes(5);
+        expect(s1.abortTransaction).not.toHaveBeenCalled();
+        expect(s1.endSession).toHaveBeenCalledTimes(1);
+
+        // Case 2: Read-back itself throws a network error -> COMMIT_UNKNOWN, never rollback
+        txDb.startSession.mockImplementationOnce(async () => {
+          const session = await origStartSession();
+          session.commitTransaction = jest.fn(async () => {
+            throw makeUnknownCommitErr('Primary stepped down');
+          });
+          return session;
+        });
+        const origFindOne = cutoverStore.findOne.bind(cutoverStore);
+        let findCount = 0;
+        const findSpy = jest.spyOn(cutoverStore, 'findOne').mockImplementation((filter) => {
+          findCount += 1;
+          if (findCount === 1) return origFindOne(filter);
+          return Promise.reject(new Error('Primary read-back timed out'));
+        });
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'commit unknown when read-back fails'
+        })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_COMMIT_UNKNOWN', status: 503 });
+
+        findSpy.mockRestore();
+        const s2 = txDb._sessions[1];
+        expect(s2.commitTransaction).toHaveBeenCalledTimes(5);
+        expect(s2.abortTransaction).not.toHaveBeenCalled();
+        expect(s2.endSession).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    test(
+      'registerWorkerCapability requires a committed intact state+marker baseline and fails ' +
+      'closed with zero worker rows on missing, partial, regressed, or uncommitted baseline',
+      async () => {
+        // 1. Missing baseline -> fail closed with 0 worker rows
+        await expect(cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          workerId: 'worker-uninit-1',
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_UNINITIALIZED', status: 503 });
+        expect(workerStore._docs).toHaveLength(0);
+
+        // 2. Partial baseline (state-only, marker missing) -> fail closed, 0 worker rows,
+        //    and registrationSeq increment on DispatchCutoverState is rolled back!
+        cutoverStore._docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          mode: 'legacy',
+          epoch: 0,
+          minGuardVersion: 1,
+          registrationSeq: 0
+        });
+        await expect(cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          workerId: 'worker-partial-state-only',
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING', status: 503 });
+        expect(workerStore._docs).toHaveLength(0);
+        expect(cutoverStore._docs[0].registrationSeq).toBe(0);
+
+        // 3. Partial baseline (marker-only, state missing) -> fail closed, 0 worker rows
+        cutoverStore._docs.length = 0;
+        markerStore._docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          highestMode: 'legacy',
+          highestEpoch: 0,
+          highestRank: 0,
+          baselineInitialized: true
+        });
+        await expect(cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          workerId: 'worker-partial-marker-only',
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_STATE_MISSING_AFTER_INIT', status: 503 });
+        expect(workerStore._docs).toHaveLength(0);
+
+        // 4. Regressed state below marker -> fail closed, 0 worker rows
+        cutoverStore._docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          mode: 'legacy',
+          epoch: 0,
+          minGuardVersion: 1,
+          registrationSeq: 0
+        });
+        markerStore._docs[0].highestMode = 'draining';
+        markerStore._docs[0].highestEpoch = 1;
+        markerStore._docs[0].highestRank = 1;
+        await expect(cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          workerId: 'worker-regressed',
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_MONOTONICITY_MARKER_VIOLATION', status: 503 });
+        expect(workerStore._docs).toHaveLength(0);
+        expect(cutoverStore._docs[0].registrationSeq).toBe(0);
+
+        // 5. Missing transactional db -> fail closed, 0 worker rows
+        const noTxnWorker = createInMemoryWorkerStore({ db: null });
+        await expect(cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore: noTxnWorker,
+          workerId: 'worker-no-txn',
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_TRANSACTION_UNAVAILABLE', status: 503 });
+        expect(noTxnWorker._docs).toHaveLength(0);
+      }
+    );
+
+    test(
+      'serializes initializeCutoverState and registerWorkerCapability across both orderings ' +
+      'and blocks both when a pre-existing stopped worker exists without baseline',
+      async () => {
+        // Ordering A: initializeCutoverState pauses inside txn BEFORE commit while
+        // registerWorkerCapability races -> registration sees uncommitted baseline as absent,
+        // fails closed with 0 worker rows, then init commits cleanly.
+        let releaseInitCommit;
+        let signalInitBeforeCommit;
+        const initAtCommitBarrier = new Promise((resolve) => {
+          signalInitBeforeCommit = resolve;
+        });
+        const origStartSession = txDb.startSession.getMockImplementation();
+        txDb.startSession.mockImplementationOnce(async () => {
+          const session = await origStartSession();
+          const origCommit = session.commitTransaction.getMockImplementation();
+          session.commitTransaction = jest.fn(async () => {
+            signalInitBeforeCommit();
+            await new Promise((resolve) => { releaseInitCommit = resolve; });
+            return origCommit();
+          });
+          return session;
+        });
+
+        const initPromise = cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'concurrent init paused before commit'
+        });
+
+        await initAtCommitBarrier;
+
+        await expect(cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          workerId: 'worker-racing-before-commit',
+          configs: mockConfigs
+        })).rejects.toMatchObject({ code: 'CUTOVER_BASELINE_UNINITIALIZED', status: 503 });
+        expect(workerStore._docs).toHaveLength(0);
+
+        releaseInitCommit();
+        const initRes = await initPromise;
+        expect(initRes).toMatchObject({ mode: 'legacy', epoch: 0 });
+        expect(cutoverStore._docs).toHaveLength(1);
+        expect(markerStore._docs).toHaveLength(1);
+        expect(workerStore._docs).toHaveLength(0);
+
+        // Ordering B: AFTER baseline commits, registerWorkerCapability succeeds atomically and
+        // increments per-scope coordination counter on DispatchCutoverState
+        const regRes = await cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          workerId: 'worker-after-commit',
+          configs: mockConfigs
+        });
+        expect(regRes).toMatchObject({ workerId: 'worker-after-commit', status: 'active' });
+        expect(workerStore._docs).toHaveLength(1);
+        expect(cutoverStore._docs[0].registrationSeq).toBe(1);
+
+        // Pre-existing stopped worker with missing baseline blocks BOTH init AND registration
+        cutoverStore._docs.length = 0;
+        markerStore._docs.length = 0;
+        workerStore._docs.length = 0;
+        workerStore._docs.push({
+          _id: new mongoose.Types.ObjectId(),
+          workerId: 'worker-old-stopped',
+          scope: cutoverGuard.SCOPED_REPROVISION_SCOPE,
+          role: 'all',
+          supportsCutoverGuard: false,
+          guardVersion: 0,
+          cutoverGuardEnabled: false,
+          preDispatchFenceEnabled: false,
+          outboxRelayEnabled: false,
+          status: 'stopped'
+        });
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        await expect(cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops-admin',
+          reason: 'must reject pre-existing stopped worker'
+        })).rejects.toMatchObject({
+          code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS',
+          status: 409
+        });
+        await expect(cutoverGuard.registerWorkerCapability({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          workerId: 'worker-new-while-stopped-exists',
+          configs: mockConfigs
+        })).rejects.toMatchObject({
+          code: 'CUTOVER_STATE_MISSING_WITH_WORKER_RECORDS',
+          status: 503
+        });
+        expect(cutoverStore._docs).toHaveLength(0);
+        expect(markerStore._docs).toHaveLength(0);
+        expect(workerStore._docs).toHaveLength(1);
+        expect(workerStore._docs[0].workerId).toBe('worker-old-stopped');
       }
     );
   });

@@ -158,6 +158,15 @@ const dispatchCutoverStateSchema = new Schema({
     default: '',
     trim: true
   },
+  registrationSeq: {
+    type: Number,
+    default: 0,
+    min: 0,
+    validate: {
+      validator: (v) => Number.isInteger(v) && v >= 0,
+      message: 'registrationSeq must be a non-negative integer'
+    }
+  },
   createdAt: {
     type: Date,
     default: Date.now

@@ -100,7 +100,7 @@ const defaultRedisHset = (key, field, val, cb) => {
   hash.set(field, String(val));
   if (typeof cb === 'function') cb(null, 1);
 };
-const defaultRedisEval = (script, numKeys, key, field, seedArg, maxArg, cb) => {
+const defaultRedisEval = (script, numKeys, key, field, seedArg, maxArg, jobId, cb) => {
   if (typeof script !== 'string' || !script.includes('HINCRBY') || Number(numKeys) !== 1) {
     if (typeof cb === 'function') cb(new Error('ERR invalid mock EVAL invocation'));
     return;
@@ -117,7 +117,15 @@ const defaultRedisEval = (script, numKeys, key, field, seedArg, maxArg, cb) => {
     if (typeof cb === 'function') cb(null, ['ERR_CONFIG', 0, 0]);
     return;
   }
-  let hash = mockRedisHashes.get(key);
+  if (key !== `testq:job:${jobId}`) {
+    if (typeof cb === 'function') cb(null, ['ERR_IDENTITY', 0, 0]);
+    return;
+  }
+  const hash = mockRedisHashes.get(key);
+  if (!hash) {
+    if (typeof cb === 'function') cb(null, ['ERR_MISSING_JOB', 0, 0]);
+    return;
+  }
   const raw = hash && hash.has(field) ? hash.get(field) : null;
   let persisted = 0;
   if (raw !== null) {
@@ -134,18 +142,10 @@ const defaultRedisEval = (script, numKeys, key, field, seedArg, maxArg, cb) => {
   const effective = Math.max(persisted, seed);
   if (effective >= maxAttempts) {
     if (persisted < maxAttempts) {
-      if (!hash) {
-        hash = new Map();
-        mockRedisHashes.set(key, hash);
-      }
       hash.set(field, String(maxAttempts));
     }
     if (typeof cb === 'function') cb(null, ['DENIED', effective, effective]);
     return;
-  }
-  if (!hash) {
-    hash = new Map();
-    mockRedisHashes.set(key, hash);
   }
   const nextAttempts = effective + 1;
   hash.set(field, String(nextAttempts));
@@ -571,6 +571,12 @@ function makeScopedLegacyJob ({
       }
     }))
   };
+  if (/^[1-9]\d*$/.test(String(id))) {
+    const jobKey = `testq:job:${id}`;
+    if (!mockRedisHashes.has(jobKey)) {
+      mockRedisHashes.set(jobKey, new Map([['data', JSON.stringify(job.data)]]));
+    }
+  }
   return job;
 }
 
@@ -1870,8 +1876,8 @@ describe(
         // Wrap atomic EVAL with async callback delivery so both workers stay concurrently
         // in-flight while the server-side Lua state transition executes atomically without
         // interleaving, and keep the HGET barrier to prove no non-atomic HGET+HINCRBY runs.
-        mockRedisEval.mockImplementation((script, numKeys, key, field, seed, max, cb) => {
-          defaultRedisEval(script, numKeys, key, field, seed, max, (err, res) => {
+        mockRedisEval.mockImplementation((script, numKeys, key, field, seed, max, jobId, cb) => {
+          defaultRedisEval(script, numKeys, key, field, seed, max, jobId, (err, res) => {
             setImmediate(() => cb(err, res));
           });
         });
@@ -2068,7 +2074,9 @@ describe(
         socketHarness = attachLiveSocket({ readyState: 3 });
 
         // 1) Read/transport error (EVAL fails with ECONNRESET) -> fail closed
-        mockRedisEval.mockImplementationOnce((script, numKeys, key, field, seed, max, cb) => {
+        mockRedisEval.mockImplementationOnce((
+          script, numKeys, key, field, seed, max, jobId, cb
+        ) => {
           const err = new Error('ECONNRESET: redis read failed');
           err.code = 'ECONNRESET';
           cb(err);
@@ -2090,7 +2098,9 @@ describe(
         expect(mockDispatcherError).not.toHaveBeenCalled();
 
         // 2) Script/write error (EVAL fails with READONLY) -> fail closed
-        mockRedisEval.mockImplementationOnce((script, numKeys, key, field, seed, max, cb) => {
+        mockRedisEval.mockImplementationOnce((
+          script, numKeys, key, field, seed, max, jobId, cb
+        ) => {
           cb(new Error('READONLY You cannot write against a read only replica'));
         });
         const jobWriteErr = makeScopedLegacyJob({ id: '42313', sendAttempts: 0 });
@@ -2124,7 +2134,9 @@ describe(
         expect(jobCorrupt.failed).toHaveBeenCalled();
 
         // 4) Malformed or inconsistent EVAL response -> fail closed
-        mockRedisEval.mockImplementationOnce((script, numKeys, key, field, seed, max, cb) => {
+        mockRedisEval.mockImplementationOnce((
+          script, numKeys, key, field, seed, max, jobId, cb
+        ) => {
           cb(null, ['ALLOWED', 2, 4]);
         });
         await expect(legacyReplayJournal.consumePreSendRetryAttempt({
@@ -2155,6 +2167,33 @@ describe(
           code: 'SECRET_LIKE_VALUE_REJECTED'
         });
         expect(mockRedisEval).not.toHaveBeenCalled();
+
+        // A missing Kue job must not be recreated as a counter-only hash.
+        await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+          configs: mockConfigs,
+          kueJobId: '42321',
+          deploymentNamespace: 'testing:testq',
+          fallbackClients: [mockRedisClient]
+        })).rejects.toMatchObject({
+          code: 'PRE_SEND_RETRY_COUNTER_JOB_MISSING'
+        });
+        expect(mockRedisHashes.has('testq:job:42321')).toBe(false);
+
+        // A client resolving an ID to a different Kue hash must not mutate that hash.
+        const otherJobKey = 'testq:job:42322';
+        mockRedisHashes.set(otherJobKey, new Map([['data', '{"unrelated":true}']]));
+        const mismatchedRedisClient = {
+          ...mockRedisClient,
+          getKey: () => otherJobKey
+        };
+        await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+          store: mismatchedRedisClient,
+          kueJobId: '42323',
+          deploymentNamespace: 'testing:testq'
+        })).rejects.toMatchObject({
+          code: 'PRE_SEND_RETRY_COUNTER_JOB_IDENTITY'
+        });
+        expect(mockRedisHashes.get(otherJobKey).has('legacy_pre_send_attempts')).toBe(false);
 
         // 6) Unavailable or non-EVAL counter store (even if hget/hincrby exist) -> fail closed
         legacyReplayJournal.configureRuntime({

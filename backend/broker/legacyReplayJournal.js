@@ -53,15 +53,28 @@ const PRE_SEND_ATTEMPTS_HASH_FIELD = 'legacy_pre_send_attempts';
 // Single atomic Redis server-side Lua script for bounded pre-send retry counter:
 // reads ONLY `legacy_pre_send_attempts` on KEYS[1], applies optional migrated legacy seed,
 // and increments strictly up to max_attempts without ever exceeding the cap or touching
-// `data` / secret fields.
+// `data` / secret fields. It verifies the Kue key's job ID and existence before any write.
 const PRE_SEND_RETRY_COUNTER_LUA_SCRIPT = [
   'local key = KEYS[1]',
   'local field = ARGV[1]',
   'local raw_seed = ARGV[2]',
   'local raw_max = ARGV[3]',
+  'local raw_job_id = ARGV[4]',
   'local max_safe = 9007199254740991',
   'if type(key) ~= "string" or string.len(key) == 0 then',
   '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'if type(raw_job_id) ~= "string" or string.len(raw_job_id) > 16',
+  '  or not string.match(raw_job_id, "^[1-9]%d*$") then',
+  '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'local expected_suffix = ":job:" .. raw_job_id',
+  'if string.len(key) < string.len(expected_suffix)',
+  '  or string.sub(key, -string.len(expected_suffix)) ~= expected_suffix then',
+  '  return { "ERR_IDENTITY", 0, 0 }',
+  'end',
+  'if redis.call("EXISTS", key) ~= 1 then',
+  '  return { "ERR_MISSING_JOB", 0, 0 }',
   'end',
   'if field ~= "legacy_pre_send_attempts" then',
   '  return { "ERR_CONFIG", 0, 0 }',
@@ -1118,7 +1131,8 @@ async function consumePreSendRetryAttempt ({
       redisKey,
       PRE_SEND_ATTEMPTS_HASH_FIELD,
       String(legacySeed),
-      String(maxAttempts)
+      String(maxAttempts),
+      safeJobId
     ]);
   } catch (err) {
     if (err instanceof LegacyReplayJournalError) {
@@ -1152,6 +1166,26 @@ async function consumePreSendRetryAttempt ({
       'Invalid configuration passed to pre-send retry counter script; failing closed',
       {
         code: 'PRE_SEND_RETRY_COUNTER_INVALID_CONFIG',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+  if (status === 'ERR_MISSING_JOB') {
+    throw new LegacyReplayJournalError(
+      'Kue job hash is missing; refusing to create a retry counter without the job',
+      {
+        code: 'PRE_SEND_RETRY_COUNTER_JOB_MISSING',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+  if (status === 'ERR_IDENTITY') {
+    throw new LegacyReplayJournalError(
+      'Kue job key does not match the requested job ID; failing closed',
+      {
+        code: 'PRE_SEND_RETRY_COUNTER_JOB_IDENTITY',
         status: 503,
         outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
       }

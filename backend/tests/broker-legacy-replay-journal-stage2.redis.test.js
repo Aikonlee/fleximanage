@@ -22,11 +22,13 @@ const suite = testRedisUrl ? describe : describe.skip;
 
 suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry counter', () => {
   const prefix = `stage2_presend_${process.pid}`;
+  const sentinelKey = `stage2_presend_unrelated_sentinel_${process.pid}`;
   let redis;
   let kue;
   let inspector;
   let queue;
   let legacyReplayJournal;
+  let sentinelCreated = false;
 
   beforeAll(async () => {
     redis = require('redis');
@@ -38,6 +40,10 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       inspector.once('ready', resolve);
       inspector.once('error', reject);
     });
+    await new Promise((resolve, reject) => {
+      inspector.set(sentinelKey, 'preserve', (err) => (err ? reject(err) : resolve()));
+    });
+    sentinelCreated = true;
     queue = kue.createQueue({ prefix, redis: testRedisUrl });
   });
 
@@ -49,8 +55,41 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       await new Promise((resolve) => queue.shutdown(1000, () => resolve()));
     }
     if (inspector) {
-      await new Promise((resolve) => inspector.flushdb(() => resolve()));
-      await new Promise((resolve) => inspector.quit(() => resolve()));
+      try {
+        let cursor = '0';
+        const ownedKeys = [];
+        do {
+          const result = await new Promise((resolve, reject) => {
+            inspector.scan(cursor, 'MATCH', `${prefix}:*`, 'COUNT', 100, (err, result) => (
+              err
+                ? reject(err)
+                : resolve({ next: result[0], keys: result[1] })
+            ));
+          });
+          cursor = result.next;
+          ownedKeys.push(...result.keys);
+        } while (cursor !== '0');
+
+        for (const key of ownedKeys) {
+          await new Promise((resolve, reject) => {
+            inspector.del(key, (err) => (err ? reject(err) : resolve()));
+          });
+        }
+
+        if (sentinelCreated) {
+          const sentinel = await new Promise((resolve, reject) => {
+            inspector.get(sentinelKey, (err, value) => (err ? reject(err) : resolve(value)));
+          });
+          expect(sentinel).toBe('preserve');
+          await new Promise((resolve, reject) => {
+            inspector.del(sentinelKey, (err) => (err ? reject(err) : resolve()));
+          });
+        }
+      } finally {
+        await new Promise((resolve, reject) => {
+          inspector.quit((err) => (err ? reject(err) : resolve()));
+        });
+      }
     }
   });
 
@@ -64,6 +103,10 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
 
   const hset = (key, field, value) => new Promise((resolve, reject) => {
     inspector.hset(key, field, value, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+
+  const exists = (key) => new Promise((resolve, reject) => {
+    inspector.exists(key, (err, value) => (err ? reject(err) : resolve(value)));
   });
 
   const createWorkerRedisClient = async () => {
@@ -158,6 +201,15 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
         fourthJob.remove((err) => (err ? reject(err) : resolve()));
       });
       expect(await hget(jobKey, legacyReplayJournal.PRE_SEND_ATTEMPTS_HASH_FIELD)).toBeNull();
+      await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+        job: fourthJob,
+        kueJobId: jobId,
+        deploymentNamespace: `testing:${prefix}`,
+        legacyInMemoryAttempts: 0
+      })).rejects.toMatchObject({
+        code: 'PRE_SEND_RETRY_COUNTER_JOB_MISSING'
+      });
+      expect(await exists(jobKey)).toBeFalsy();
     }
   );
 
@@ -219,6 +271,23 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
         });
         expect(await hget(raceJobKey, legacyReplayJournal.PRE_SEND_ATTEMPTS_HASH_FIELD)).toBe('3');
         expect(await hget(raceJobKey, 'data')).toBe(raceRawData);
+
+        const identityClient = workerClients[0];
+        const originalGetKey = identityClient.getKey;
+        identityClient.getKey = () => raceJobKey;
+        try {
+          await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+            store: identityClient,
+            kueJobId: String(Number(raceJobId) + 1),
+            deploymentNamespace: `testing:${prefix}`,
+            legacyInMemoryAttempts: 0
+          })).rejects.toMatchObject({
+            code: 'PRE_SEND_RETRY_COUNTER_JOB_IDENTITY'
+          });
+        } finally {
+          identityClient.getKey = originalGetKey;
+        }
+        expect(await hget(raceJobKey, legacyReplayJournal.PRE_SEND_ATTEMPTS_HASH_FIELD)).toBe('3');
 
         // 2) Burst race from count=0 with 6 concurrent worker connections:
         // strictly 3 allowed (attempts 1, 2, 3), 3 denied (attempts 3), stored strictly '3'.

@@ -1,0 +1,297 @@
+/** @jest-environment node */
+'use strict';
+
+const mongoose = require('mongoose');
+
+const mockMongoConnsFactory = jest.fn(() => {
+  throw new Error('Default mongoConns() MUST NOT be called in offline recovery API tests');
+});
+jest.mock('../mongoConns', () => mockMongoConnsFactory);
+
+const {
+  createLegacyReplayRecoveryModel
+} = require('../models/legacyReplayRecovery');
+const {
+  createLegacyReplayJournalModel
+} = require('../models/legacyReplayJournal');
+const {
+  armLegacyReplayRecovery,
+  reserveLegacyReplayRecovery,
+  retireLegacyReplayRecovery
+} = require('../broker/legacyReplayRecovery');
+
+const identity = Object.freeze({
+  deploymentNamespace: 'test:deviceq',
+  kueJobId: '4012',
+  ownerExecutionToken: 'worker:execution-9',
+  organizationId: 'org-17',
+  tunnelId: 'tunnel-22',
+  generation: 4,
+  operationId: 'operation-3',
+  action: 'reprovision',
+  side: 'local',
+  machineId: 'machine-5'
+});
+
+function makeIndexList (name) {
+  return [
+    { name: '_id_', key: { _id: 1 } },
+    {
+      name,
+      key: { deploymentNamespace: 1, kueJobId: 1 },
+      unique: true
+    }
+  ];
+}
+
+function makeQuery (result) {
+  const query = {
+    session: jest.fn(() => query),
+    lean: jest.fn(() => query),
+    exec: jest.fn(async () => result)
+  };
+  return query;
+}
+
+function makeHarness () {
+  const connection = mongoose.createConnection();
+  const session = {
+    startTransaction: jest.fn(),
+    commitTransaction: jest.fn(async () => {}),
+    abortTransaction: jest.fn(async () => {}),
+    endSession: jest.fn(async () => {}),
+    inTransaction: jest.fn(() => true)
+  };
+  connection.startSession = jest.fn(async () => session);
+  const Recovery = createLegacyReplayRecoveryModel(connection);
+  const Journal = createLegacyReplayJournalModel(connection);
+  Recovery.collection.indexes = jest.fn(async () =>
+    makeIndexList('uniq_deploymentNamespace_kueJobId')
+  );
+  Journal.collection.indexes = jest.fn(async () =>
+    makeIndexList('uniq_deploymentNamespace_kueJobId')
+  );
+  Journal.collection.insertOne = jest.fn(async () => ({ acknowledged: true }));
+  const state = {
+    ...identity,
+    status: 'reserved',
+    version: 0
+  };
+  Recovery.findOne = jest.fn((filter) => {
+    const matches = Object.entries(filter).every(([key, value]) => state[key] === value);
+    return makeQuery(matches ? { ...state } : null);
+  });
+  Recovery.findOneAndUpdate = jest.fn(async (filter, update, options) => {
+    const matches = Object.entries(filter).every(([key, value]) => state[key] === value);
+    if (!matches) return null;
+    if (options.session) expect(options.session).toBe(session);
+    Object.assign(state, update.$set);
+    state.version += update.$inc.version;
+    return { ...state };
+  });
+  return { connection, session, Recovery, Journal, state };
+}
+
+describe('Legacy Replay Recovery transaction API (offline)', () => {
+  test('reserves durably and fails closed on a duplicate reservation', async () => {
+    const Recovery = {
+      db: { startSession: jest.fn() },
+      collection: {
+        indexes: jest.fn(async () =>
+          makeIndexList('uniq_deploymentNamespace_kueJobId')
+        )
+      },
+      create: jest.fn()
+        .mockResolvedValueOnce([])
+        .mockRejectedValueOnce(Object.assign(new Error('duplicate'), { code: 11000 }))
+    };
+    const now = new Date('2026-12-08T00:00:00.000Z');
+
+    await expect(reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity, now }))
+      .resolves.toEqual({ status: 'reserved', version: 0, reserved: true });
+    await expect(reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity, now }))
+      .resolves.toEqual({ status: 'duplicate', version: null, reserved: false });
+    expect(Recovery.create.mock.calls[0][0][0]).toMatchObject({
+      ...identity,
+      status: 'reserved',
+      version: 0,
+      createdAt: now,
+      updatedAt: now
+    });
+    expect(Recovery.create.mock.calls[0][1].writeConcern).toEqual({ w: 'majority', j: true });
+  });
+
+  test.each([
+    ['stale owner token', { ...identity, ownerExecutionToken: 'worker:stale-token' }],
+    ['operation identity mismatch', { ...identity, operationId: 'operation-other' }]
+  ])('does not arm on %s', async (_label, suppliedIdentity) => {
+    const { connection, session, Recovery, Journal } = makeHarness();
+    Recovery.findOne.mockImplementation(() => makeQuery(null));
+
+    const result = await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity: suppliedIdentity,
+      expectedVersion: 0
+    });
+
+    expect(result).toMatchObject({
+      status: 'denied',
+      armed: false,
+      sendAllowed: false,
+      reason: 'RECOVERY_RESERVATION_MISMATCH'
+    });
+    expect(Journal.collection.insertOne).not.toHaveBeenCalled();
+    expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  test('a retired reservation fences a late arm claim', async () => {
+    const { connection, session, Recovery, Journal, state } = makeHarness();
+    const retired = await retireLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      identity,
+      expectedVersion: 0
+    });
+    expect(retired).toEqual({ status: 'retired', retired: true, version: 1 });
+    expect(state.status).toBe('retired');
+
+    const result = await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+    expect(result).toMatchObject({
+      status: 'denied',
+      armed: false,
+      sendAllowed: false,
+      reason: 'RECOVERY_RESERVATION_MISMATCH'
+    });
+    expect(Journal.collection.insertOne).not.toHaveBeenCalled();
+    expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  test('denies a duplicate tombstone claim without advancing the reservation', async () => {
+    const { connection, session, Recovery, Journal } = makeHarness();
+    Journal.collection.insertOne.mockRejectedValue(
+      Object.assign(new Error('duplicate tombstone'), { code: 11000 })
+    );
+
+    const result = await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+
+    expect(result).toEqual({
+      status: 'duplicate',
+      armed: false,
+      sendAllowed: false,
+      reason: 'duplicate_tombstone'
+    });
+    expect(Recovery.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  test('retries a lost commit acknowledgement on the same session and still grants no send permit',
+    async () => {
+      const { connection, session, Recovery, Journal } = makeHarness();
+      const unknownCommit = Object.assign(new Error('commit reply lost'), {
+        errorLabels: ['UnknownTransactionCommitResult']
+      });
+      session.commitTransaction
+        .mockRejectedValueOnce(unknownCommit)
+        .mockResolvedValueOnce();
+
+      const result = await armLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity,
+        expectedVersion: 0
+      });
+
+      expect(session.commitTransaction).toHaveBeenCalledTimes(2);
+      expect(session.startTransaction).toHaveBeenCalledWith({
+        readPreference: 'primary',
+        readConcern: { level: 'snapshot' },
+        writeConcern: { w: 'majority', j: true }
+      });
+      expect(Journal.collection.insertOne).toHaveBeenCalledWith(
+        expect.objectContaining({
+          deploymentNamespace: identity.deploymentNamespace,
+          kueJobId: identity.kueJobId,
+          ownerId: identity.ownerExecutionToken,
+          status: 'claimed'
+        }),
+        { session }
+      );
+      expect(Recovery.findOneAndUpdate.mock.calls[0][2].session).toBe(session);
+      expect(result).toEqual({
+        status: 'armed',
+        armed: true,
+        version: 1,
+        sendAllowed: false,
+        integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+      });
+      expect(result).not.toHaveProperty('permit');
+      expect(result).not.toHaveProperty('sendPermit');
+      expect(session.abortTransaction).not.toHaveBeenCalled();
+    });
+
+  test('returns an explicit unknown status when bounded same-session commit retries stay uncertain',
+    async () => {
+      const { connection, session, Recovery, Journal } = makeHarness();
+      const unknownCommit = Object.assign(new Error('commit reply lost'), {
+        errorLabels: ['UnknownTransactionCommitResult']
+      });
+      session.commitTransaction.mockRejectedValue(unknownCommit);
+
+      const result = await armLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity,
+        expectedVersion: 0
+      });
+
+      expect(session.commitTransaction).toHaveBeenCalledTimes(5);
+      expect(result).toMatchObject({
+        status: 'unknown',
+        armed: null,
+        sendAllowed: false,
+        reason: 'transaction_commit_unknown'
+      });
+      expect(result).not.toHaveProperty('permit');
+      expect(session.abortTransaction).not.toHaveBeenCalled();
+    });
+
+  test('rejects stores on different connections and missing unique indexes', async () => {
+    const { connection, Recovery, Journal } = makeHarness();
+    const otherConnection = mongoose.createConnection();
+    const OtherJournal = createLegacyReplayJournalModel(otherConnection);
+    OtherJournal.collection.indexes = jest.fn(async () =>
+      makeIndexList('uniq_deploymentNamespace_kueJobId')
+    );
+    await expect(armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: OtherJournal,
+      connection,
+      identity,
+      expectedVersion: 0
+    })).rejects.toMatchObject({ code: 'RECOVERY_CONNECTION_MISMATCH' });
+
+    Journal.collection.indexes.mockResolvedValue([{ name: '_id_', key: { _id: 1 } }]);
+    await expect(armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    })).rejects.toMatchObject({ code: 'RECOVERY_UNIQUE_INDEX_MISSING' });
+  });
+});

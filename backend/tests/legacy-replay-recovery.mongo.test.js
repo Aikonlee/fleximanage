@@ -1,0 +1,162 @@
+/** @jest-environment node */
+'use strict';
+
+// Explicit opt-in only: this suite may drop its database and therefore requires a dedicated,
+// non-default loopback replica-set URI. It never uses the application's default Mongo URI.
+const testUrl = process.env.MONGO_LEGACY_REPLAY_RECOVERY_TEST_URL;
+const { assertExplicitMongoTarget } = require('../broker/outboxRelay');
+
+if (testUrl) {
+  assertExplicitMongoTarget(testUrl, { requireIsolatedLoopback: true });
+}
+
+let connection;
+let Recovery;
+let Journal;
+let armLegacyReplayRecovery;
+let reserveLegacyReplayRecovery;
+let retireLegacyReplayRecovery;
+
+if (testUrl) {
+  jest.doMock('../mongoConns', () => {
+    const mongooseLib = require('mongoose');
+    const isolated = mongooseLib.createConnection();
+    return () => ({ getMainDB: () => isolated });
+  });
+  connection = require('../mongoConns')().getMainDB();
+  Recovery = require('../models/legacyReplayRecovery').getLegacyReplayRecoveryModel();
+  Journal = require('../models/legacyReplayJournal').getLegacyReplayJournalModel();
+  ({
+    armLegacyReplayRecovery,
+    reserveLegacyReplayRecovery,
+    retireLegacyReplayRecovery
+  } = require('../broker/legacyReplayRecovery'));
+}
+
+const suite = testUrl ? describe : describe.skip;
+
+function makeIdentity (jobId) {
+  return {
+    deploymentNamespace: 'recovery-integration:deviceq',
+    kueJobId: String(jobId),
+    ownerExecutionToken: `worker:execution-${jobId}`,
+    organizationId: 'org-integration',
+    tunnelId: `tunnel-${jobId}`,
+    generation: 1,
+    operationId: `operation-${jobId}`,
+    action: 'reprovision',
+    side: 'local',
+    machineId: `machine-${jobId}`
+  };
+}
+
+suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration', () => {
+  beforeAll(async () => {
+    await connection.openUri(testUrl, { serverSelectionTimeoutMS: 5000 });
+    await connection.dropDatabase();
+    await Promise.all([Recovery.syncIndexes(), Journal.syncIndexes()]);
+    expect(Recovery.db).toBe(connection);
+    expect(Journal.db).toBe(connection);
+  });
+
+  beforeEach(async () => {
+    await Promise.all([
+      Recovery.collection.deleteMany({}),
+      Journal.collection.deleteMany({})
+    ]);
+  });
+
+  afterAll(async () => {
+    if (connection && connection.readyState === 1) {
+      await connection.dropDatabase();
+      await connection.close();
+    }
+  });
+
+  test('rolls back both transaction writes on failure, then commits the tombstone and armed state',
+    async () => {
+      const identity = makeIdentity(92001);
+      await expect(reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity }))
+        .resolves.toMatchObject({ status: 'reserved', version: 0 });
+
+      const updateSpy = jest.spyOn(Recovery, 'findOneAndUpdate')
+        .mockRejectedValueOnce(new Error('simulated second transaction write failure'));
+      await expect(armLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity,
+        expectedVersion: 0
+      })).rejects.toThrow('simulated second transaction write failure');
+      updateSpy.mockRestore();
+
+      expect(await Journal.countDocuments({
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId
+      })).toBe(0);
+      expect(await Recovery.findOne({
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId
+      }).lean()).toMatchObject({ status: 'reserved', version: 0 });
+
+      const armed = await armLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity,
+        expectedVersion: 0
+      });
+      expect(armed).toMatchObject({
+        status: 'armed',
+        armed: true,
+        version: 1,
+        sendAllowed: false
+      });
+      expect(await Journal.countDocuments({
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId
+      })).toBe(1);
+      expect(await Recovery.findOne({
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId
+      }).lean()).toMatchObject({ status: 'armed', version: 1 });
+    });
+
+  test('serializes concurrent retirement and claim without a partial tombstone', async () => {
+    const identity = makeIdentity(92002);
+    await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+
+    const outcomes = await Promise.allSettled([
+      armLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity,
+        expectedVersion: 0
+      }),
+      retireLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        identity,
+        expectedVersion: 0
+      })
+    ]);
+
+    const latest = await Recovery.findOne({
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId
+    }).lean();
+    const tombstones = await Journal.countDocuments({
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId
+    });
+    expect(['armed', 'retired']).toContain(latest.status);
+    if (latest.status === 'armed') {
+      expect(latest.version).toBe(1);
+      expect(tombstones).toBe(1);
+    } else {
+      expect(latest.version).toBe(1);
+      expect(tombstones).toBe(0);
+    }
+    expect(outcomes).toHaveLength(2);
+  });
+});

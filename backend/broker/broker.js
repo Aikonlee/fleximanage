@@ -1054,14 +1054,103 @@ const executeDeviceJob = async (job) => {
           if (typeof job.attempts === 'function') job.attempts(1);
           if (typeof job.error === 'function') job.error(error.message);
           if (typeof job.failed === 'function') job.failed();
+        } else if (provenPreSocket && journalEnabled) {
+          // Persist bounded secret-safe pre-send retry counter via atomic narrow Redis hash
+          // update keyed by stable Kue job identity (NEVER calls job.save() or rewrites job.data).
+          // Fails closed on any counter read/write/corruption/unavailability error.
+          let counterResult;
+          try {
+            counterResult = await legacyReplayJournal.consumePreSendRetryAttempt({
+              configs,
+              job,
+              kueJobId: journalContext.kueJobId,
+              deploymentNamespace: journalContext.deploymentNamespace,
+              fallbackClients: [
+                deviceQueues && deviceQueues.queue && deviceQueues.queue.client,
+                connections && connections.redisClient
+              ],
+              legacyInMemoryAttempts:
+                job && job.data && job.data.metadata
+                  ? job.data.metadata.sendAttempts
+                  : undefined
+            });
+          } catch (counterErr) {
+            const failClosedErr = counterErr instanceof legacyReplayJournal.LegacyReplayJournalError
+              ? counterErr
+              : new legacyReplayJournal.LegacyReplayJournalError(
+                'Failed to persist bounded pre-send retry counter; failing closed',
+                {
+                  code: (counterErr && counterErr.code) || 'PRE_SEND_RETRY_COUNTER_FAILED',
+                  status: 503,
+                  outcome: legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_UNKNOWN
+                }
+              );
+            failClosedErr.preSendCounterError = true;
+            failClosedErr.retrySafe = false;
+            failClosedErr.ambiguous = false;
+            failClosedErr.requiresSyncBarrier = false;
+            failClosedErr.journalArmed = false;
+            failClosedErr.sendAttempted = false;
+            failClosedErr.sentTaskCount = 0;
+            logger.error('Pre-send retry counter read/write failed; failing closed without retry', {
+              params: {
+                jobId: journalContext.kueJobId,
+                deploymentNamespace: journalContext.deploymentNamespace,
+                code: failClosedErr.code,
+                causeCode: failClosedErr.causeCode || null
+              }
+            });
+            if (typeof job.attempts === 'function') job.attempts(1);
+            if (typeof job.error === 'function') job.error(failClosedErr.message);
+            if (typeof job.failed === 'function') job.failed();
+            return reject(failClosedErr);
+          }
+
+          if (counterResult.allowed === true) {
+            // Update in-memory mirror only; NEVER call job.save() to avoid rewriting secrets.
+            if (job && job.data && job.data.metadata && typeof job.data.metadata === 'object') {
+              job.data.metadata.sendAttempts = counterResult.attempts;
+            }
+            job.state('inactive');
+            logger.info('The device message is not sent, the job state set as pending', {
+              params: {
+                jobId: journalContext.kueJobId,
+                sendAttempts: counterResult.previousAttempts,
+                nextSendAttempts: counterResult.attempts,
+                maxSendAttempts: counterResult.maxAttempts
+              },
+              job
+            });
+            return resolve(false);
+          }
+
+          // Max bounded pre-send retries exhausted across reloads/workers:
+          // fail without re-queueing to inactive and without calling job.save().
+          if (job && job.data && job.data.metadata && typeof job.data.metadata === 'object') {
+            job.data.metadata.sendAttempts = counterResult.attempts;
+          }
+          error.preSendRetryExhausted = true;
+          error.preSendAttempts = counterResult.attempts;
+          error.maxPreSendAttempts = counterResult.maxAttempts;
+          error.retrySafe = false;
+          if (typeof job.attempts === 'function') job.attempts(1);
+          if (typeof job.error === 'function') job.error(error.message);
+          if (typeof job.failed === 'function') job.failed();
+          if (remaining <= 1) {
+            try {
+              await dispatcher.error(job.id, job.data.response);
+            } catch (cbErr) {
+              logger.error('Dispatcher error callback failed', {
+                params: { jobId: job.id, err: cbErr.message }
+              });
+            }
+          }
         } else if (provenPreSocket && sendAttempts < 3) {
           // the device message is not sent, set the job state as pending
           // it will be processed on the next connection
           job.data.metadata.sendAttempts = sendAttempts + 1;
           job.state('inactive');
-          if (!journalEnabled) {
-            job.save();
-          }
+          job.save();
           logger.info('The device message is not sent, the job state set as pending',
             { params: { sendAttempts }, job: job });
           return resolve(false);
@@ -1102,7 +1191,9 @@ const executeDeviceJob = async (job) => {
           error.journalDenied === true ||
           error.journalArmed === true ||
           error.ambiguous === true ||
-          error.sendAttempted === true
+          error.sendAttempted === true ||
+          error.preSendRetryExhausted === true ||
+          error.preSendCounterError === true
             ? error
             : error.message
         );

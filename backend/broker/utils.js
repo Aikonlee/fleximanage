@@ -35,7 +35,7 @@ const sendMsg = (org, machineID, msg, job, curTask, tasksLength, options = null)
   const hasSendOptions = Boolean(
     options &&
     typeof options === 'object' &&
-    (typeof options.beforeSocketSend === 'function' || options.requireDirectSocket === true)
+    typeof options.beforeSocketSend === 'function'
   );
   const sendPromise = hasSendOptions
     ? connections.deviceSendMessage(org, machineID, msg, undefined, job.id, undefined, options)

@@ -65,13 +65,50 @@ jest.mock('../utils/deviceQueue', () => () => mockDeviceQueues);
 // Mock Connections dependencies so we can instantiate and exercise the REAL Connections
 // class (including real deviceSendMessage -> redisClient.setex -> socket.send) completely
 // offline without touching live Redis, MongoDB, or network sockets.
+const mockRedisHashes = new Map();
 const mockRedisSetex = jest.fn((key, ttl, val, cb) => {
   if (typeof cb === 'function') cb(null, 'OK');
 });
 const mockRedisPublish = jest.fn();
+const defaultRedisHget = (key, field, cb) => {
+  const hash = mockRedisHashes.get(key);
+  const val = hash && hash.has(field) ? hash.get(field) : null;
+  if (typeof cb === 'function') cb(null, val);
+};
+const defaultRedisHincrby = (key, field, increment, cb) => {
+  let hash = mockRedisHashes.get(key);
+  if (!hash) {
+    hash = new Map();
+    mockRedisHashes.set(key, hash);
+  }
+  const raw = hash.has(field) ? hash.get(field) : '0';
+  if (!/^-?\d+$/.test(String(raw))) {
+    const err = new Error('ERR hash value is not an integer');
+    if (typeof cb === 'function') cb(err);
+    return;
+  }
+  const next = Number(raw) + Number(increment);
+  hash.set(field, String(next));
+  if (typeof cb === 'function') cb(null, next);
+};
+const defaultRedisHset = (key, field, val, cb) => {
+  let hash = mockRedisHashes.get(key);
+  if (!hash) {
+    hash = new Map();
+    mockRedisHashes.set(key, hash);
+  }
+  hash.set(field, String(val));
+  if (typeof cb === 'function') cb(null, 1);
+};
+const mockRedisHget = jest.fn(defaultRedisHget);
+const mockRedisHincrby = jest.fn(defaultRedisHincrby);
+const mockRedisHset = jest.fn(defaultRedisHset);
 const mockRedisClient = {
   setex: mockRedisSetex,
   publish: mockRedisPublish,
+  hget: mockRedisHget,
+  hincrby: mockRedisHincrby,
+  hset: mockRedisHset,
   auth: jest.fn(),
   on: jest.fn(),
   duplicate: jest.fn(() => ({
@@ -555,6 +592,10 @@ describe(
     beforeEach(async () => {
       jest.clearAllMocks();
       mockMongoConnsFactory.mockClear();
+      mockRedisHashes.clear();
+      mockRedisHget.mockImplementation(defaultRedisHget);
+      mockRedisHincrby.mockImplementation(defaultRedisHincrby);
+      mockRedisHset.mockImplementation(defaultRedisHset);
       broker.resetDrainState();
       cutoverGuard.resetRuntime();
       if (typeof legacyReplayJournal.resetRuntime === 'function') {
@@ -1632,5 +1673,353 @@ describe(
         expect(job.state).not.toHaveBeenCalledWith('inactive');
         expect(job.attempts).toHaveBeenCalledWith(1);
         expect(job.failed).toHaveBeenCalled();
+      });
+
+    test(
+      'Finding 1: pre-arm Task 1 disconnect persists secret-safe counter across fresh reloaded ' +
+      'job objects and fresh workers, enforcing max 3 retries without job.save()',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const journalStore = createStage2JournalStore();
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+        socketHarness = attachLiveSocket({ readyState: 3 });
+
+        const jobId = '42310';
+        const jobHashKey = `testq:job:${jobId}`;
+        const initialRawData = JSON.stringify({
+          message: {
+            tasks: [{
+              entity: 'agent',
+              message: 'remove-tunnel',
+              params: { 'crypto-key': TEST_PSK_SECRET }
+            }]
+          },
+          metadata: { target: TEST_DEVICE_ID, org: TEST_ORG, sendAttempts: 0 }
+        });
+        mockRedisHashes.set(jobHashKey, new Map([['data', initialRawData]]));
+
+        // Simulate 3 consecutive disconnects where Kue reloads a fresh job object (sendAttempts=0)
+        // on a fresh worker/process each time.
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          legacyReplayJournal.resetRuntime();
+          legacyReplayJournal.configureRuntime({
+            store: journalStore,
+            configs: mockConfigs,
+            deploymentNamespace: 'testing:testq',
+            ownerId: `worker-fresh-reload-${attempt}`
+          });
+
+          const reloadedJob = makeScopedLegacyJob({
+            id: jobId,
+            sendAttempts: 0,
+            remainingAttempts: 1,
+            maxAttempts: 1
+          });
+          const res = await processor(reloadedJob);
+          expect(res).toBe(false);
+          expect(reloadedJob.state).toHaveBeenCalledWith('inactive');
+          expect(reloadedJob.save).not.toHaveBeenCalled();
+          expect(reloadedJob.failed).not.toHaveBeenCalled();
+          expect(mockRedisHset).not.toHaveBeenCalled();
+          expect(mockRedisHashes.get(jobHashKey).get('data')).toBe(initialRawData);
+          expect(mockRedisHashes.get(jobHashKey).get('legacy_pre_send_attempts'))
+            .toBe(String(attempt));
+        }
+
+        // 4th disconnect on a freshly reloaded job (sendAttempts=0) and fresh worker MUST hit
+        // the persisted max bound and fail without re-queueing or calling job.save().
+        legacyReplayJournal.resetRuntime();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-fresh-reload-4'
+        });
+        const fourthReloadedJob = makeScopedLegacyJob({
+          id: jobId,
+          sendAttempts: 0,
+          remainingAttempts: 1,
+          maxAttempts: 1
+        });
+        await expect(processor(fourthReloadedJob)).rejects.toMatchObject({
+          message: 'Socket Connection Error',
+          preSendRetryExhausted: true,
+          preSendAttempts: 3,
+          maxPreSendAttempts: 3,
+          retrySafe: false,
+          ambiguous: false,
+          requiresSyncBarrier: false
+        });
+
+        expect(fourthReloadedJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(fourthReloadedJob.save).not.toHaveBeenCalled();
+        expect(fourthReloadedJob.attempts).toHaveBeenCalledWith(1);
+        expect(fourthReloadedJob.failed).toHaveBeenCalled();
+        expect(mockDispatcherError).toHaveBeenCalledWith(jobId, fourthReloadedJob.data.response);
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(journalStore.rowsByKey.size).toBe(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisHset).not.toHaveBeenCalled();
+        expect(mockRedisHashes.get(jobHashKey).get('data')).toBe(initialRawData);
+        const persistedCounter = mockRedisHashes.get(jobHashKey).get('legacy_pre_send_attempts');
+        expect(persistedCounter).toBe('3');
+        expect(persistedCounter).not.toContain(TEST_PSK_SECRET);
+      });
+
+    test(
+      'Finding 1: concurrent pre-arm disconnects racing at attempt 2 atomically cap retries at 3',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-counter-race'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+        socketHarness = attachLiveSocket({ readyState: 3 });
+
+        const jobId = '42311';
+        const jobHashKey = `testq:job:${jobId}`;
+        mockRedisHashes.set(jobHashKey, new Map([['legacy_pre_send_attempts', '2']]));
+
+        // Synchronize both workers on HGET so BOTH observe '2' before atomic HINCRBY.
+        let readers = 0;
+        let releaseReaders;
+        const readBarrier = new Promise((resolve) => { releaseReaders = resolve; });
+        mockRedisHget.mockImplementation((key, field, cb) => {
+          readers += 1;
+          if (readers === 2) releaseReaders();
+          readBarrier.then(() => defaultRedisHget(key, field, cb));
+        });
+
+        const jobA = makeScopedLegacyJob({ id: jobId, sendAttempts: 0 });
+        const jobB = makeScopedLegacyJob({ id: jobId, sendAttempts: 0 });
+        const [resA, resB] = await Promise.allSettled([processor(jobA), processor(jobB)]);
+
+        const fulfilled = [resA, resB].filter((r) => r.status === 'fulfilled');
+        const rejected = [resA, resB].filter((r) => r.status === 'rejected');
+        expect(fulfilled).toHaveLength(1);
+        expect(fulfilled[0].value).toBe(false);
+        expect(rejected).toHaveLength(1);
+        expect(rejected[0].reason).toMatchObject({
+          message: 'Socket Connection Error',
+          preSendRetryExhausted: true,
+          retrySafe: false,
+          ambiguous: false,
+          requiresSyncBarrier: false
+        });
+        expect(jobA.save).not.toHaveBeenCalled();
+        expect(jobB.save).not.toHaveBeenCalled();
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+      });
+
+    test(
+      'Finding 1: counter read error, write error, corrupt counter, and unavailable store fail ' +
+      'closed without retry or job.save()',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-counter-fail-closed'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+        socketHarness = attachLiveSocket({ readyState: 3 });
+
+        // 1) Read error (HGET fails) -> fail closed
+        mockRedisHget.mockImplementationOnce((key, field, cb) => {
+          cb(new Error('ECONNRESET: redis read failed'));
+        });
+        const jobReadErr = makeScopedLegacyJob({ id: '42312', sendAttempts: 0 });
+        await expect(processor(jobReadErr)).rejects.toMatchObject({
+          code: 'PRE_SEND_RETRY_COUNTER_READ_FAILED',
+          preSendCounterError: true,
+          retrySafe: false,
+          ambiguous: false,
+          requiresSyncBarrier: false,
+          journalArmed: false
+        });
+        expect(jobReadErr.state).not.toHaveBeenCalledWith('inactive');
+        expect(jobReadErr.save).not.toHaveBeenCalled();
+        expect(jobReadErr.attempts).toHaveBeenCalledWith(1);
+        expect(jobReadErr.failed).toHaveBeenCalled();
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+
+        // 2) Write error (HINCRBY fails) -> fail closed
+        mockRedisHincrby.mockImplementationOnce((key, field, inc, cb) => {
+          cb(new Error('READONLY You cannot write against a read only replica'));
+        });
+        const jobWriteErr = makeScopedLegacyJob({ id: '42313', sendAttempts: 0 });
+        await expect(processor(jobWriteErr)).rejects.toMatchObject({
+          code: 'PRE_SEND_RETRY_COUNTER_WRITE_FAILED',
+          preSendCounterError: true,
+          retrySafe: false,
+          ambiguous: false,
+          requiresSyncBarrier: false,
+          journalArmed: false
+        });
+        expect(jobWriteErr.state).not.toHaveBeenCalledWith('inactive');
+        expect(jobWriteErr.save).not.toHaveBeenCalled();
+        expect(jobWriteErr.attempts).toHaveBeenCalledWith(1);
+        expect(jobWriteErr.failed).toHaveBeenCalled();
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+
+        // 3) Corrupt stored counter -> fail closed
+        mockRedisHashes.set('testq:job:42314', new Map([['legacy_pre_send_attempts', 'corrupt']]));
+        const jobCorrupt = makeScopedLegacyJob({ id: '42314', sendAttempts: 0 });
+        await expect(processor(jobCorrupt)).rejects.toMatchObject({
+          code: 'PRE_SEND_RETRY_COUNTER_CORRUPT',
+          preSendCounterError: true,
+          retrySafe: false,
+          ambiguous: false,
+          requiresSyncBarrier: false
+        });
+        expect(jobCorrupt.state).not.toHaveBeenCalledWith('inactive');
+        expect(jobCorrupt.save).not.toHaveBeenCalled();
+        expect(jobCorrupt.attempts).toHaveBeenCalledWith(1);
+        expect(jobCorrupt.failed).toHaveBeenCalled();
+
+        // 4) Unavailable counter store (override with broken client) -> fail closed
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          preSendAttemptStore: {},
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-counter-unavail'
+        });
+        const jobUnavail = makeScopedLegacyJob({ id: '42315', sendAttempts: 0 });
+        await expect(processor(jobUnavail)).rejects.toMatchObject({
+          code: 'PRE_SEND_RETRY_COUNTER_UNAVAILABLE',
+          preSendCounterError: true,
+          retrySafe: false,
+          ambiguous: false,
+          requiresSyncBarrier: false
+        });
+        expect(jobUnavail.state).not.toHaveBeenCalledWith('inactive');
+        expect(jobUnavail.save).not.toHaveBeenCalled();
+        expect(jobUnavail.attempts).toHaveBeenCalledWith(1);
+        expect(jobUnavail.failed).toHaveBeenCalled();
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+
+        // 5) Migrated job that already had sendAttempts=2 in job.data before flag-ON:
+        // allows exactly 1 more pre-send retry (2 -> 3), then 2nd reload fails at max 3.
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-migrated-seed'
+        });
+        const migratedAttempt1 = makeScopedLegacyJob({
+          id: '42316',
+          sendAttempts: 2,
+          remainingAttempts: 1,
+          maxAttempts: 1
+        });
+        await expect(processor(migratedAttempt1)).resolves.toBe(false);
+        expect(migratedAttempt1.state).toHaveBeenCalledWith('inactive');
+        expect(migratedAttempt1.save).not.toHaveBeenCalled();
+        expect(mockRedisHashes.get('testq:job:42316').get('legacy_pre_send_attempts')).toBe('3');
+
+        const migratedAttempt2 = makeScopedLegacyJob({
+          id: '42316',
+          sendAttempts: 2,
+          remainingAttempts: 1,
+          maxAttempts: 1
+        });
+        await expect(processor(migratedAttempt2)).rejects.toMatchObject({
+          message: 'Socket Connection Error',
+          preSendRetryExhausted: true,
+          preSendAttempts: 3,
+          retrySafe: false
+        });
+        expect(migratedAttempt2.state).not.toHaveBeenCalledWith('inactive');
+        expect(migratedAttempt2.save).not.toHaveBeenCalled();
+      });
+
+    test(
+      'Finding 2: Connections.deviceSendMessage flag-OFF path preserves legacy dead-socket ' +
+      'behavior for jobid while scoped journal hook keeps early preflight',
+      async () => {
+        // 1) Direct transport call WITHOUT beforeSocketSend (flag-OFF / non-journal jobid)
+        socketHarness = attachLiveSocket({ readyState: 3 });
+        mockRedisSetex.mockClear();
+        mockRedisPublish.mockClear();
+        const seqBefore = realConnections.msgSeq;
+
+        let flagOffErr = null;
+        try {
+          await realConnections.deviceSendMessage(
+            TEST_ORG,
+            TEST_DEVICE_ID,
+            { entity: 'agent', message: 'remove-tunnel' },
+            5000,
+            '55010'
+          );
+        } catch (err) {
+          flagOffErr = err;
+        }
+
+        expect(flagOffErr).toBeInstanceOf(Error);
+        expect(flagOffErr.message).toBe('Socket Connection Error');
+        // Pre-Stage2 flag-OFF path does NOT run new journal preflight:
+        // it allocates seq/msgQueue and writes Redis sequence key before rejecting on dead socket.
+        expect(flagOffErr.provenPreSocketBeforeJournal).toBeUndefined();
+        expect(realConnections.msgSeq).toBe(seqBefore + 1);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(1);
+        expect(Object.keys(realConnections.msgQueue)).toHaveLength(1);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisPublish).not.toHaveBeenCalled();
+        socketHarness.cleanup();
+
+        // 2) Flag-OFF through broker.js on dead socket preserves existing behavior
+        mockConfigState.brokerLegacyReplayJournalEnabled = false;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-flag-off-transport'
+        });
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        socketHarness = attachLiveSocket({ readyState: 3 });
+        mockRedisSetex.mockClear();
+        const flagOffJob = makeScopedLegacyJob({ id: '55011', sendAttempts: 0 });
+        await expect(processor(flagOffJob)).resolves.toBe(false);
+        expect(flagOffJob.data.metadata.sendAttempts).toBe(1);
+        expect(flagOffJob.state).toHaveBeenCalledWith('inactive');
+        expect(flagOffJob.save).toHaveBeenCalledTimes(1);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(1);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(journalStore.recordedReads).toHaveLength(0);
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        socketHarness.cleanup();
+
+        // 3) Flag-ON scoped journal path STILL enforces early preflight with zero setex/sends
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        socketHarness = attachLiveSocket({ readyState: 3 });
+        mockRedisSetex.mockClear();
+        const flagOnJob = makeScopedLegacyJob({ id: '55012', sendAttempts: 0 });
+        await expect(processor(flagOnJob)).resolves.toBe(false);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(Object.keys(realConnections.msgQueue)).toHaveLength(0);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(flagOnJob.save).not.toHaveBeenCalled();
       });
   });

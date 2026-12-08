@@ -1577,11 +1577,64 @@ class Connections {
       sendOptions && typeof sendOptions.beforeSocketSend === 'function'
         ? sendOptions.beforeSocketSend
         : null;
-    const requireDirectSocket = Boolean(
-      (sendOptions && sendOptions.requireDirectSocket === true) ||
-      beforeSocketSend !== null ||
-      jobid !== ''
-    );
+
+    if (!beforeSocketSend) {
+      const info = this.devices.getDeviceInfo(device);
+      const seq = this.msgSeq++;
+
+      // this sequence key will be used for both websocket and redis messages
+      const key = `${seq}:${getRandom(8)}`;
+
+      const msgQ = this.msgQueue;
+      const p = new Promise((resolve, reject) => {
+        if (org == null || (info?.org === org)) {
+          // Increment seq and update queue with resolve function for this promise,
+          // set timeout to clear when no response received
+          const tohandle = setTimeout(() => {
+            reject(new TypedError(ErrorTypes.TIMEOUT, 'Send Timeout'));
+            // delete queue for this seq
+            delete msgQ[key];
+          }, timeout);
+          msgQ[key] = {
+            resolver: resolve,
+            rejecter: reject,
+            tohandle,
+            validator: responseValidator,
+            machineId: device
+          };
+
+          const messageToDevice = JSON.stringify({ seq: key, hostId, msg, jobid });
+
+          // set the current host responsible for this websocket message
+          // if the device will be reconnected to another host before receiving the socket response
+          // it will be redirected to this host by sequenceKey
+          const sequenceKey = `${sequencePrefix}:${key}`;
+          this.redisClient.setex(sequenceKey, sequenceExpireTime, hostId, (error, result) => {
+            if (error || !result) {
+              logger.error('Failed to set redis sequence key', {
+                params: { deviceID: device, jobid }
+              });
+            }
+          });
+          if (this.isSocketAlive(info?.socket)) {
+            // the device is connected to this server directly
+            info.socket.send(messageToDevice);
+          } else if (jobid !== '') {
+            // do not send the 'job' message, increase attempts in broker instead
+            reject(new Error('Socket Connection Error'));
+          } else {
+            // publish the message on the `dev:{machineId}` channel
+            // another host starts listening to this channel when device is connected
+            // the message will be sent to the device socket connection on that server
+            this.redisClient.publish(`${deviceChannelPrefix}:${device}`, messageToDevice);
+            logger.debug('Message published on devices channel', {
+              params: { deviceID: device, sequenceKey, hostId }
+            });
+          }
+        } else reject(new Error('Send General Error'));
+      });
+      return p;
+    }
 
     const p = new Promise((resolve, reject) => {
       const info = this.devices.getDeviceInfo(device);
@@ -1590,9 +1643,9 @@ class Connections {
       }
 
       const initialSocketAlive = this.isSocketAlive(info?.socket);
-      if (requireDirectSocket && !initialSocketAlive) {
-        // do not send the 'job' message or write Redis sequence key before socket is live;
-        // increase attempts in broker instead
+      if (!initialSocketAlive) {
+        // Scoped journal hook preflight: do not invoke journal hook, allocate msgQueue,
+        // or write Redis sequence key before direct socket is live.
         const preSocketErr = new Error('Socket Connection Error');
         preSocketErr.provenPreSocketBeforeJournal = true;
         return reject(preSocketErr);
@@ -1604,7 +1657,7 @@ class Connections {
           return reject(new Error('Send General Error'));
         }
         const socketAlive = this.isSocketAlive(currentInfo?.socket);
-        if (requireDirectSocket && !socketAlive) {
+        if (!socketAlive) {
           return reject(new Error('Socket Connection Error'));
         }
 
@@ -1643,28 +1696,14 @@ class Connections {
         });
 
         try {
-          if (socketAlive) {
-            // the device is connected to this server directly
-            currentInfo.socket.send(messageToDevice);
-          } else {
-            // publish the message on the `dev:{machineId}` channel
-            // another host starts listening to this channel when device is connected
-            // the message will be sent to the device socket connection on that server
-            this.redisClient.publish(`${deviceChannelPrefix}:${device}`, messageToDevice);
-            logger.debug('Message published on devices channel', {
-              params: { deviceID: device, sequenceKey, hostId }
-            });
-          }
+          // the device is connected to this server directly
+          currentInfo.socket.send(messageToDevice);
         } catch (sendErr) {
           clearTimeout(tohandle);
           delete msgQ[key];
           reject(sendErr);
         }
       };
-
-      if (!beforeSocketSend) {
-        return dispatchToTransport();
-      }
 
       Promise.resolve()
         .then(() => beforeSocketSend({

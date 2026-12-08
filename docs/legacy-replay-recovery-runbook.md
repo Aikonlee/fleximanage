@@ -28,6 +28,11 @@ default OFF. This runbook does not authorize a production change.
    - `BROKER_LEGACY_REPLAY_JOURNAL_ENABLED`
    - `BROKER_LEGACY_REPLAY_RECOVERY_ENABLED`
 
+   With every broker feature flag OFF, startup deliberately skips cutover/marker/worker
+   validation and does not require a durable cutover baseline. Before enabling any broker
+   flag, initialize the durable cutover baseline explicitly and verify it; do not expect a
+   flags-OFF deploy to create it.
+
    The dispatch/outbox/cutover models now set `autoIndex: false` and `autoCreate: false` so the flag-OFF startup path cannot create collections or indexes. Before enabling any of those separate features, provision their declared indexes explicitly in a reviewed bootstrap step; do not rely on Mongoose auto-index.
 
 ## Old-worker quiescence evidence

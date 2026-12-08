@@ -141,8 +141,8 @@ describe('Legacy Replay Journal Stage 1 (offline deterministic)', () => {
     mockMongoConnsFactory.mockClear();
   });
 
-  describe('Stage 1 safety boundaries: no default Mongo, flags OFF, no auto-migration, ' +
-    'not wired into broker.js', () => {
+  describe('Stage 1 & Stage 2 safety boundaries: no default Mongo, flags OFF, no auto-migration, ' +
+    'explicitly gated broker wiring', () => {
     test('importing model and store NEVER invokes mongoConns or default MongoDB', () => {
       expect(mockMongoConnsFactory).not.toHaveBeenCalled();
     });
@@ -153,9 +153,11 @@ describe('Legacy Replay Journal Stage 1 (offline deterministic)', () => {
         const savedFence = process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED;
         const savedRelay = process.env.BROKER_OUTBOX_RELAY_ENABLED;
         const savedCutover = process.env.BROKER_CUTOVER_GUARD_ENABLED;
+        const savedReplayJournal = process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED;
         delete process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED;
         delete process.env.BROKER_OUTBOX_RELAY_ENABLED;
         delete process.env.BROKER_CUTOVER_GUARD_ENABLED;
+        delete process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED;
         const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
         try {
           const realConfigs = require('../configs')('testing');
@@ -165,7 +167,9 @@ describe('Legacy Replay Journal Stage 1 (offline deterministic)', () => {
             brokerOutboxRelayEnabled:
               realConfigs.get('brokerOutboxRelayEnabled', 'boolean'),
             brokerCutoverGuardEnabled:
-              realConfigs.get('brokerCutoverGuardEnabled', 'boolean')
+              realConfigs.get('brokerCutoverGuardEnabled', 'boolean'),
+            brokerLegacyReplayJournalEnabled:
+              realConfigs.get('brokerLegacyReplayJournalEnabled', 'boolean')
           };
         } finally {
           logSpy.mockRestore();
@@ -178,24 +182,36 @@ describe('Legacy Replay Journal Stage 1 (offline deterministic)', () => {
           if (savedCutover !== undefined) {
             process.env.BROKER_CUTOVER_GUARD_ENABLED = savedCutover;
           }
+          if (savedReplayJournal !== undefined) {
+            process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED = savedReplayJournal;
+          }
         }
       });
 
       expect(flagValues).toEqual({
         brokerPreDispatchFenceEnabled: false,
         brokerOutboxRelayEnabled: false,
-        brokerCutoverGuardEnabled: false
+        brokerCutoverGuardEnabled: false,
+        brokerLegacyReplayJournalEnabled: false
       });
     });
 
-    test('broker.js send path is NOT wired to legacyReplayJournal in Stage 1', () => {
-      const brokerSrc = fs.readFileSync(
-        path.join(__dirname, '..', 'broker', 'broker.js'),
-        'utf8'
-      );
-      expect(brokerSrc).not.toMatch(/legacyReplayJournal/i);
-      expect(brokerSrc).not.toMatch(/acquireLegacyReplayPermit/);
-    });
+    test(
+      'broker.js Stage 2 journal wiring is flag-gated, verifies unique index, and never ' +
+      'auto-creates or deletes tombstones',
+      () => {
+        const brokerSrc = fs.readFileSync(
+          path.join(__dirname, '..', 'broker', 'broker.js'),
+          'utf8'
+        );
+        expect(brokerSrc).toMatch(/isLegacyReplayJournalFlagEnabled/);
+        expect(brokerSrc).toMatch(/verifyLegacyReplayJournalUniqueIndex/);
+        expect(brokerSrc).toMatch(/readLegacyReplayTombstone/);
+        expect(brokerSrc).toMatch(/acquireLegacyReplayPermit/);
+        expect(brokerSrc).toMatch(/isAuthenticLocalPermit/);
+        expect(brokerSrc).not.toMatch(/syncIndexes|createIndex|ensureIndexes/i);
+        expect(brokerSrc).not.toMatch(/deleteOne|deleteMany|updateOne|updateMany/i);
+      });
 
     test('schema enforces majority+j writeConcern, primary+majority read, unique key, ' +
       'strict throw, autoIndex=false, autoCreate=false, and NO TTL', () => {

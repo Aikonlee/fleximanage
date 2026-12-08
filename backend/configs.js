@@ -298,7 +298,17 @@ const configEnv = {
     // All capability registration, heartbeat, and stopped writes remain strictly gated behind
     // brokerCutoverGuardEnabled (default OFF).
     brokerWorkerHeartbeatIntervalMs: parseInt(process.env.BROKER_WORKER_HEARTBEAT_INTERVAL_MS || '10000', 10),
-    brokerWorkerHeartbeatTimeoutMs: parseInt(process.env.BROKER_WORKER_HEARTBEAT_TIMEOUT_MS || '30000', 10)
+    brokerWorkerHeartbeatTimeoutMs: parseInt(process.env.BROKER_WORKER_HEARTBEAT_TIMEOUT_MS || '30000', 10),
+    // Stage 2 durable MongoDB legacy replay journal for scoped tunnelEndpointReprovision
+    // legacy broker jobs. Strictly OFF by default. HARD OPERATIONAL GATE: all old/non-journal
+    // workers MUST be quiesced and the unique (deploymentNamespace, kueJobId) index MUST be
+    // provisioned & verified (autoIndex is false) before enabling.
+    brokerLegacyReplayJournalEnabled:
+      process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED === 'true',
+    // Optional explicit safe deployment namespace override for legacyReplayJournal keys;
+    // when blank, derived from "<environment>:<kuePrefix>".
+    brokerLegacyReplayJournalNamespace:
+      process.env.BROKER_LEGACY_REPLAY_JOURNAL_NAMESPACE || ''
   },
   // Override for development environment, default environment if not specified
   development: {

@@ -30,9 +30,17 @@ const logger = require('../logging/logging')({ module: module.filename, type: 'j
  * @param  {Callback} done        a callback used by waterfall for signaling success/error
  * @return {void}
  */
-const sendMsg = (org, machineID, msg, job, curTask, tasksLength) => (inp, done) => {
+const sendMsg = (org, machineID, msg, job, curTask, tasksLength, options = null) => (inp, done) => {
   logger.debug('Starting new task', { params: { message: msg, input: inp }, job: job });
-  connections.deviceSendMessage(org, machineID, msg, undefined, job.id)
+  const hasSendOptions = Boolean(
+    options &&
+    typeof options === 'object' &&
+    (typeof options.beforeSocketSend === 'function' || options.requireDirectSocket === true)
+  );
+  const sendPromise = hasSendOptions
+    ? connections.deviceSendMessage(org, machineID, msg, undefined, job.id, undefined, options)
+    : connections.deviceSendMessage(org, machineID, msg, undefined, job.id);
+  sendPromise
     .then((rmsg) => {
       if (rmsg !== null && rmsg.ok === 1) {
         logger.debug('Finished task', { params: { reply: rmsg, jobId: job.id } });

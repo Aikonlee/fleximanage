@@ -5,9 +5,11 @@
 'use strict';
 
 const crypto = require('crypto');
+const os = require('os');
 const {
   LEGACY_REPLAY_JOURNAL_STATE_CLAIMED,
   LEGACY_REPLAY_JOURNAL_SCHEMA_VERSION,
+  LEGACY_REPLAY_JOURNAL_UNIQUE_INDEX_NAME,
   JOURNAL_WRITE_CONCERN,
   JOURNAL_READ_PREFERENCE,
   JOURNAL_READ_CONCERN,
@@ -18,11 +20,18 @@ const {
   getLegacyReplayJournalModel
 } = require('../models/legacyReplayJournal');
 
-// Stage 1 standalone legacy replay journal store & permit API.
+// Stage 1 + Stage 2 legacy replay journal store, permit API, and fail-closed runtime helpers.
 //
-// IMPORTANT SCOPE NOTE:
-// - This module is NOT wired into broker.js send paths in Stage 1 and does NOT claim
-//   legacy replay is fixed until later broker wiring & acceptance stages complete.
+// IMPORTANT SCOPE & HARD OPERATIONAL GATE NOTES:
+// - Gated behind default-OFF `brokerLegacyReplayJournalEnabled`
+//   (`BROKER_LEGACY_REPLAY_JOURNAL_ENABLED=true`) for scoped `tunnelEndpointReprovision`
+//   legacy broker jobs ONLY.
+// - HARD GATE BEFORE ENABLING: ALL old/non-journal workers MUST be quiesced out-of-band and
+//   the unique `(deploymentNamespace, kueJobId)` index MUST be provisioned in MongoDB
+//   (`autoIndex: false`; runtime fails closed whenever the unique index is not verified).
+// - Stage 2 does NOT implement recovery side effects or Kue secret scrubbing (separate Stage 3)
+//   and does NOT claim full end-to-end replay protection until Stage 3 + quiescence + Phase 5
+//   device-side fencing are completed.
 // - A confirmed MongoDB unique insert with { w: 'majority', j: true } ALONE grants a
 //   caller-owned local permit.
 // - Duplicate (E11000) or ANY unknown/unconfirmed write outcome DENIES (permit: null).
@@ -57,6 +66,92 @@ const ALLOWED_DOCUMENT_FIELD_SET = new Set(ALLOWED_JOURNAL_DOCUMENT_FIELDS);
 // In-process registry of authentic local permits minted solely by confirmed inserts.
 // WeakSet ensures zero memory leak when callers discard completed permits.
 const mintedLocalPermits = new WeakSet();
+
+function buildDefaultOwnerId () {
+  const rawHost = String(os.hostname() || 'broker')
+    .replace(/[^A-Za-z0-9._-]/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .slice(0, 48) || 'broker';
+  return `broker:${rawHost}:${process.pid}:${crypto.randomBytes(6).toString('hex')}`;
+}
+
+const DEFAULT_OWNER_ID = buildDefaultOwnerId();
+
+const runtime = {
+  store: null,
+  configs: null,
+  deploymentNamespace: null,
+  ownerId: DEFAULT_OWNER_ID
+};
+
+function configureRuntime ({
+  store = null,
+  configs = null,
+  deploymentNamespace = null,
+  ownerId = DEFAULT_OWNER_ID
+} = {}) {
+  runtime.store = store;
+  runtime.configs = configs;
+  runtime.deploymentNamespace = deploymentNamespace;
+  runtime.ownerId = ownerId || DEFAULT_OWNER_ID;
+}
+
+function resetRuntime () {
+  runtime.store = null;
+  runtime.configs = null;
+  runtime.deploymentNamespace = null;
+  runtime.ownerId = DEFAULT_OWNER_ID;
+}
+
+function resolveConfigs (configsObj = null) {
+  if (configsObj && typeof configsObj.get === 'function') return configsObj;
+  if (runtime.configs && typeof runtime.configs.get === 'function') return runtime.configs;
+  return require('../configs')();
+}
+
+function isLegacyReplayJournalFlagEnabled (configsObj = null) {
+  const cfg = resolveConfigs(configsObj);
+  if (!cfg || typeof cfg.get !== 'function') return false;
+  return cfg.get('brokerLegacyReplayJournalEnabled', 'boolean') === true;
+}
+
+function resolveDeploymentNamespace (configsObj = null) {
+  if (runtime.deploymentNamespace !== null && runtime.deploymentNamespace !== undefined) {
+    return normalizeDeploymentNamespace(runtime.deploymentNamespace);
+  }
+  const cfg = resolveConfigs(configsObj);
+  const explicit = cfg && typeof cfg.get === 'function'
+    ? cfg.get('brokerLegacyReplayJournalNamespace')
+    : '';
+  if (typeof explicit === 'string' && explicit.trim().length > 0) {
+    return normalizeDeploymentNamespace(explicit.trim());
+  }
+  const kuePrefix = cfg && typeof cfg.get === 'function' ? cfg.get('kuePrefix') : '';
+  const envName = cfg && typeof cfg.get === 'function' ? cfg.get('environment') : '';
+  const safePrefix = typeof kuePrefix === 'string' ? kuePrefix.trim() : '';
+  if (!safePrefix) {
+    throw new LegacyReplayJournalError(
+      'Unable to derive legacy replay journal deploymentNamespace: kuePrefix is missing',
+      {
+        code: 'INVALID_DEPLOYMENT_NAMESPACE',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_INVALID_INPUT
+      }
+    );
+  }
+  const safeEnv = typeof envName === 'string' && envName.trim().length > 0
+    ? envName.trim()
+    : 'default';
+  return normalizeDeploymentNamespace(`${safeEnv}:${safePrefix}`);
+}
+
+function resolveOwnerId (override = null) {
+  const candidate = override !== null && override !== undefined
+    ? override
+    : runtime.ownerId;
+  return normalizeOwnerId(candidate);
+}
 
 class LegacyReplayJournalError extends Error {
   constructor (message, {
@@ -217,7 +312,145 @@ function getJournalStore (override) {
   if (override !== undefined) {
     return override;
   }
+  if (runtime.store !== null) {
+    return runtime.store;
+  }
   return getLegacyReplayJournalModel();
+}
+
+function isValidUniqueJournalIndexSpec (idx) {
+  if (!idx || typeof idx !== 'object') return false;
+  if (idx.unique !== true) return false;
+  if (!idx.key || typeof idx.key !== 'object' || Array.isArray(idx.key)) return false;
+  const keyNames = Object.keys(idx.key);
+  if (
+    keyNames.length !== 2 ||
+    keyNames[0] !== 'deploymentNamespace' ||
+    keyNames[1] !== 'kueJobId'
+  ) {
+    return false;
+  }
+  if (idx.key.deploymentNamespace !== 1 || idx.key.kueJobId !== 1) return false;
+  if (idx.partialFilterExpression !== undefined) return false;
+  if (idx.sparse === true) return false;
+  if (idx.expireAfterSeconds !== undefined && idx.expireAfterSeconds !== null) return false;
+  return true;
+}
+
+/**
+ * Verifies at runtime (read-only; NEVER auto-creates indexes) that the MongoDB collection
+ * backing `LegacyReplayJournal` has a real non-partial, non-sparse unique compound index on
+ * `{ deploymentNamespace: 1, kueJobId: 1 }` and zero TTL indexes. Fails closed otherwise.
+ *
+ * @async
+ * @param  {Object} [options]
+ * @param  {Object} [options.store]
+ * @return {Promise<{verified: boolean, indexName: string}>}
+ */
+async function verifyLegacyReplayJournalUniqueIndex ({ store } = {}) {
+  const resolvedStore = getJournalStore(store);
+  if (!resolvedStore) {
+    throw new LegacyReplayJournalError(
+      'Legacy replay journal store is unavailable for unique index verification',
+      {
+        code: 'JOURNAL_STORE_UNAVAILABLE',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+
+  let indexList;
+  try {
+    if (resolvedStore.collection && typeof resolvedStore.collection.indexes === 'function') {
+      indexList = await resolvedStore.collection.indexes();
+    } else if (typeof resolvedStore.listIndexes === 'function') {
+      indexList = await resolvedStore.listIndexes();
+    } else if (
+      resolvedStore.collection &&
+      typeof resolvedStore.collection.listIndexes === 'function'
+    ) {
+      const cursor = resolvedStore.collection.listIndexes();
+      indexList = cursor && typeof cursor.toArray === 'function'
+        ? await cursor.toArray()
+        : await cursor;
+    } else {
+      throw new LegacyReplayJournalError(
+        'Legacy replay journal store does not expose read-only index inspection; failing closed',
+        {
+          code: 'JOURNAL_INDEX_VERIFICATION_UNSUPPORTED',
+          status: 503,
+          outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+        }
+      );
+    }
+  } catch (err) {
+    if (err instanceof LegacyReplayJournalError) {
+      throw err;
+    }
+    throw new LegacyReplayJournalError(
+      'Legacy replay journal unique index verification failed; failing closed',
+      {
+        code: 'JOURNAL_UNIQUE_INDEX_UNVERIFIED',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN,
+        causeCode: classifyReadFailure(err)
+      }
+    );
+  }
+
+  if (!Array.isArray(indexList)) {
+    throw new LegacyReplayJournalError(
+      'Legacy replay journal index inspection returned invalid response; failing closed',
+      {
+        code: 'JOURNAL_UNIQUE_INDEX_UNVERIFIED',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+
+  let uniqueIndex = null;
+  for (let i = 0; i < indexList.length; i += 1) {
+    const idx = indexList[i];
+    if (
+      idx &&
+      typeof idx === 'object' &&
+      idx.expireAfterSeconds !== undefined &&
+      idx.expireAfterSeconds !== null
+    ) {
+      throw new LegacyReplayJournalError(
+        'Forbidden TTL index detected on legacy replay journal collection; failing closed',
+        {
+          code: 'JOURNAL_TTL_INDEX_FORBIDDEN',
+          status: 503,
+          outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+        }
+      );
+    }
+    if (!uniqueIndex && isValidUniqueJournalIndexSpec(idx)) {
+      uniqueIndex = idx;
+    }
+  }
+
+  if (!uniqueIndex) {
+    throw new LegacyReplayJournalError(
+      'Required unique index { deploymentNamespace: 1, kueJobId: 1 } is missing on legacy ' +
+      'replay journal collection (autoIndex is false); failing closed',
+      {
+        code: 'JOURNAL_UNIQUE_INDEX_MISSING',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+
+  return Object.freeze({
+    verified: true,
+    indexName: typeof uniqueIndex.name === 'string'
+      ? uniqueIndex.name
+      : LEGACY_REPLAY_JOURNAL_UNIQUE_INDEX_NAME
+  });
 }
 
 function isDuplicateKeyError (err) {
@@ -612,6 +845,11 @@ module.exports = {
   ALLOWED_ACQUIRE_OPTION_KEYS,
   ALLOWED_READ_OPTION_KEYS,
   LegacyReplayJournalError,
+  configureRuntime,
+  resetRuntime,
+  isLegacyReplayJournalFlagEnabled,
+  resolveDeploymentNamespace,
+  resolveOwnerId,
   normalizeDeploymentNamespace,
   normalizeKueJobId,
   normalizeOwnerId,
@@ -620,6 +858,7 @@ module.exports = {
   classifyWriteFailure,
   classifyReadFailure,
   getJournalStore,
+  verifyLegacyReplayJournalUniqueIndex,
   acquireLegacyReplayPermit,
   readLegacyReplayTombstone,
   isAuthenticLocalPermit

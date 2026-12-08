@@ -30,21 +30,40 @@ const { updateSyncStatus, updateSyncStatusBasedOnJobResult } =
 const connections = require('../websocket/Connections')();
 const preDispatchFence = require('./preDispatchFence');
 const cutoverGuard = require('./cutoverGuard');
+const legacyReplayJournal = require('./legacyReplayJournal');
 
 const DEFAULT_QUEUE_DRAIN_TIMEOUT_MS = 10000;
 let brokerDraining = false;
 const activeBrokerJobs = new Set();
 
 /**
- * Returns true ONLY when Connections.js:1611-1616 rejected before socket.send
- * (!isSocketAlive(info?.socket) && jobid !== '') on the first task (no prior task sent).
- * Any other error after sendAttempted=true (including Send Timeout, non-OK device ACK,
- * validation failure, or any task-2+ error) may have crossed the socket boundary.
+ * Returns true ONLY when transport preflight rejected before socket.send
+ * (!isSocketAlive(info?.socket) && jobid !== '') on the first task (no prior task sent)
+ * AND BEFORE the legacy replay journal has been armed.
+ * Any error after journalArmed=true or any other error after sendAttempted=true (including
+ * Send Timeout, non-OK device ACK, validation failure, or any task-2+ error) may have
+ * crossed the journal/socket boundary and MUST quarantine rather than retry.
  */
-const isProvenPreSocketFailure = (err, { sendAttempted, sentTaskCount }) => {
+const isProvenPreSocketFailure = (
+  err,
+  { sendAttempted, sentTaskCount, journalArmed = false }
+) => {
+  if (journalArmed === true || (err && err.journalArmed === true)) {
+    return false;
+  }
+  if (
+    err &&
+    (
+      err.journalDenied === true ||
+      err.cutoverBlocked === true ||
+      err.healthGateBlocked === true
+    )
+  ) {
+    return false;
+  }
   const errMsg = err && typeof err.message === 'string' ? err.message : '';
   return (
-    sendAttempted === true &&
+    (sendAttempted === true || (err && err.provenPreSocketBeforeJournal === true)) &&
     sentTaskCount === 0 &&
     errMsg === 'Socket Connection Error' &&
     !(err && err.type === 'timeout')
@@ -140,17 +159,37 @@ exports.drainQueues = async ({ drainTimeoutMs = DEFAULT_QUEUE_DRAIN_TIMEOUT_MS }
 };
 
 /**
- * Validates broker startup compatibility with durable monotonic cutover state.
+ * Validates broker startup compatibility with durable monotonic cutover state and, when
+ * brokerLegacyReplayJournalEnabled is true, verifies the required MongoDB unique index
+ * (autoIndex is false; fails closed when unverified).
  * Refuses fenced_only unless all non-stopped workers support the cutover guard.
  * @async
  * @param  {Object} [options] Optional store/config overrides
  * @return {Promise<Object>}  Compatibility check result
  */
 exports.validateStartupCompatibility = async (options = {}) => {
-  return cutoverGuard.validateStartupCompatibility({
-    configs,
+  const effectiveConfigs = options.configs || configs;
+  const cutoverResult = await cutoverGuard.validateStartupCompatibility({
+    configs: effectiveConfigs,
     ...options
   });
+  if (legacyReplayJournal.isLegacyReplayJournalFlagEnabled(effectiveConfigs)) {
+    const deploymentNamespace = legacyReplayJournal.resolveDeploymentNamespace(effectiveConfigs);
+    legacyReplayJournal.resolveOwnerId(options.journalOwnerId);
+    const indexResult = await legacyReplayJournal.verifyLegacyReplayJournalUniqueIndex({
+      store: options.journalStore
+    });
+    return {
+      ...cutoverResult,
+      legacyReplayJournal: {
+        enabled: true,
+        deploymentNamespace,
+        indexVerified: indexResult.verified,
+        indexName: indexResult.indexName
+      }
+    };
+  }
+  return cutoverResult;
 };
 
 /**
@@ -170,7 +209,7 @@ exports.deviceConnectionOpened = async (deviceId) => {
     }
     // Always load durable cutover state and validate startup compatibility before
     // admitting any device queue, even when local guard flag is OFF.
-    await cutoverGuard.validateStartupCompatibility({ configs });
+    await exports.validateStartupCompatibility();
     cutoverGuard.assertWorkerHeartbeatHealthy({ configs });
     await deviceQueues.startQueue(deviceId, deviceProcessor);
   } catch (err) {
@@ -267,6 +306,107 @@ const executeDeviceJob = async (job) => {
   }
 
   const isScopedLegacy = cutoverGuard.isScopedLegacyReprovisionJob(job);
+  const journalEnabled =
+    isScopedLegacy && legacyReplayJournal.isLegacyReplayJournalFlagEnabled(configs);
+  let journalContext = null;
+
+  if (journalEnabled) {
+    // Stage 2 scoped legacy replay journal admission gate:
+    // Runs regardless of cutover epoch once brokerLegacyReplayJournalEnabled is true.
+    // Fails closed on missing/unverified unique index, read outage, or existing tombstone
+    // BEFORE any socket sends, Redis sequence writes, or journal inserts.
+    // Stage 2 intentionally omits Stage 3 recovery side effects and Kue secret scrubbing.
+    let deploymentNamespace = null;
+    let kueJobId = null;
+    let ownerId = null;
+    try {
+      deploymentNamespace = legacyReplayJournal.resolveDeploymentNamespace(configs);
+      kueJobId = legacyReplayJournal.normalizeKueJobId(job && job.id);
+      ownerId = legacyReplayJournal.resolveOwnerId();
+      await legacyReplayJournal.verifyLegacyReplayJournalUniqueIndex();
+      const tombstoneResult = await legacyReplayJournal.readLegacyReplayTombstone({
+        deploymentNamespace,
+        kueJobId
+      });
+      if (tombstoneResult.exists === true) {
+        const dupErr = new legacyReplayJournal.LegacyReplayJournalError(
+          `Refusing to replay legacy job ${kueJobId}: durable replay tombstone exists`,
+          {
+            code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+            status: 409,
+            outcome: legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_DUPLICATE
+          }
+        );
+        dupErr.journalDenied = true;
+        dupErr.journalOutcome = legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_DUPLICATE;
+        dupErr.replayBlocked = true;
+        dupErr.ambiguous = true;
+        dupErr.requiresSyncBarrier = true;
+        dupErr.retrySafe = false;
+        dupErr.sendAttempted = false;
+        dupErr.sentTaskCount = 0;
+        dupErr.phase = 'admission';
+        logger.warn('Legacy replay journal blocked duplicate job at admission', {
+          params: {
+            jobId: kueJobId,
+            deploymentNamespace,
+            ownerId,
+            code: dupErr.code,
+            outcome: dupErr.journalOutcome,
+            phase: 'admission'
+          }
+        });
+        if (job && job.data && job.data.metadata && typeof job.data.metadata === 'object') {
+          job.data.metadata.ambiguous = true;
+          job.data.metadata.requiresSyncBarrier = true;
+        }
+        if (typeof job.attempts === 'function') job.attempts(1);
+        if (typeof job.error === 'function') job.error(dupErr.message);
+        if (typeof job.failed === 'function') job.failed();
+        throw dupErr;
+      }
+      journalContext = Object.freeze({
+        deploymentNamespace,
+        kueJobId,
+        ownerId
+      });
+    } catch (journalErr) {
+      if (journalErr && journalErr.journalDenied === true) {
+        throw journalErr;
+      }
+      const failClosedErr = journalErr instanceof legacyReplayJournal.LegacyReplayJournalError
+        ? journalErr
+        : new legacyReplayJournal.LegacyReplayJournalError(
+          'Legacy replay journal admission check failed; failing closed',
+          {
+            code: (journalErr && journalErr.code) || 'JOURNAL_ADMISSION_FAILED',
+            status: 503,
+            outcome: legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_UNKNOWN
+          }
+        );
+      failClosedErr.journalDenied = true;
+      failClosedErr.journalOutcome =
+        failClosedErr.outcome || legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_UNKNOWN;
+      failClosedErr.retrySafe = false;
+      failClosedErr.ambiguous = false;
+      failClosedErr.requiresSyncBarrier = false;
+      failClosedErr.sendAttempted = false;
+      failClosedErr.sentTaskCount = 0;
+      failClosedErr.phase = 'admission';
+      logger.error('Legacy replay journal admission failed closed before sends', {
+        params: {
+          jobId: kueJobId || 'invalid',
+          deploymentNamespace: deploymentNamespace || 'unverified',
+          ownerId: ownerId || 'unknown',
+          code: failClosedErr.code,
+          causeCode: failClosedErr.causeCode || null,
+          phase: 'admission'
+        }
+      });
+      throw failClosedErr;
+    }
+  }
+
   let preDispatchEpoch = null;
   if (isScopedLegacy) {
     try {
@@ -311,6 +451,10 @@ const executeDeviceJob = async (job) => {
   let curTask = 0;
   let sentTaskCount = 0;
   let sendAttempted = false;
+  let journalArmed = false;
+  let localPermit = null;
+  let lastAckedTaskIndex = 0;
+  const dispatchedTaskIndexes = new Set();
   // Build operations from tasks
   const operations = [];
   const mId = job.data.metadata.target;
@@ -332,7 +476,10 @@ const executeDeviceJob = async (job) => {
       healthErr.sentTaskCount = sentTaskCount;
       healthErr.totalTaskCount = tasksLength;
       healthErr.taskIndex = taskIndex;
-      if (sentTaskCount > 0 || sendAttempted) {
+      if (journalArmed) {
+        healthErr.journalArmed = true;
+      }
+      if (sentTaskCount > 0 || sendAttempted || journalArmed) {
         healthErr.ambiguous = true;
         healthErr.requiresSyncBarrier = true;
         healthErr.retrySafe = false;
@@ -348,15 +495,267 @@ const executeDeviceJob = async (job) => {
     }
   };
 
-  const dispatchTask = (task, taskIndex, inp, done) => {
+  const buildJournalBeforeSocketSend = (taskIndex) => async () => {
+    const healthErrBefore = assertPreSendWorkerHealth(taskIndex);
+    if (healthErrBefore) {
+      throw healthErrBefore;
+    }
+
+    if (taskIndex === 1) {
+      if (journalArmed || localPermit !== null || dispatchedTaskIndexes.has(1)) {
+        const dupLocalErr = new legacyReplayJournal.LegacyReplayJournalError(
+          'Refusing duplicate Task 1 dispatch within the same broker job execution',
+          {
+            code: 'LEGACY_REPLAY_PERMIT_ALREADY_ARMED',
+            status: 409,
+            outcome: legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_DUPLICATE
+          }
+        );
+        dupLocalErr.journalDenied = true;
+        dupLocalErr.journalOutcome = legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_DUPLICATE;
+        dupLocalErr.journalArmed = true;
+        dupLocalErr.replayBlocked = true;
+        dupLocalErr.ambiguous = true;
+        dupLocalErr.requiresSyncBarrier = true;
+        dupLocalErr.retrySafe = false;
+        dupLocalErr.sendAttempted = sendAttempted;
+        dupLocalErr.sentTaskCount = sentTaskCount;
+        dupLocalErr.totalTaskCount = tasksLength;
+        dupLocalErr.taskIndex = 1;
+        throw dupLocalErr;
+      }
+
+      // Re-verify cutover state immediately before insert-once journal acquisition
+      try {
+        await cutoverGuard.assertLegacyConsumerAdmission({
+          configs,
+          job,
+          phase: 'pre_first_task_journal',
+          taskIndex: 1,
+          sentTaskCount: 0,
+          expectedEpoch: preDispatchEpoch
+        });
+      } catch (cutoverErr) {
+        cutoverErr.cutoverBlocked = true;
+        cutoverErr.sendAttempted = false;
+        cutoverErr.sentTaskCount = 0;
+        cutoverErr.totalTaskCount = tasksLength;
+        cutoverErr.taskIndex = 1;
+        cutoverErr.ambiguous = false;
+        cutoverErr.requiresSyncBarrier = false;
+        cutoverErr.retrySafe = false;
+        throw cutoverErr;
+      }
+
+      const healthErrAfterCutover = assertPreSendWorkerHealth(1);
+      if (healthErrAfterCutover) {
+        throw healthErrAfterCutover;
+      }
+
+      // Re-prove socket is still live BEFORE unique index check and journal arming
+      const preIndexInfo = connections.getDeviceInfo(mId);
+      if (
+        preIndexInfo &&
+        preIndexInfo.org !== undefined &&
+        org != null &&
+        preIndexInfo.org !== org
+      ) {
+        throw new Error('Send General Error');
+      }
+      if (!preIndexInfo || !connections.isSocketAlive(preIndexInfo.socket)) {
+        const preSocketErr = new Error('Socket Connection Error');
+        preSocketErr.provenPreSocketBeforeJournal = true;
+        throw preSocketErr;
+      }
+
+      // Fail closed if unique index was dropped or is unverified before insert
+      try {
+        await legacyReplayJournal.verifyLegacyReplayJournalUniqueIndex();
+      } catch (idxErr) {
+        const unverifiedErr = idxErr instanceof legacyReplayJournal.LegacyReplayJournalError
+          ? idxErr
+          : new legacyReplayJournal.LegacyReplayJournalError(
+            'Legacy replay journal unique index verification failed before insert; failing closed',
+            {
+              code: (idxErr && idxErr.code) || 'JOURNAL_UNIQUE_INDEX_UNVERIFIED',
+              status: 503,
+              outcome: legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_UNKNOWN
+            }
+          );
+        unverifiedErr.journalDenied = true;
+        unverifiedErr.journalOutcome =
+          unverifiedErr.outcome || legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_UNKNOWN;
+        unverifiedErr.journalArmed = false;
+        unverifiedErr.ambiguous = false;
+        unverifiedErr.requiresSyncBarrier = false;
+        unverifiedErr.retrySafe = false;
+        unverifiedErr.sendAttempted = false;
+        unverifiedErr.sentTaskCount = 0;
+        unverifiedErr.totalTaskCount = tasksLength;
+        unverifiedErr.taskIndex = 1;
+        logger.error('Legacy replay journal index verification failed before Task 1 insert', {
+          params: {
+            jobId: journalContext.kueJobId,
+            deploymentNamespace: journalContext.deploymentNamespace,
+            ownerId: journalContext.ownerId,
+            code: unverifiedErr.code,
+            causeCode: unverifiedErr.causeCode || null,
+            phase: 'first_task_pre_insert'
+          }
+        });
+        throw unverifiedErr;
+      }
+
+      // Re-prove socket is still live immediately before arming journal insert
+      const preArmInfo = connections.getDeviceInfo(mId);
+      if (!preArmInfo || !connections.isSocketAlive(preArmInfo.socket)) {
+        const preSocketErr = new Error('Socket Connection Error');
+        preSocketErr.provenPreSocketBeforeJournal = true;
+        throw preSocketErr;
+      }
+
+      // Point of no return: arm journal right before majority+j insert-once write.
+      // Any failure after this line (including unknown insert outcome or post-insert
+      // disconnect) MUST quarantine and NEVER retry.
+      journalArmed = true;
+
+      const acquireDecision = await legacyReplayJournal.acquireLegacyReplayPermit({
+        deploymentNamespace: journalContext.deploymentNamespace,
+        kueJobId: journalContext.kueJobId,
+        ownerId: journalContext.ownerId
+      });
+
+      if (
+        !acquireDecision ||
+        acquireDecision.granted !== true ||
+        !legacyReplayJournal.isAuthenticLocalPermit(acquireDecision.permit, {
+          deploymentNamespace: journalContext.deploymentNamespace,
+          kueJobId: journalContext.kueJobId,
+          ownerId: journalContext.ownerId
+        })
+      ) {
+        const outcome = acquireDecision && acquireDecision.outcome
+          ? acquireDecision.outcome
+          : legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_UNKNOWN;
+        const isDup = outcome === legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_DUPLICATE;
+        const denyErr = new legacyReplayJournal.LegacyReplayJournalError(
+          isDup
+            ? `Legacy replay journal denied duplicate claim for job ${journalContext.kueJobId}`
+            : 'Legacy replay journal denied unknown claim outcome for job ' +
+              `${journalContext.kueJobId}`,
+          {
+            code: isDup
+              ? 'LEGACY_REPLAY_DUPLICATE_CLAIM'
+              : 'LEGACY_REPLAY_UNKNOWN_CLAIM',
+            status: isDup ? 409 : 503,
+            outcome,
+            causeCode: acquireDecision && acquireDecision.errorCode
+              ? acquireDecision.errorCode
+              : null
+          }
+        );
+        denyErr.journalDenied = true;
+        denyErr.journalOutcome = outcome;
+        denyErr.journalArmed = true;
+        denyErr.replayBlocked = isDup;
+        denyErr.ambiguous = true;
+        denyErr.requiresSyncBarrier = true;
+        denyErr.retrySafe = false;
+        denyErr.sendAttempted = false;
+        denyErr.sentTaskCount = 0;
+        denyErr.totalTaskCount = tasksLength;
+        denyErr.taskIndex = 1;
+        logger.warn('Legacy replay journal denied first-task send permit', {
+          params: {
+            jobId: journalContext.kueJobId,
+            deploymentNamespace: journalContext.deploymentNamespace,
+            ownerId: journalContext.ownerId,
+            code: denyErr.code,
+            outcome,
+            causeCode: denyErr.causeCode || null,
+            phase: 'first_task_acquire'
+          }
+        });
+        throw denyErr;
+      }
+
+      const healthErrAfterInsert = assertPreSendWorkerHealth(1);
+      if (healthErrAfterInsert) {
+        healthErrAfterInsert.journalArmed = true;
+        throw healthErrAfterInsert;
+      }
+
+      localPermit = acquireDecision.permit;
+      dispatchedTaskIndexes.add(1);
+      sendAttempted = true;
+      return { allowed: true, permit: localPermit };
+    }
+
+    // Tasks 2+: allowed ONLY for the original authentic in-memory permit after prior ACK;
+    // NEVER re-acquires journal and NEVER replays an earlier task index.
+    if (
+      !journalArmed ||
+      sentTaskCount !== taskIndex - 1 ||
+      lastAckedTaskIndex !== taskIndex - 1 ||
+      dispatchedTaskIndexes.has(taskIndex) ||
+      !legacyReplayJournal.isAuthenticLocalPermit(localPermit, {
+        deploymentNamespace: journalContext.deploymentNamespace,
+        kueJobId: journalContext.kueJobId,
+        ownerId: journalContext.ownerId
+      })
+    ) {
+      const contErr = new legacyReplayJournal.LegacyReplayJournalError(
+        `Refusing task ${taskIndex}/${tasksLength} without authentic local permit and prior ACK`,
+        {
+          code: 'LEGACY_REPLAY_CONTINUATION_DENIED',
+          status: 409,
+          outcome: legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_DUPLICATE
+        }
+      );
+      contErr.journalDenied = true;
+      contErr.journalOutcome = legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_DUPLICATE;
+      contErr.journalArmed = true;
+      contErr.replayBlocked = true;
+      contErr.ambiguous = true;
+      contErr.requiresSyncBarrier = true;
+      contErr.retrySafe = false;
+      contErr.sendAttempted = sendAttempted;
+      contErr.sentTaskCount = sentTaskCount;
+      contErr.totalTaskCount = tasksLength;
+      contErr.taskIndex = taskIndex;
+      throw contErr;
+    }
+
+    dispatchedTaskIndexes.add(taskIndex);
     sendAttempted = true;
+    return { allowed: true, permit: localPermit };
+  };
+
+  const dispatchTask = (task, taskIndex, inp, done) => {
     const handleSendError = (err) => {
       const sendErr = err instanceof Error ? err : new Error(String(err));
-      sendErr.sendAttempted = true;
+      if (
+        sendErr.journalDenied === true ||
+        sendErr.cutoverBlocked === true ||
+        sendErr.healthGateBlocked === true
+      ) {
+        if (journalArmed) {
+          sendErr.journalArmed = true;
+        }
+        return done(sendErr, false);
+      }
+      sendErr.sendAttempted = sendAttempted || !journalEnabled;
       sendErr.sentTaskCount = sentTaskCount;
       sendErr.totalTaskCount = tasksLength;
       sendErr.taskIndex = taskIndex;
-      if (isProvenPreSocketFailure(sendErr, { sendAttempted, sentTaskCount })) {
+      if (journalArmed) {
+        sendErr.journalArmed = true;
+      }
+      if (isProvenPreSocketFailure(sendErr, {
+        sendAttempted: sendErr.sendAttempted,
+        sentTaskCount,
+        journalArmed
+      })) {
         sendErr.ambiguous = false;
         sendErr.requiresSyncBarrier = false;
         sendErr.retrySafe = true;
@@ -367,18 +766,97 @@ const executeDeviceJob = async (job) => {
       }
       return done(sendErr, false);
     };
-    try {
-      const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
-      step(inp, (err, res) => {
-        if (!err) {
-          sentTaskCount += 1;
-          return done(null, res);
-        }
-        return handleSendError(err);
-      });
-    } catch (syncErr) {
-      return handleSendError(syncErr);
+
+    if (!journalEnabled) {
+      sendAttempted = true;
+      try {
+        const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
+        step(inp, (err, res) => {
+          if (!err) {
+            sentTaskCount += 1;
+            lastAckedTaskIndex = taskIndex;
+            return done(null, res);
+          }
+          return handleSendError(err);
+        });
+      } catch (syncErr) {
+        return handleSendError(syncErr);
+      }
+      return;
     }
+
+    const beforeSocketSend = buildJournalBeforeSocketSend(taskIndex);
+    const supportsNativeBeforeSocketSend = Boolean(
+      connections &&
+      connections.deviceSendMessage &&
+      connections.deviceSendMessage.supportsBeforeSocketSend === true
+    );
+
+    if (supportsNativeBeforeSocketSend) {
+      try {
+        const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength, {
+          beforeSocketSend,
+          requireDirectSocket: true
+        });
+        step(inp, (err, res) => {
+          if (!err) {
+            sentTaskCount += 1;
+            lastAckedTaskIndex = taskIndex;
+            return done(null, res);
+          }
+          return handleSendError(err);
+        });
+      } catch (syncErr) {
+        return handleSendError(syncErr);
+      }
+      return;
+    }
+
+    // Fallback when connections.deviceSendMessage is a test stub without native beforeSocketSend:
+    // enforce transport preflight -> journal arming -> post-arm live socket check before send.
+    Promise.resolve()
+      .then(async () => {
+        const preflightInfo = connections.getDeviceInfo(mId);
+        if (
+          preflightInfo &&
+          preflightInfo.org !== undefined &&
+          org != null &&
+          preflightInfo.org !== org
+        ) {
+          throw new Error('Send General Error');
+        }
+        if (!preflightInfo || !connections.isSocketAlive(preflightInfo.socket)) {
+          const preSocketErr = new Error('Socket Connection Error');
+          preSocketErr.provenPreSocketBeforeJournal = true;
+          throw preSocketErr;
+        }
+        const gateDecision = await beforeSocketSend();
+        if (!gateDecision || gateDecision.allowed !== true) {
+          const denyErr = new Error('Pre-socket send gate denied dispatch without explicit allow');
+          denyErr.journalDenied = true;
+          denyErr.journalArmed = journalArmed;
+          denyErr.ambiguous = true;
+          denyErr.requiresSyncBarrier = true;
+          denyErr.retrySafe = false;
+          throw denyErr;
+        }
+        const postArmInfo = connections.getDeviceInfo(mId);
+        if (!postArmInfo || !connections.isSocketAlive(postArmInfo.socket)) {
+          throw new Error('Socket Connection Error');
+        }
+      })
+      .then(() => {
+        const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
+        step(inp, (err, res) => {
+          if (!err) {
+            sentTaskCount += 1;
+            lastAckedTaskIndex = taskIndex;
+            return done(null, res);
+          }
+          return handleSendError(err);
+        });
+      })
+      .catch((gateErr) => handleSendError(gateErr));
   };
 
   return new Promise((resolve, reject) => {
@@ -412,7 +890,10 @@ const executeDeviceJob = async (job) => {
               cutoverErr.sentTaskCount = sentTaskCount;
               cutoverErr.totalTaskCount = tasksLength;
               cutoverErr.taskIndex = taskIndex;
-              if (sentTaskCount > 0 || sendAttempted) {
+              if (journalArmed) {
+                cutoverErr.journalArmed = true;
+              }
+              if (sentTaskCount > 0 || sendAttempted || journalArmed) {
                 cutoverErr.ambiguous = true;
                 cutoverErr.requiresSyncBarrier = true;
                 cutoverErr.retrySafe = false;
@@ -445,11 +926,39 @@ const executeDeviceJob = async (job) => {
     // 3. Update transaction job progress
     async.waterfall(operations, async (error, results) => {
       if (error) {
+        if (error.journalDenied === true) {
+          if (
+            error.ambiguous === true ||
+            error.replayBlocked === true ||
+            error.journalArmed === true ||
+            journalArmed === true
+          ) {
+            error.ambiguous = true;
+            error.requiresSyncBarrier = true;
+            error.retrySafe = false;
+            if (journalArmed) {
+              error.journalArmed = true;
+            }
+            if (job && job.data && job.data.metadata && typeof job.data.metadata === 'object') {
+              job.data.metadata.ambiguous = true;
+              job.data.metadata.requiresSyncBarrier = true;
+            }
+            if (typeof job.attempts === 'function') job.attempts(1);
+            if (typeof job.error === 'function') job.error(error.message);
+            if (typeof job.failed === 'function') job.failed();
+          }
+          // Stage 2: no Stage 3 recovery side effects / dispatcher.error / scrub on journal denial,
+          // and never clobber an active concurrent winning worker. Never call job.save().
+          return reject(error);
+        }
+
         logger.error('Job error', { params: { job: job, err: error.message }, job: job });
+        const resolvedJournalArmed = Boolean(journalArmed || error.journalArmed);
         if (
           error.healthGateBlocked === true &&
           error.sentTaskCount === 0 &&
-          error.sendAttempted !== true
+          error.sendAttempted !== true &&
+          !resolvedJournalArmed
         ) {
           // Pre-send non-delivery before any task crossed the socket boundary:
           // keep retry-safe without marking device out-of-sync or failing the job permanently.
@@ -468,9 +977,11 @@ const executeDeviceJob = async (job) => {
         );
         const provenPreSocket = isProvenPreSocketFailure(error, {
           sendAttempted: resolvedSendAttempted,
-          sentTaskCount: resolvedSentCount
+          sentTaskCount: resolvedSentCount,
+          journalArmed: resolvedJournalArmed
         });
         const isAmbiguous =
+          resolvedJournalArmed ||
           error.ambiguous === true ||
           error.requiresSyncBarrier === true ||
           (error.healthGateBlocked === true && resolvedSentCount > 0) ||
@@ -490,6 +1001,9 @@ const executeDeviceJob = async (job) => {
           error.sendAttempted = resolvedSendAttempted;
           error.sentTaskCount = resolvedSentCount;
           error.totalTaskCount = resolvedTotalCount;
+          if (resolvedJournalArmed) {
+            error.journalArmed = true;
+          }
           const ambiguityDetail = resolvedSentCount > 0
             ? `ambiguous partial dispatch after ${resolvedSentCount}/${resolvedTotalCount} tasks`
             : `post-send or unknown ACK outcome on task ${resolvedTaskIndex}/${resolvedTotalCount}`;
@@ -545,7 +1059,9 @@ const executeDeviceJob = async (job) => {
           // it will be processed on the next connection
           job.data.metadata.sendAttempts = sendAttempts + 1;
           job.state('inactive');
-          job.save();
+          if (!journalEnabled) {
+            job.save();
+          }
           logger.info('The device message is not sent, the job state set as pending',
             { params: { sendAttempts }, job: job });
           return resolve(false);
@@ -583,6 +1099,8 @@ const executeDeviceJob = async (job) => {
         reject(
           error.cutoverBlocked === true ||
           error.healthGateBlocked === true ||
+          error.journalDenied === true ||
+          error.journalArmed === true ||
           error.ambiguous === true ||
           error.sendAttempted === true
             ? error

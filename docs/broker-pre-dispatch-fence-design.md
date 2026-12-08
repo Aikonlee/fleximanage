@@ -254,3 +254,42 @@ To address the remaining critical barrier where legacy unfenced Kue `tunnelEndpo
 3. **Remaining tunnel HTTP callers (Phase 3b step 2)**: migrate generic tunnel add/remove/modify callers (`tunnels.js` / `TunnelsService.js` / `PeersService.js`) under the feature gate and extend cutover scopes before full tunnel cutover.
 4. **Sync, status reconciliation & server bootstrap wiring (Phase 4)**: wire `OutboxRelayWorker` lifecycle and `DispatchWorkerCapability` registration in `expressserver.js` and coordinate `'ambiguous'` sync barrier clearing with `deviceLogic/sync.js` and `deviceLogic/dispatcher.js` without regressing legacy sync.
 5. **Device-side revision fencing (`flexiagent`, Phase 5)**: protocol extension, capability negotiation, and staged rollout with live edge verification to close the post-socket TOCTOU window (including paused workers after `socket.send` handoff).
+
+---
+
+## Stage 2: Scoped Legacy Replay Journal Broker Wiring (NOT Full Replay Fix Yet)
+
+Stage 2 wires the Stage 1 insert-only MongoDB tombstone store (`backend/models/legacyReplayJournal.js`, `backend/broker/legacyReplayJournal.js`) into the scoped legacy `tunnelEndpointReprovision` broker path (`backend/broker/broker.js`, `backend/broker/utils.js`) and the direct `Connections.deviceSendMessage` pathway (`backend/websocket/Connections.js`) strictly behind a **default-OFF** flag:
+
+- **Default-OFF explicit scoped feature flag**:
+  - `brokerLegacyReplayJournalEnabled` (`BROKER_LEGACY_REPLAY_JOURNAL_ENABLED`, **default `false`**) in `backend/configs.js`, plus optional `brokerLegacyReplayJournalNamespace` (`BROKER_LEGACY_REPLAY_JOURNAL_NAMESPACE`, defaulting to `<environment>:<kuePrefix>`).
+  - When `false`, existing legacy broker behavior is preserved unchanged with zero journal index checks, reads, or inserts.
+  - Scope is strictly legacy `tunnelEndpointReprovision` broker jobs; fenced outbox jobs (`DeviceDispatchOutbox`) and non-scoped legacy methods (`modify`, `sync`, etc.) remain unchanged.
+- **Fail-closed runtime unique index verification (`autoIndex: false`)**:
+  - Because `legacyReplayJournalSchema` sets `autoIndex: false` and `autoCreate: false`, runtime NEVER auto-creates indexes.
+  - `verifyLegacyReplayJournalUniqueIndex` inspects collection indexes read-only and **fails closed** at startup (`broker.validateStartupCompatibility` / `deviceConnectionOpened`), at scoped legacy job admission, and immediately before Task 1 journal insert if the non-partial, non-sparse unique compound index `{ deploymentNamespace: 1, kueJobId: 1 }` is missing/unverified or if ANY TTL index (`expireAfterSeconds`) exists on the collection.
+- **Scoped legacy job admission (regardless of cutover epoch once enabled)**:
+  - Before any socket send, Redis sequence write, or journal insert — and regardless of cutover epoch (`legacy` / `draining` / `fenced_only`) once `brokerLegacyReplayJournalEnabled` is enabled — broker admission verifies the unique index and performs a primary + majority tombstone read (`readLegacyReplayTombstone`).
+  - Existing tombstones deny as duplicate (`LEGACY_REPLAY_TOMBSTONE_EXISTS`, `replayBlocked: true`, `ambiguous: true`, `requiresSyncBarrier: true`, `retrySafe: false`); read outages or missing index fail closed before any sends.
+- **First-task actual socket-send boundary & direct `Connections.deviceSendMessage`**:
+  - `Connections.deviceSendMessage` validates org ownership and live direct socket (`isSocketAlive`) FIRST (before invoking `beforeSocketSend`, before allocating `msgQueue`/timers, and before writing the Redis sequence key `redisClient.setex`).
+  - Only after transport preflight proves the socket live, worker health checks pass, cutover admission passes, live socket is re-verified, and unique index is verified does Task 1 arm the journal (`journalArmed = true`) and attempt the insert-once `{ w: 'majority', j: true }` tombstone (`acquireLegacyReplayPermit`).
+  - ONLY the confirmed first caller holding an authentic in-memory local permit (`isAuthenticLocalPermit`) proceeds past `beforeSocketSend` to re-verify live socket, write Redis `setex`, and call `socket.send(...)`. Duplicate (`E11000`) or unknown/lost-reply insert outcomes deny with zero Redis sequence writes and zero socket sends.
+  - Tombstones are retained forever; full Kue `job.save()` is NEVER called on journal-enabled paths; no task bodies, PSKs/secrets, or raw DB error text are persisted in the journal or emitted in journal logs.
+- **Pre-journal retryability vs post-arm quarantine & Tasks 2+ continuation**:
+  - First-task proven pre-socket disconnect (`!isSocketAlive`) strictly BEFORE journal arming writes zero tombstone and zero Redis sequence and remains retryable (`job.state('inactive')` without `job.save()`).
+  - Once `journalArmed` is set (immediately before the insert-once write), ANY subsequent failure (unknown insert outcome, post-insert socket drop before `socket.send`, worker heartbeat loss, `Send Timeout`, non-OK ACK, or Task 2 cutover rejection) **quarantines** (`ambiguous: true`, `requiresSyncBarrier: true`, `retrySafe: false`, `job.attempts(1)`, `job.failed()`, zero `job.save()`, tombstone retained forever).
+  - Tasks 2+ are allowed ONLY for the original caller possessing the authentic in-memory local permit strictly after prior task ACK (`sentTaskCount === taskIndex - 1`, monotonic task index, never re-acquiring or replaying).
+
+### Hard Operational Gate Before Enabling Stage 2
+
+- **ALL old / pre-Stage-2 workers MUST be quiesced before enabling `BROKER_LEGACY_REPLAY_JOURNAL_ENABLED=true`**:
+  - An old worker running without the Stage 2 replay journal ignores `legacyReplayJournal` tombstones and can still replay legacy Kue jobs concurrently or after a Stage 2 worker has armed/quarantined a job.
+  - MongoDB cannot mechanically prove that no unregistered or paused old OS worker process remains attached to Redis/Kue. Operators MUST perform out-of-band fleet quiescence/termination of every old/non-journal worker AND provision and verify the unique `{ deploymentNamespace: 1, kueJobId: 1 }` index (with zero TTL indexes) on `legacyReplayJournal` before enabling the flag.
+
+### Explicit Stage 2 Boundaries & Remaining Gaps (NOT Claiming Full Replay Fix Yet)
+
+1. **Stage 3 recovery side effects & Kue secret scrubbing are NOT implemented yet**: Stage 2 intentionally omits automated recovery/reconciliation side effects and Kue payload scrubbing on journal-denied/quarantined jobs (separate Stage 3).
+2. **Offline-only verification in Stage 2**: Stage 2 broker wiring tests run offline with deterministic in-memory stores and mocked Redis/WebSocket transport (no live MongoDB/Redis/device); end-to-end isolated loopback MongoDB replica-set + Redis integration tests for Stage 2 broker wiring remain to be executed separately.
+3. **Post-socket / wire-level TOCTOU**: as with Phase 1–3, closing post-socket replay/reordering requires Phase 5 `flexiagent` device-side revision enforcement.
+4. **Scope boundary**: Stage 2 covers legacy `tunnelEndpointReprovision` jobs only; other legacy job methods remain out of scope.

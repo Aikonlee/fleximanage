@@ -1,0 +1,1636 @@
+/** @jest-environment node */
+'use strict';
+
+const mongoose = require('mongoose');
+const { TypedError, ErrorTypes } = require('../utils/errors');
+
+// HARD GUARD: Offline tests MUST NEVER connect to default MongoDB or live Redis.
+const mockMongoConnsFactory = jest.fn(() => {
+  throw new Error('Default mongoConns() MUST NOT be called in offline Stage 2 journal tests');
+});
+jest.mock('../mongoConns', () => mockMongoConnsFactory);
+
+const mockConfigState = {
+  environment: 'testing',
+  kuePrefix: 'testq',
+  redisUrl: 'redis://127.0.0.1:6379',
+  httpsPort: 3443,
+  jobTimeout: 15000,
+  sequencePrefix: 'fw-seq',
+  sequenceExpireTime: 300,
+  deviceChannelPrefix: 'fw-dev',
+  hostChannelPrefix: 'fw-host',
+  devInfoChannelName: 'fw-dev-info',
+  connectDevicePrefix: 'fw-conn',
+  connectExpireTime: 300,
+  brokerPreDispatchFenceEnabled: false,
+  brokerOutboxRelayEnabled: false,
+  brokerCutoverGuardEnabled: false,
+  brokerLegacyReplayJournalEnabled: false
+};
+
+const mockConfigs = {
+  get: jest.fn((key, type) => {
+    const value = mockConfigState[key];
+    if (type === 'boolean') return Boolean(value);
+    if (type === 'number') return Number(value);
+    return value;
+  })
+};
+jest.mock('../configs', () => () => mockConfigs);
+
+const mockLogger = {
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+  debug: jest.fn()
+};
+jest.mock('../logging/logging', () => () => mockLogger);
+
+const queueProcessors = {};
+const mockStartQueue = jest.fn(async (deviceId, processor) => {
+  queueProcessors[deviceId] = processor;
+});
+const mockPauseQueue = jest.fn(async () => {});
+const mockDeviceQueues = {
+  startQueue: mockStartQueue,
+  pauseQueue: mockPauseQueue,
+  addJob: jest.fn(),
+  getJobById: jest.fn(async () => null),
+  registerJobRemoveCallback: jest.fn(),
+  registerJobErrorCallback: jest.fn()
+};
+jest.mock('../utils/deviceQueue', () => () => mockDeviceQueues);
+
+// Mock Connections dependencies so we can instantiate and exercise the REAL Connections
+// class (including real deviceSendMessage -> redisClient.setex -> socket.send) completely
+// offline without touching live Redis, MongoDB, or network sockets.
+const mockRedisSetex = jest.fn((key, ttl, val, cb) => {
+  if (typeof cb === 'function') cb(null, 'OK');
+});
+const mockRedisPublish = jest.fn();
+const mockRedisClient = {
+  setex: mockRedisSetex,
+  publish: mockRedisPublish,
+  auth: jest.fn(),
+  on: jest.fn(),
+  duplicate: jest.fn(() => ({
+    subscribe: jest.fn(),
+    on: jest.fn()
+  }))
+};
+jest.mock('redis', () => ({
+  createClient: jest.fn(() => mockRedisClient)
+}));
+
+jest.mock('../deviceLogic/modifyDevice', () => ({}));
+jest.mock('../deviceLogic/events', () => jest.fn());
+jest.mock('../deviceLogic/interfaceInventory', () => ({ applyInterfaceInventory: jest.fn() }));
+jest.mock('../models/organizations', () => ({}));
+jest.mock('../models/devices', () => ({
+  devices: {
+    findOneAndUpdate: jest.fn(async () => null)
+  }
+}));
+jest.mock('../models/accounts', () => ({}));
+jest.mock('../models/tunnels', () => ({}));
+jest.mock('../notifications/notifications', () => () => ({}));
+jest.mock('../deviceLogic/IKEv2', () => ({
+  getRenewBeforeExpireTime: jest.fn(),
+  queueCreateIKEv2Jobs: jest.fn()
+}));
+jest.mock('../limiters/reconfigErrors', () => ({ reconfigErrorsLimiter: {} }));
+jest.mock('../services/JobsService', () => ({}));
+
+const mockUpdateSyncStatus = jest.fn(async () => {});
+const mockUpdateSyncStatusBasedOnJobResult = jest.fn(async () => {});
+jest.mock('../deviceLogic/sync', () => ({
+  updateSyncStatus: mockUpdateSyncStatus,
+  updateSyncStatusBasedOnJobResult: mockUpdateSyncStatusBasedOnJobResult
+}));
+
+const mockDispatcherComplete = jest.fn(async () => {});
+const mockDispatcherError = jest.fn(async () => {});
+jest.mock('../deviceLogic/dispatcher', () => ({
+  complete: mockDispatcherComplete,
+  error: mockDispatcherError
+}));
+
+jest.mock('../models/deviceDispatchOutbox', () => ({
+  findOne: jest.fn(),
+  find: jest.fn(),
+  create: jest.fn(),
+  updateOne: jest.fn(),
+  updateMany: jest.fn(),
+  findOneAndUpdate: jest.fn()
+}));
+
+const realConnections = require('../websocket/Connections')();
+// Stop background ping/alert intervals created by Connections constructor so Jest exits cleanly
+if (realConnections.ping_interval) clearInterval(realConnections.ping_interval);
+if (realConnections.alert_interval) clearInterval(realConnections.alert_interval);
+
+const broker = require('../broker/broker');
+const cutoverGuard = require('../broker/cutoverGuard');
+const legacyReplayJournal = require('../broker/legacyReplayJournal');
+const {
+  LEGACY_REPLAY_JOURNAL_UNIQUE_INDEX_NAME,
+  ALLOWED_JOURNAL_DOCUMENT_FIELDS
+} = require('../models/legacyReplayJournal');
+
+function makeDuplicateKeyError (key) {
+  const err = new Error(`E11000 duplicate key error dup key: ${key}`);
+  err.name = 'MongoServerError';
+  err.code = 11000;
+  return err;
+}
+
+function makeMockQuery (executor) {
+  const opts = { readPreference: null, readConcern: null, session: null, lean: false };
+  let promise = null;
+  const run = () => {
+    if (!promise) {
+      promise = Promise.resolve().then(() => executor(opts));
+    }
+    return promise;
+  };
+  const query = {
+    read (pref) {
+      opts.readPreference = pref;
+      return query;
+    },
+    readConcern (level) {
+      opts.readConcern = level;
+      return query;
+    },
+    session (s) {
+      opts.session = s;
+      return query;
+    },
+    lean () {
+      opts.lean = true;
+      return query;
+    },
+    then (resolve, reject) {
+      return run().then(resolve, reject);
+    },
+    catch (reject) {
+      return run().catch(reject);
+    },
+    finally (cb) {
+      return run().finally(cb);
+    }
+  };
+  return query;
+}
+
+function createInMemoryCutoverStores () {
+  const cutoverDocs = [];
+  const markerDocs = [];
+  const workerDocs = [];
+
+  const db = {
+    async startSession () {
+      let inTxn = false;
+      let pendingOps = [];
+      const session = {
+        startTransaction () {
+          inTxn = true;
+          pendingOps = [];
+        },
+        inTransaction () {
+          return inTxn;
+        },
+        _stage (fn) {
+          pendingOps.push(fn);
+        },
+        async commitTransaction () {
+          if (!inTxn) throw new Error('No active transaction');
+          for (const op of pendingOps) op();
+          pendingOps = [];
+          inTxn = false;
+        },
+        async abortTransaction () {
+          pendingOps = [];
+          inTxn = false;
+        },
+        async endSession () {
+          inTxn = false;
+          pendingOps = [];
+        }
+      };
+      return session;
+    }
+  };
+
+  const matchFilter = (doc, filter) => {
+    for (const [k, v] of Object.entries(filter || {})) {
+      if (v && typeof v === 'object' && '$in' in v) {
+        if (!v.$in.includes(doc[k])) return false;
+      } else if (v && typeof v === 'object' && '$ne' in v) {
+        if (doc[k] === v.$ne) return false;
+      } else if (doc[k] !== v) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const makeStore = (docs) => ({
+    db,
+    _docs: docs,
+    findOne (filter) {
+      return makeMockQuery(() => {
+        const found = docs.find((d) => matchFilter(d, filter));
+        return found ? { ...found } : null;
+      });
+    },
+    find (filter) {
+      return makeMockQuery(() => docs.filter((d) => matchFilter(d, filter)).map((d) => ({ ...d })));
+    },
+    async create (list, opts = {}) {
+      const arr = Array.isArray(list) ? list : [list];
+      const inserted = arr.map((item) => ({ _id: new mongoose.Types.ObjectId(), ...item }));
+      const apply = () => {
+        for (const row of inserted) {
+          const isDup = row.scope && docs.some(
+            (d) => d.scope === row.scope && (!row.workerId || d.workerId === row.workerId)
+          );
+          if (isDup) {
+            throw makeDuplicateKeyError(row.scope);
+          }
+          docs.push(row);
+        }
+      };
+      if (opts && opts.session && opts.session.inTransaction()) {
+        opts.session._stage(apply);
+      } else {
+        apply();
+      }
+      return Array.isArray(list) ? inserted.map((d) => ({ ...d })) : { ...inserted[0] };
+    },
+    findOneAndUpdate (filter, update, opts = {}) {
+      return makeMockQuery(() => {
+        const idx = docs.findIndex((d) => matchFilter(d, filter));
+        if (idx === -1) {
+          if (opts && opts.upsert) {
+            const doc = {
+              _id: new mongoose.Types.ObjectId(),
+              ...(update.$setOnInsert || {}),
+              ...(update.$set || {})
+            };
+            docs.push(doc);
+            return { ...doc };
+          }
+          return null;
+        }
+        const next = { ...docs[idx], ...(update.$set || {}) };
+        docs[idx] = next;
+        return { ...next };
+      });
+    }
+  });
+
+  return {
+    cutoverStore: makeStore(cutoverDocs),
+    markerStore: makeStore(markerDocs),
+    workerStore: makeStore(workerDocs)
+  };
+}
+
+function createStage2JournalStore ({
+  indexes = [
+    { v: 2, key: { _id: 1 }, name: '_id_' },
+    {
+      v: 2,
+      key: { deploymentNamespace: 1, kueJobId: 1 },
+      name: LEGACY_REPLAY_JOURNAL_UNIQUE_INDEX_NAME,
+      unique: true
+    }
+  ],
+  onIndexes = null,
+  onFindOne = null,
+  beforeInsertCommit = null,
+  afterInsertCommit = null,
+  eventLog = null
+} = {}) {
+  const rowsByKey = new Map();
+  const recordedCreates = [];
+  const recordedReads = [];
+  const recordedIndexChecks = [];
+  let currentIndexes = Array.isArray(indexes) ? indexes.map((i) => ({ ...i })) : indexes;
+
+  const store = {
+    rowsByKey,
+    recordedCreates,
+    recordedReads,
+    recordedIndexChecks,
+    setIndexes (next) {
+      currentIndexes = Array.isArray(next) ? next.map((i) => ({ ...i })) : next;
+    },
+    collection: {
+      async indexes () {
+        if (eventLog) eventLog.push('journal:indexes');
+        recordedIndexChecks.push({ at: Date.now() });
+        if (typeof onIndexes === 'function') {
+          const override = await onIndexes({ currentIndexes });
+          if (override !== undefined) return override;
+        }
+        return currentIndexes;
+      }
+    },
+    async create (docs, options) {
+      if (eventLog) eventLog.push('journal:create:start');
+      recordedCreates.push({ docs, options });
+      if (!Array.isArray(docs) || docs.length !== 1) {
+        throw new Error('Mock journal store expects create([doc], options)');
+      }
+      const doc = docs[0];
+      const key = `${doc.deploymentNamespace}::${doc.kueJobId}`;
+
+      if (typeof beforeInsertCommit === 'function') {
+        await beforeInsertCommit({ doc, options, key, rowsByKey });
+      }
+
+      if (rowsByKey.has(key)) {
+        if (eventLog) eventLog.push('journal:create:dup');
+        throw makeDuplicateKeyError(key);
+      }
+
+      const stored = {
+        _id: new mongoose.Types.ObjectId(),
+        ...doc,
+        createdAt: doc.createdAt instanceof Date ? new Date(doc.createdAt.getTime()) : doc.createdAt
+      };
+      rowsByKey.set(key, stored);
+      if (eventLog) eventLog.push('journal:create:committed');
+
+      if (typeof afterInsertCommit === 'function') {
+        await afterInsertCommit({ doc: stored, options, key, rowsByKey });
+      }
+
+      return [{ ...stored }];
+    },
+    findOne (filter) {
+      const readRecord = {
+        filter: { ...filter },
+        readPref: null,
+        readConcern: null,
+        leanCalled: false
+      };
+      recordedReads.push(readRecord);
+
+      const executeRead = async () => {
+        if (eventLog) eventLog.push('journal:findOne');
+        if (typeof onFindOne === 'function') {
+          const override = await onFindOne({ filter, readRecord, rowsByKey });
+          if (override !== undefined) return override;
+        }
+        const key = `${filter.deploymentNamespace}::${filter.kueJobId}`;
+        const existing = rowsByKey.get(key);
+        return existing ? { ...existing } : null;
+      };
+
+      const query = {
+        read (pref) {
+          readRecord.readPref = pref;
+          return query;
+        },
+        readConcern (level) {
+          readRecord.readConcern = level;
+          return query;
+        },
+        lean () {
+          readRecord.leanCalled = true;
+          return executeRead();
+        },
+        then (resolve, reject) {
+          return executeRead().then(resolve, reject);
+        },
+        catch (reject) {
+          return executeRead().catch(reject);
+        }
+      };
+      return query;
+    }
+  };
+
+  return store;
+}
+
+const TEST_ORG = '507f1f77bcf86cd799439011';
+const TEST_DEVICE_ID = 'dev-stage2-machine-1';
+const TEST_PSK_SECRET = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+function makeScopedLegacyJob ({
+  id = '42001',
+  method = 'tunnelEndpointReprovision',
+  machineId = TEST_DEVICE_ID,
+  org = TEST_ORG,
+  tasks = [
+    {
+      entity: 'agent',
+      message: 'remove-tunnel',
+      params: { num: 1, 'crypto-key': TEST_PSK_SECRET }
+    },
+    {
+      entity: 'agent',
+      message: 'add-tunnel',
+      params: { num: 1, 'crypto-key': TEST_PSK_SECRET }
+    }
+  ],
+  sendAttempts = 0,
+  remainingAttempts = 2,
+  maxAttempts = 3
+} = {}) {
+  const job = {
+    id,
+    data: {
+      message: { tasks },
+      response: {
+        method,
+        data: {
+          tunnelId: '507f1f77bcf86cd799439022',
+          org,
+          num: 1,
+          operationId: `op-stage2-${id}`,
+          tunnelGeneration: 1,
+          action: 'reprovision',
+          side: 'deviceA',
+          deviceId: '507f1f77bcf86cd799439033',
+          machineId
+        }
+      },
+      metadata: {
+        target: machineId,
+        org,
+        username: 'admin',
+        sendAttempts
+      }
+    },
+    progress: jest.fn(),
+    state: jest.fn(),
+    save: jest.fn(),
+    attempts: jest.fn(),
+    error: jest.fn(),
+    failed: jest.fn(),
+    toJSON: jest.fn(() => ({
+      attempts: {
+        remaining: remainingAttempts,
+        max: maxAttempts
+      }
+    }))
+  };
+  return job;
+}
+
+function attachLiveSocket ({
+  machineId = TEST_DEVICE_ID,
+  org = TEST_ORG,
+  onSend = null,
+  readyState = 1,
+  eventLog = null
+} = {}) {
+  const sentFrames = [];
+  const socket = {
+    CLOSING: 2,
+    CLOSED: 3,
+    readyState,
+    send: jest.fn((rawFrame) => {
+      if (eventLog) eventLog.push('socket:send');
+      const parsed = JSON.parse(rawFrame);
+      sentFrames.push(parsed);
+      if (typeof onSend === 'function') {
+        onSend({ rawFrame, parsed, socket, sentFrames });
+      }
+    })
+  };
+  const info = {
+    org,
+    socket,
+    deviceObj: { _id: new mongoose.Types.ObjectId(), machineId }
+  };
+  const getInfoSpy = jest.spyOn(realConnections.devices, 'getDeviceInfo')
+    .mockImplementation((id) => (id === machineId ? info : undefined));
+
+  const ackFrame = (seq, reply = { ok: 1, message: 'applied', 'router-cfg-hash': 'hash-ok' }) => {
+    const entry = realConnections.msgQueue[seq];
+    if (!entry) {
+      throw new Error(`No pending msgQueue entry for seq=${seq}`);
+    }
+    clearTimeout(entry.tohandle);
+    delete realConnections.msgQueue[seq];
+    entry.resolver(reply);
+  };
+
+  const failFrame = (seq, err) => {
+    const entry = realConnections.msgQueue[seq];
+    if (!entry) {
+      throw new Error(`No pending msgQueue entry for seq=${seq}`);
+    }
+    clearTimeout(entry.tohandle);
+    delete realConnections.msgQueue[seq];
+    entry.rejecter(err);
+  };
+
+  const cleanup = () => {
+    getInfoSpy.mockRestore();
+    for (const key of Object.keys(realConnections.msgQueue)) {
+      clearTimeout(realConnections.msgQueue[key].tohandle);
+      delete realConnections.msgQueue[key];
+    }
+  };
+
+  return { socket, info, sentFrames, ackFrame, failFrame, cleanup };
+}
+
+describe(
+  'Legacy Replay Journal Stage 2: broker wiring, direct Connections, and crash injection',
+  () => {
+    let cutoverStore;
+    let markerStore;
+    let workerStore;
+    let socketHarness;
+
+    beforeEach(async () => {
+      jest.clearAllMocks();
+      mockMongoConnsFactory.mockClear();
+      broker.resetDrainState();
+      cutoverGuard.resetRuntime();
+      if (typeof legacyReplayJournal.resetRuntime === 'function') {
+        legacyReplayJournal.resetRuntime();
+      }
+
+      mockConfigState.brokerPreDispatchFenceEnabled = false;
+      mockConfigState.brokerOutboxRelayEnabled = false;
+      mockConfigState.brokerCutoverGuardEnabled = false;
+      mockConfigState.brokerLegacyReplayJournalEnabled = false;
+
+      ({ cutoverStore, markerStore, workerStore } = createInMemoryCutoverStores());
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await cutoverGuard.initializeCutoverState({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        updatedBy: 'ops',
+        reason: 'stage2-test-baseline'
+      });
+
+      socketHarness = null;
+    });
+
+    afterEach(() => {
+      if (socketHarness) {
+        socketHarness.cleanup();
+        socketHarness = null;
+      }
+      if (typeof legacyReplayJournal.resetRuntime === 'function') {
+        legacyReplayJournal.resetRuntime();
+      }
+      cutoverGuard.resetRuntime();
+    });
+
+    test(
+      'default-OFF flag in real configs.js and flag-OFF preserves legacy behavior ' +
+    'without touching journal',
+      async () => {
+        let realDefaultFlag = null;
+        jest.isolateModules(() => {
+          const saved = process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED;
+          delete process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED;
+          const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+          try {
+            const realCfg = require('../configs')('testing');
+            realDefaultFlag = realCfg.get('brokerLegacyReplayJournalEnabled', 'boolean');
+          } finally {
+            logSpy.mockRestore();
+            if (saved !== undefined) {
+              process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED = saved;
+            }
+          }
+        });
+        expect(realDefaultFlag).toBe(false);
+
+        // Configure a broken journal store with NO unique index; flag-OFF must NEVER touch it.
+        const brokenJournalStore = createStage2JournalStore({
+          indexes: [{ v: 2, key: { _id: 1 }, name: '_id_' }]
+        });
+        expect(typeof legacyReplayJournal.configureRuntime).toBe('function');
+        legacyReplayJournal.configureRuntime({
+          store: brokenJournalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-flag-off'
+        });
+
+        mockConfigState.brokerLegacyReplayJournalEnabled = false;
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        socketHarness = attachLiveSocket({
+          onSend: ({ parsed }) => {
+            setImmediate(() => socketHarness.ackFrame(parsed.seq));
+          }
+        });
+
+        const job = makeScopedLegacyJob({ id: '10001' });
+        await expect(processor(job)).resolves.toBe(true);
+        expect(socketHarness.sentFrames).toHaveLength(2);
+        expect(brokenJournalStore.recordedIndexChecks).toHaveLength(0);
+        expect(brokenJournalStore.recordedReads).toHaveLength(0);
+        expect(brokenJournalStore.recordedCreates).toHaveLength(0);
+        expect(mockMongoConnsFactory).not.toHaveBeenCalled();
+      });
+
+    test(
+      'direct Connections.deviceSendMessage NEVER writes Redis sequence before journal ' +
+    'or on dead socket',
+      async () => {
+        const eventLog = [];
+        mockRedisSetex.mockImplementation((key, ttl, val, cb) => {
+          eventLog.push('redis:setex');
+          if (typeof cb === 'function') cb(null, 'OK');
+        });
+
+        // 1) Dead socket on direct job send -> zero Redis setex, zero hook, zero socket.send
+        socketHarness = attachLiveSocket({ readyState: 3, eventLog });
+        const beforeHook = jest.fn(async () => {
+          eventLog.push('journal:beforeSocketSend');
+          return { allowed: true };
+        });
+
+        await expect(realConnections.deviceSendMessage(
+          TEST_ORG,
+          TEST_DEVICE_ID,
+          { entity: 'agent', message: 'remove-tunnel' },
+          5000,
+          '55001',
+          undefined,
+          { beforeSocketSend: beforeHook, requireDirectSocket: true }
+        )).rejects.toThrow('Socket Connection Error');
+
+        expect(beforeHook).not.toHaveBeenCalled();
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(Object.keys(realConnections.msgQueue)).toHaveLength(0);
+        socketHarness.cleanup();
+
+        // 2) Live socket, but beforeSocketSend denies -> zero Redis setex, zero socket.send
+        eventLog.length = 0;
+        mockRedisSetex.mockClear();
+        socketHarness = attachLiveSocket({ readyState: 1, eventLog });
+        const denyingHook = jest.fn(async () => {
+          eventLog.push('journal:deny');
+          throw new Error('journal denied');
+        });
+
+        await expect(realConnections.deviceSendMessage(
+          TEST_ORG,
+          TEST_DEVICE_ID,
+          { entity: 'agent', message: 'remove-tunnel' },
+          5000,
+          '55002',
+          undefined,
+          { beforeSocketSend: denyingHook, requireDirectSocket: true }
+        )).rejects.toThrow('journal denied');
+
+        expect(denyingHook).toHaveBeenCalledTimes(1);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(Object.keys(realConnections.msgQueue)).toHaveLength(0);
+        socketHarness.cleanup();
+
+        // 3) Live socket, beforeSocketSend grants -> journal -> redis:setex -> socket:send
+        eventLog.length = 0;
+        mockRedisSetex.mockClear();
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          eventLog,
+          onSend: ({ parsed }) => {
+            setImmediate(() => socketHarness.ackFrame(parsed.seq));
+          }
+        });
+        const allowingHook = jest.fn(async () => {
+          eventLog.push('journal:grant');
+          return { allowed: true };
+        });
+
+        const reply = await realConnections.deviceSendMessage(
+          TEST_ORG,
+          TEST_DEVICE_ID,
+          { entity: 'agent', message: 'remove-tunnel' },
+          5000,
+          '55003',
+          undefined,
+          { beforeSocketSend: allowingHook, requireDirectSocket: true }
+        );
+        expect(reply.ok).toBe(1);
+        expect(eventLog).toEqual(['journal:grant', 'redis:setex', 'socket:send']);
+      });
+
+    test(
+      'missing unique index, TTL index, or admission read outage fails closed before ' +
+    'any send or Redis setex',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+
+        // 1) Missing unique index -> startup, connection admission, and processor fail closed
+        const missingIdxStore = createStage2JournalStore({
+          indexes: [{ v: 2, key: { _id: 1 }, name: '_id_' }]
+        });
+        legacyReplayJournal.configureRuntime({
+          store: missingIdxStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-missing-idx'
+        });
+
+        await expect(broker.validateStartupCompatibility())
+          .rejects.toMatchObject({ code: 'JOURNAL_UNIQUE_INDEX_MISSING' });
+
+        mockStartQueue.mockClear();
+        const disconnectSpy = jest.spyOn(realConnections, 'deviceDisconnect')
+          .mockImplementation(() => {});
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(disconnectSpy).toHaveBeenCalledWith(TEST_DEVICE_ID);
+        disconnectSpy.mockRestore();
+
+        // Capture processor while index is valid, then drop index to test runtime fail-closed
+        const runtimeStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: runtimeStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-runtime-idx'
+        });
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        socketHarness = attachLiveSocket({
+          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+        });
+
+        // Drop unique index before job admission
+        runtimeStore.setIndexes([{ v: 2, key: { _id: 1 }, name: '_id_' }]);
+        const jobMissingIdx = makeScopedLegacyJob({ id: '42101' });
+        await expect(processor(jobMissingIdx))
+          .rejects.toMatchObject({ code: 'JOURNAL_UNIQUE_INDEX_MISSING', retrySafe: false });
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(runtimeStore.recordedCreates).toHaveLength(0);
+        expect(jobMissingIdx.save).not.toHaveBeenCalled();
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+
+        // TTL index present on collection -> fails closed
+        runtimeStore.setIndexes([
+          { v: 2, key: { _id: 1 }, name: '_id_' },
+          {
+            v: 2,
+            key: { deploymentNamespace: 1, kueJobId: 1 },
+            name: LEGACY_REPLAY_JOURNAL_UNIQUE_INDEX_NAME,
+            unique: true,
+            expireAfterSeconds: 3600
+          }
+        ]);
+        const jobTtlIdx = makeScopedLegacyJob({ id: '42102' });
+        await expect(processor(jobTtlIdx))
+          .rejects.toMatchObject({ code: 'JOURNAL_TTL_INDEX_FORBIDDEN', retrySafe: false });
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(runtimeStore.recordedCreates).toHaveLength(0);
+
+        // 2) Admission read outage -> fails closed before any send, Redis setex, or insert
+        const readOutageStore = createStage2JournalStore({
+          onFindOne: async () => {
+            const err = new Error('MongoNetworkTimeoutError: read primary timed out');
+            err.name = 'MongoNetworkTimeoutError';
+            throw err;
+          }
+        });
+        legacyReplayJournal.configureRuntime({
+          store: readOutageStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-read-outage'
+        });
+
+        const jobReadOutage = makeScopedLegacyJob({ id: '42103' });
+        await expect(processor(jobReadOutage))
+          .rejects.toMatchObject({ code: 'JOURNAL_READ_FAILED', retrySafe: false });
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(readOutageStore.recordedCreates).toHaveLength(0);
+        expect(jobReadOutage.save).not.toHaveBeenCalled();
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+      });
+
+    test(
+      'admission reads durable tombstone regardless of cutover epoch ' +
+    '(legacy epoch 0 AND draining epoch 1)',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-admission-check'
+        });
+
+        // Seed existing durable tombstone for job 42201
+        await legacyReplayJournal.acquireLegacyReplayPermit({
+          store: journalStore,
+          deploymentNamespace: 'testing:testq',
+          kueJobId: '42201',
+          ownerId: 'prior-worker-1'
+        });
+        journalStore.recordedCreates.length = 0;
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+        socketHarness = attachLiveSocket();
+
+        // Case A: cutover guard flag OFF, epoch 0 (legacy) -> reads tombstone & denies dup
+        const dupEpoch0Job = makeScopedLegacyJob({ id: '42201' });
+        await expect(processor(dupEpoch0Job)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+          replayBlocked: true,
+          journalDenied: true,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+        expect(journalStore.recordedReads.length).toBeGreaterThanOrEqual(1);
+        expect(journalStore.recordedReads[0].readPref).toBe('primary');
+        expect(journalStore.recordedReads[0].readConcern).toBe('majority');
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(dupEpoch0Job.save).not.toHaveBeenCalled();
+        expect(dupEpoch0Job.state).not.toHaveBeenCalledWith('inactive');
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+
+        // Case B: cutover draining (epoch 1) with cutover guard ON -> still reads tombstone
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'advance-for-epoch-test'
+        });
+
+        journalStore.recordedReads.length = 0;
+        const dupEpoch1Job = makeScopedLegacyJob({ id: '42201' });
+        await expect(processor(dupEpoch1Job)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+          replayBlocked: true,
+          journalDenied: true
+        });
+        expect(journalStore.recordedReads).toHaveLength(1);
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+      });
+
+    test(
+      'first-task proven pre-socket disconnect stays retryable BEFORE journal ' +
+    '(no tombstone, no job.save, no setex)',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-presocket'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        // Device socket is disconnected during attempt 1
+        socketHarness = attachLiveSocket({ readyState: 3 });
+        const job = makeScopedLegacyJob({ id: '42301', sendAttempts: 0 });
+
+        const firstResult = await processor(job);
+        expect(firstResult).toBe(false);
+        expect(job.data.metadata.sendAttempts).toBe(1);
+        expect(job.data.metadata.ambiguous).not.toBe(true);
+        expect(job.state).toHaveBeenCalledWith('inactive');
+        // NO full Kue job.save on journal-enabled path
+        expect(job.save).not.toHaveBeenCalled();
+        expect(job.failed).not.toHaveBeenCalled();
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(journalStore.rowsByKey.size).toBe(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(socketHarness.sentFrames).toHaveLength(0);
+
+        // Device reconnects -> retry succeeds cleanly with 1 tombstone and 2 sent tasks
+        socketHarness.cleanup();
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+        });
+
+        const retryResult = await processor(job);
+        expect(retryResult).toBe(true);
+        expect(journalStore.recordedCreates).toHaveLength(1);
+        expect(journalStore.rowsByKey.size).toBe(1);
+        expect(socketHarness.sentFrames).toHaveLength(2);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(2);
+        expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
+        expect(job.save).not.toHaveBeenCalled();
+
+        // Tombstone kept forever -> subsequent replay denied with zero sends
+        const replayJob = makeScopedLegacyJob({ id: '42301' });
+        await expect(processor(replayJob)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+          replayBlocked: true
+        });
+        expect(socketHarness.sentFrames).toHaveLength(2);
+      });
+
+    test(
+      'crash injection BEFORE insert leaves zero tombstone and allows clean retry ' +
+    'on restarted worker',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        let indexChecks = 0;
+        const journalStore = createStage2JournalStore({
+          onIndexes: async () => {
+            indexChecks += 1;
+            // Admission check #1 passes; crash injected at pre-insert check #2 BEFORE create()
+            if (indexChecks === 2) {
+              throw new Error('INJECTED_CRASH_BEFORE_INSERT');
+            }
+            return undefined;
+          }
+        });
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-crash-pre-insert-1'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+        });
+
+        const jobAttempt1 = makeScopedLegacyJob({ id: '42401' });
+        await expect(processor(jobAttempt1)).rejects.toMatchObject({
+          code: 'JOURNAL_UNIQUE_INDEX_UNVERIFIED',
+          retrySafe: false
+        });
+
+        expect(journalStore.recordedCreates).toHaveLength(0);
+        expect(journalStore.rowsByKey.size).toBe(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(jobAttempt1.save).not.toHaveBeenCalled();
+
+        // Restarted worker retries cleanly since no tombstone was ever written
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-crash-pre-insert-2'
+        });
+        const jobAttempt2 = makeScopedLegacyJob({ id: '42401' });
+        await expect(processor(jobAttempt2)).resolves.toBe(true);
+        expect(journalStore.recordedCreates).toHaveLength(1);
+        expect(socketHarness.sentFrames).toHaveLength(2);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(2);
+      });
+
+    test(
+      'crash injection AFTER insert BEFORE socket quarantines ' +
+    '(zero socket send, zero setex, tombstone retained, replay blocked)',
+      async () => {
+        const eventLog = [];
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        mockRedisSetex.mockImplementation((key, ttl, val, cb) => {
+          eventLog.push('redis:setex');
+          if (typeof cb === 'function') cb(null, 'OK');
+        });
+
+        socketHarness = attachLiveSocket({ readyState: 1, eventLog });
+
+        const journalStore = createStage2JournalStore({
+          eventLog,
+          afterInsertCommit: async () => {
+          // Simulate socket dropping / crash strictly AFTER majority+j commit & BEFORE socket.send
+            socketHarness.socket.readyState = 3;
+          }
+        });
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-crash-after-insert-1'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        const job = makeScopedLegacyJob({ id: '42501', sendAttempts: 0 });
+        await expect(processor(job)).rejects.toMatchObject({
+          message: 'Socket Connection Error',
+          journalArmed: true,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        // After arming, even 'Socket Connection Error' MUST quarantine (no retry/job.save)!
+        expect(journalStore.recordedCreates).toHaveLength(1);
+        expect(journalStore.recordedCreates[0].options).toEqual({
+          writeConcern: { w: 'majority', j: true }
+        });
+        expect(journalStore.rowsByKey.size).toBe(1);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(job.state).not.toHaveBeenCalledWith('inactive');
+        expect(job.save).not.toHaveBeenCalled();
+        expect(job.attempts).toHaveBeenCalledWith(1);
+        expect(job.failed).toHaveBeenCalled();
+
+        // Restarted worker with fresh memory & live socket MUST deny replay at admission
+        socketHarness.socket.readyState = 1;
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-crash-after-insert-2'
+        });
+        const replayJob = makeScopedLegacyJob({ id: '42501' });
+        await expect(processor(replayJob)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+          replayBlocked: true,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+      });
+
+    test(
+      'crash injection AFTER socket send BEFORE ACK quarantines, retains tombstone, ' +
+    'and blocks restarted replay',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const eventLog = [];
+        mockRedisSetex.mockImplementation((key, ttl, val, cb) => {
+          eventLog.push('redis:setex');
+          if (typeof cb === 'function') cb(null, 'OK');
+        });
+
+        const journalStore = createStage2JournalStore({ eventLog });
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-crash-after-socket-1'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          eventLog,
+          onSend: ({ parsed }) => {
+            // Task 1 crossed the wire, then crash/timeout before ACK
+            setImmediate(() => {
+              socketHarness.failFrame(
+                parsed.seq,
+                new TypedError(ErrorTypes.TIMEOUT, 'Send Timeout')
+              );
+            });
+          }
+        });
+
+        const job = makeScopedLegacyJob({ id: '42601' });
+        await expect(processor(job)).rejects.toMatchObject({
+          message: 'Send Timeout',
+          journalArmed: true,
+          sendAttempted: true,
+          sentTaskCount: 0,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        // Strict ordering: journal insert committed strictly BEFORE redis:setex and socket:send
+        expect(eventLog.indexOf('journal:create:committed'))
+          .toBeLessThan(eventLog.indexOf('redis:setex'));
+        expect(eventLog.indexOf('redis:setex'))
+          .toBeLessThan(eventLog.indexOf('socket:send'));
+        expect(socketHarness.sentFrames).toHaveLength(1);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(1);
+        expect(journalStore.rowsByKey.size).toBe(1);
+        expect(job.state).not.toHaveBeenCalledWith('inactive');
+        expect(job.save).not.toHaveBeenCalled();
+        expect(job.attempts).toHaveBeenCalledWith(1);
+        expect(job.failed).toHaveBeenCalled();
+
+        // Restarted worker with fresh memory MUST deny replay at admission with zero new sends
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-crash-after-socket-2'
+        });
+        const replayJob = makeScopedLegacyJob({ id: '42601' });
+        await expect(processor(replayJob)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+          replayBlocked: true
+        });
+        expect(socketHarness.sentFrames).toHaveLength(1);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(1);
+      });
+
+    test(
+      'Task 1 ACK then Task 2 cutover reject sends Task 1 once, blocks Task 2, ' +
+    'quarantines, and blocks replay',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        mockConfigState.brokerCutoverGuardEnabled = true;
+
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-task2-cutover'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        let task1Seq = null;
+        let resolveTask1Sent;
+        const task1SentPromise = new Promise((resolve) => { resolveTask1Sent = resolve; });
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          onSend: ({ parsed }) => {
+            task1Seq = parsed.seq;
+            resolveTask1Sent(parsed.seq);
+          }
+        });
+
+        const job = makeScopedLegacyJob({ id: '42701' });
+        const runPromise = processor(job);
+
+        // Wait for Task 1 frame to be sent
+        await task1SentPromise;
+        expect(task1Seq).toBeTruthy();
+        expect(socketHarness.sentFrames).toHaveLength(1);
+        expect(journalStore.recordedCreates).toHaveLength(1);
+
+        // Advance cutover legacy -> draining before Task 2 executes
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'draining-between-task1-and-task2'
+        });
+
+        // Deliver Task 1 ACK
+        socketHarness.ackFrame(task1Seq, { ok: 1, message: 'removed', 'router-cfg-hash': 'h1' });
+
+        await expect(runPromise).rejects.toMatchObject({
+          code: 'CUTOVER_LEGACY_CONSUMER_BLOCKED',
+          cutoverBlocked: true,
+          journalArmed: true,
+          sentTaskCount: 1,
+          totalTaskCount: 2,
+          taskIndex: 2,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        // Task 2 NEVER sent, journal NEVER re-inserted, NO job.save
+        expect(socketHarness.sentFrames).toHaveLength(1);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(1);
+        expect(journalStore.recordedCreates).toHaveLength(1);
+        expect(journalStore.rowsByKey.size).toBe(1);
+        expect(job.state).not.toHaveBeenCalledWith('inactive');
+        expect(job.save).not.toHaveBeenCalled();
+        expect(job.attempts).toHaveBeenCalledWith(1);
+        expect(job.failed).toHaveBeenCalled();
+
+        // Subsequent replay attempt denied at admission with zero sends
+        const replayJob = makeScopedLegacyJob({ id: '42701' });
+        await expect(processor(replayJob)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+          replayBlocked: true
+        });
+        expect(socketHarness.sentFrames).toHaveLength(1);
+      });
+
+    test(
+      'concurrent workers racing past admission: ONLY confirmed first caller sends ' +
+    '(tasks 1 & 2); loser denies with zero sends/setex',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+
+        // Barrier #1: synchronize both workers at admission findOne so BOTH see { exists: false }
+        let readWaiters = 0;
+        let releaseReads;
+        const readBarrier = new Promise((resolve) => { releaseReads = resolve; });
+
+        // Barrier #2: synchronize both workers at create() so BOTH race on the unique index
+        let createWaiters = 0;
+        let releaseCreates;
+        const createBarrier = new Promise((resolve) => { releaseCreates = resolve; });
+
+        const journalStore = createStage2JournalStore({
+          onFindOne: async () => {
+            readWaiters += 1;
+            if (readWaiters === 2) releaseReads();
+            await readBarrier;
+            return undefined;
+          },
+          beforeInsertCommit: async () => {
+            createWaiters += 1;
+            if (createWaiters === 2) releaseCreates();
+            await createBarrier;
+          }
+        });
+
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-concurrent-race'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+        });
+
+        const jobA = makeScopedLegacyJob({ id: '42801' });
+        const jobB = makeScopedLegacyJob({ id: '42801' });
+
+        const [resA, resB] = await Promise.allSettled([
+          processor(jobA),
+          processor(jobB)
+        ]);
+
+        const fulfilled = [resA, resB].filter((r) => r.status === 'fulfilled');
+        const rejected = [resA, resB].filter((r) => r.status === 'rejected');
+        expect(fulfilled).toHaveLength(1);
+        expect(fulfilled[0].value).toBe(true);
+        expect(rejected).toHaveLength(1);
+        expect(rejected[0].reason).toMatchObject({
+          code: 'LEGACY_REPLAY_DUPLICATE_CLAIM',
+          journalDenied: true,
+          replayBlocked: true,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        // ONLY the winning worker sent Task 1 and Task 2 (2 frames, 2 setex, 1 tombstone)
+        expect(socketHarness.sentFrames).toHaveLength(2);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(2);
+        expect(journalStore.rowsByKey.size).toBe(1);
+        // Loser MUST NOT call dispatcher.error (would corrupt active winning worker!)
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+        expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
+        expect(jobA.save).not.toHaveBeenCalled();
+        expect(jobB.save).not.toHaveBeenCalled();
+
+        // Verify stored journal document contains ONLY allowlisted metadata and zero secrets
+        const storedDoc = Array.from(journalStore.rowsByKey.values())[0];
+        expect(Object.keys(storedDoc).sort()).toEqual([...ALLOWED_JOURNAL_DOCUMENT_FIELDS].sort());
+        expect(JSON.stringify(storedDoc)).not.toContain(TEST_PSK_SECRET);
+
+        // Verify journal log entries contain zero secrets
+        const allLogCalls = [
+          ...mockLogger.info.mock.calls,
+          ...mockLogger.warn.mock.calls,
+          ...mockLogger.error.mock.calls
+        ];
+        for (const [msg, meta] of allLogCalls) {
+          if (/legacy replay journal/i.test(String(msg))) {
+            expect(JSON.stringify(meta || {})).not.toContain(TEST_PSK_SECRET);
+          }
+        }
+      });
+
+    test(
+      'lost-reply unknown insert outcome fails closed, quarantines, and denies ' +
+    'subsequent retries with zero sends',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        let firstInsert = true;
+        const journalStore = createStage2JournalStore({
+          afterInsertCommit: async () => {
+            if (firstInsert) {
+              firstInsert = false;
+              const err = new Error('MongoNetworkTimeoutError: lost reply after majority commit');
+              err.name = 'MongoNetworkTimeoutError';
+              throw err;
+            }
+          }
+        });
+
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-lost-reply'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+        socketHarness = attachLiveSocket();
+
+        const job1 = makeScopedLegacyJob({ id: '42901' });
+        await expect(processor(job1)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_UNKNOWN_CLAIM',
+          journalDenied: true,
+          journalArmed: true,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        // Zero socket sends, zero Redis setex, zero job.save, tombstone committed & retained
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(journalStore.rowsByKey.size).toBe(1);
+        expect(job1.save).not.toHaveBeenCalled();
+        expect(job1.state).not.toHaveBeenCalledWith('inactive');
+        expect(job1.attempts).toHaveBeenCalledWith(1);
+        expect(job1.failed).toHaveBeenCalled();
+
+        // Retry by SAME owner MUST deny at admission (no matching-owner replay grant)
+        const job2 = makeScopedLegacyJob({ id: '42901' });
+        await expect(processor(job2)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_TOMBSTONE_EXISTS',
+          replayBlocked: true
+        });
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+      });
+
+    test(
+      'Tasks 2+ allowed ONLY for original in-memory permit after prior ACK; ' +
+    'Task 2 failure aborts Task 3 and quarantines',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-multitask'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        // 1) 3-task happy path: 1 insert on Task 1, Tasks 2 & 3 use original local permit
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+        });
+
+        const threeTaskJob = makeScopedLegacyJob({
+          id: '43001',
+          tasks: [
+            { entity: 'agent', message: 'step-1' },
+            { entity: 'agent', message: 'step-2' },
+            { entity: 'agent', message: 'step-3' }
+          ]
+        });
+
+        await expect(processor(threeTaskJob)).resolves.toBe(true);
+        expect(journalStore.recordedCreates).toHaveLength(1);
+        expect(socketHarness.sentFrames).toHaveLength(3);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(3);
+        expect(threeTaskJob.save).not.toHaveBeenCalled();
+
+        // 2) Task 1 ACKs, Task 2 returns non-OK ACK -> Task 3 MUST NOT send, job quarantines
+        socketHarness.cleanup();
+        mockRedisSetex.mockClear();
+        let frameIndex = 0;
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          onSend: ({ parsed }) => {
+            frameIndex += 1;
+            setImmediate(() => {
+              if (frameIndex === 1) {
+                socketHarness.ackFrame(
+                  parsed.seq,
+                  { ok: 1, message: 't1-ok', 'router-cfg-hash': 'h1' }
+                );
+              } else {
+                socketHarness.ackFrame(parsed.seq, { ok: 0, message: { reason: 't2-failed' } });
+              }
+            });
+          }
+        });
+
+        const partialFailJob = makeScopedLegacyJob({
+          id: '43002',
+          tasks: [
+            { entity: 'agent', message: 'step-1' },
+            { entity: 'agent', message: 'step-2' },
+            { entity: 'agent', message: 'step-3' }
+          ]
+        });
+
+        await expect(processor(partialFailJob)).rejects.toMatchObject({
+          journalArmed: true,
+          sentTaskCount: 1,
+          totalTaskCount: 3,
+          taskIndex: 2,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+        expect(socketHarness.sentFrames).toHaveLength(2);
+        expect(mockRedisSetex).toHaveBeenCalledTimes(2);
+        expect(partialFailJob.save).not.toHaveBeenCalled();
+        expect(partialFailJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(partialFailJob.attempts).toHaveBeenCalledWith(1);
+        expect(partialFailJob.failed).toHaveBeenCalled();
+      });
+
+    test(
+      'non-scoped legacy jobs are unaffected when scoped legacy replay journal flag is ON',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-nonscoped'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+
+        socketHarness = attachLiveSocket({
+          readyState: 1,
+          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+        });
+
+        const nonScopedJob = makeScopedLegacyJob({ id: 'non-scoped-modify', method: 'modify' });
+        await expect(processor(nonScopedJob)).resolves.toBe(true);
+        expect(socketHarness.sentFrames).toHaveLength(2);
+        expect(journalStore.recordedReads).toHaveLength(0);
+        expect(journalStore.recordedCreates).toHaveLength(0);
+      });
+
+    test(
+      'verifyLegacyReplayJournalUniqueIndex rejects non-unique, partial, sparse, ' +
+    'reversed-key, and unsupported stores',
+      async () => {
+        const badIndexCases = [
+          [{ v: 2, key: { deploymentNamespace: 1, kueJobId: 1 }, name: 'non_uniq', unique: false }],
+          [{
+            v: 2,
+            key: { deploymentNamespace: 1, kueJobId: 1 },
+            name: 'partial_uniq',
+            unique: true,
+            partialFilterExpression: { status: 'claimed' }
+          }],
+          [{
+            v: 2,
+            key: { deploymentNamespace: 1, kueJobId: 1 },
+            name: 'sparse_uniq',
+            unique: true,
+            sparse: true
+          }],
+          [{
+            v: 2,
+            key: { kueJobId: 1, deploymentNamespace: 1 },
+            name: 'wrong_order',
+            unique: true
+          }]
+        ];
+
+        for (const indexes of badIndexCases) {
+          const store = createStage2JournalStore({ indexes });
+          await expect(legacyReplayJournal.verifyLegacyReplayJournalUniqueIndex({ store }))
+            .rejects.toMatchObject({ code: 'JOURNAL_UNIQUE_INDEX_MISSING' });
+        }
+
+        await expect(legacyReplayJournal.verifyLegacyReplayJournalUniqueIndex({ store: {} }))
+          .rejects.toMatchObject({ code: 'JOURNAL_INDEX_VERIFICATION_UNSUPPORTED' });
+      });
+
+    test(
+      'direct Connections.deviceSendMessage rejects without Redis setex if socket dies ' +
+    'during await beforeSocketSend',
+      async () => {
+        socketHarness = attachLiveSocket({ readyState: 1 });
+        mockRedisSetex.mockClear();
+
+        const dropDuringHook = jest.fn(async () => {
+          socketHarness.socket.readyState = 3;
+          return { allowed: true };
+        });
+
+        await expect(realConnections.deviceSendMessage(
+          TEST_ORG,
+          TEST_DEVICE_ID,
+          { entity: 'agent', message: 'remove-tunnel' },
+          5000,
+          '55099',
+          undefined,
+          { beforeSocketSend: dropDuringHook, requireDirectSocket: true }
+        )).rejects.toThrow('Socket Connection Error');
+
+        expect(dropDuringHook).toHaveBeenCalledTimes(1);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(Object.keys(realConnections.msgQueue)).toHaveLength(0);
+      });
+
+    test(
+      'post-insert worker heartbeat loss before socket quarantines with zero ' +
+    'setex/socket send and blocks replay',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        mockConfigState.brokerCutoverGuardEnabled = true;
+
+        cutoverGuard.setWorkerLifecycleHealth(cutoverGuard.SCOPED_REPROVISION_SCOPE, {
+          active: true,
+          registered: true,
+          healthy: true,
+          draining: false,
+          stopped: false,
+          workerId: 'worker-health-post-insert',
+          lastSuccessfulHeartbeatAt: Date.now(),
+          heartbeatTimeoutMs: 30000
+        });
+
+        const journalStore = createStage2JournalStore({
+          afterInsertCommit: async () => {
+            // Worker loses DB heartbeat strictly after journal commit and before socket.send
+            cutoverGuard.setWorkerLifecycleHealth(cutoverGuard.SCOPED_REPROVISION_SCOPE, {
+              healthy: false,
+              lastErrorCode: 'WORKER_HEARTBEAT_LOST',
+              lastErrorMessage: 'Mongo heartbeat lost'
+            });
+          }
+        });
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-health-post-insert'
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+        socketHarness = attachLiveSocket({ readyState: 1 });
+
+        const job = makeScopedLegacyJob({ id: '43101' });
+        await expect(processor(job)).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_LOST',
+          healthGateBlocked: true,
+          journalArmed: true,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+        expect(journalStore.rowsByKey.size).toBe(1);
+        expect(job.save).not.toHaveBeenCalled();
+        expect(job.state).not.toHaveBeenCalledWith('inactive');
+        expect(job.attempts).toHaveBeenCalledWith(1);
+        expect(job.failed).toHaveBeenCalled();
+      });
+  });

@@ -22,7 +22,8 @@ const {
   ensureLegacyReplayRecoveryIndex,
   readLegacyReplayRecovery,
   reserveLegacyReplayRecovery,
-  retireLegacyReplayRecovery
+  retireLegacyReplayRecovery,
+  holdLegacyReplayRecovery
 } = require('../broker/legacyReplayRecovery');
 const {
   isAuthenticLocalPermit,
@@ -327,6 +328,103 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
     });
     expect(Journal.collection.insertOne).not.toHaveBeenCalled();
     expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  test('holds only the exact unminted armed recovery with majority+j', async () => {
+    const heldRecord = { ...identity, status: 'held', version: 3 };
+    const recoveryStore = {
+      collection: {
+        indexes: jest.fn(async () =>
+          makeIndexList('uniq_deploymentNamespace_kueJobId')
+        )
+      },
+      findOneAndUpdate: jest.fn(async () => heldRecord)
+    };
+
+    const result = await holdLegacyReplayRecovery({
+      recoveryStore,
+      identity,
+      expectedVersion: 2
+    });
+
+    expect(recoveryStore.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        ...identity,
+        status: 'armed',
+        permitMintedAt: null,
+        version: 2
+      },
+      {
+        $set: { status: 'held', disposition: 'manual_review' },
+        $inc: { version: 1 }
+      },
+      {
+        new: true,
+        runValidators: true,
+        writeConcern: { w: 'majority', j: true }
+      }
+    );
+    expect(result).toEqual({
+      status: 'held',
+      held: true,
+      version: 3,
+      sendAllowed: false,
+      integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+    });
+  });
+
+  test('denies a hold when the armed recovery compare-and-set does not match', async () => {
+    const recoveryStore = {
+      collection: {
+        indexes: jest.fn(async () =>
+          makeIndexList('uniq_deploymentNamespace_kueJobId')
+        )
+      },
+      findOneAndUpdate: jest.fn(async () => null)
+    };
+
+    await expect(holdLegacyReplayRecovery({
+      recoveryStore,
+      identity,
+      expectedVersion: 1
+    })).resolves.toEqual({
+      status: 'denied',
+      held: false,
+      reason: 'armed_hold_cas_failed'
+    });
+  });
+
+  test('returns unknown without throwing when the hold write is uncertain', async () => {
+    const recoveryStore = {
+      collection: {
+        indexes: jest.fn(async () =>
+          makeIndexList('uniq_deploymentNamespace_kueJobId')
+        )
+      },
+      findOneAndUpdate: jest.fn().mockRejectedValue(
+        Object.assign(new Error('write concern acknowledgement lost'), {
+          name: 'MongoWriteConcernError'
+        })
+      )
+    };
+
+    await expect(holdLegacyReplayRecovery({
+      recoveryStore,
+      identity,
+      expectedVersion: 1
+    })).resolves.toEqual({
+      status: 'unknown',
+      held: null,
+      reason: 'hold_write_unknown'
+    });
+  });
+
+  test('rejects an invalid hold expected version', async () => {
+    await expect(holdLegacyReplayRecovery({
+      recoveryStore: {},
+      identity,
+      expectedVersion: Number.MAX_SAFE_INTEGER
+    })).rejects.toMatchObject({ code: 'INVALID_RECOVERY_VERSION' });
   });
 
   test('denies a duplicate tombstone claim without advancing the reservation', async () => {

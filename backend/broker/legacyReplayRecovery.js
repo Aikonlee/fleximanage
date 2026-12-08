@@ -624,6 +624,82 @@ async function retireLegacyReplayRecovery ({
   return Object.freeze({ status: 'retired', retired: true, version: expectedVersion + 1 });
 }
 
+async function holdLegacyReplayRecovery ({
+  recoveryStore = null,
+  identity,
+  expectedVersion
+} = {}) {
+  const normalized = normalizeIdentity(identity);
+  if (
+    !Number.isSafeInteger(expectedVersion) ||
+    expectedVersion < 0 ||
+    expectedVersion === Number.MAX_SAFE_INTEGER
+  ) {
+    throw new LegacyReplayRecoveryError(
+      'expectedVersion must be a non-negative safe integer below Number.MAX_SAFE_INTEGER',
+      { code: 'INVALID_RECOVERY_VERSION', status: 400 }
+    );
+  }
+  const store = recoveryStore || getLegacyReplayRecoveryModel();
+  if (!store || typeof store.findOneAndUpdate !== 'function') {
+    throw new LegacyReplayRecoveryError('Recovery store is unavailable', {
+      code: 'RECOVERY_STORE_UNAVAILABLE'
+    });
+  }
+  await assertUniqueIndex(
+    store,
+    LEGACY_REPLAY_RECOVERY_UNIQUE_INDEX_NAME,
+    ['deploymentNamespace', 'kueJobId'],
+    'LegacyReplayRecovery'
+  );
+  let held;
+  try {
+    held = await store.findOneAndUpdate(
+      {
+        ...identityQuery(normalized),
+        status: 'armed',
+        permitMintedAt: null,
+        version: expectedVersion
+      },
+      {
+        $set: { status: 'held', disposition: 'manual_review' },
+        $inc: { version: 1 }
+      },
+      {
+        new: true,
+        runValidators: true,
+        writeConcern: {
+          w: RECOVERY_WRITE_CONCERN.w,
+          j: RECOVERY_WRITE_CONCERN.j
+        }
+      }
+    );
+  } catch (err) {
+    if (isUncertainWriteError(err)) {
+      return Object.freeze({
+        status: 'unknown',
+        held: null,
+        reason: 'hold_write_unknown'
+      });
+    }
+    throw err;
+  }
+  if (!held) {
+    return Object.freeze({
+      status: 'denied',
+      held: false,
+      reason: 'armed_hold_cas_failed'
+    });
+  }
+  return Object.freeze({
+    status: 'held',
+    held: true,
+    version: expectedVersion + 1,
+    sendAllowed: false,
+    integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+  });
+}
+
 module.exports = {
   IDENTITY_FIELDS,
   LegacyReplayRecoveryError,
@@ -633,5 +709,6 @@ module.exports = {
   reserveLegacyReplayRecovery,
   armLegacyReplayRecovery,
   retireLegacyReplayRecovery,
+  holdLegacyReplayRecovery,
   isUnknownTransactionCommitResult
 };

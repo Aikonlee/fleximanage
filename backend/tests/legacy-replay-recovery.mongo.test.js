@@ -22,6 +22,7 @@ let ensureLegacyReplayRecoveryIndex;
 let readLegacyReplayRecovery;
 let reserveLegacyReplayRecovery;
 let retireLegacyReplayRecovery;
+let holdLegacyReplayRecovery;
 let isAuthenticLocalPermit;
 let mintLegacyReplayPermitForCommittedClaim;
 let prepareLegacyReplayRecoveryPermit;
@@ -40,7 +41,8 @@ if (testUrl) {
     ensureLegacyReplayRecoveryIndex,
     readLegacyReplayRecovery,
     reserveLegacyReplayRecovery,
-    retireLegacyReplayRecovery
+    retireLegacyReplayRecovery,
+    holdLegacyReplayRecovery
   } = require('../broker/legacyReplayRecovery'));
   ({
     isAuthenticLocalPermit,
@@ -268,6 +270,101 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
         permit: null
       });
     });
+
+  test('holds an unminted armed recovery and prevents future permit preparation', async () => {
+    const identity = makeIdentity(93001);
+    await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    const armed = await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+
+    const held = await holdLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      identity,
+      expectedVersion: armed.version
+    });
+    expect(held).toMatchObject({
+      status: 'held',
+      held: true,
+      version: 2,
+      sendAllowed: false
+    });
+
+    const persisted = await Recovery.findOne({
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId
+    }).lean();
+    expect(persisted).toMatchObject({
+      status: 'held',
+      disposition: 'manual_review',
+      version: 2,
+      permitMintedAt: null
+    });
+
+    const prepared = await prepareLegacyReplayRecoveryPermit({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity
+    });
+    expect(prepared).toMatchObject({
+      granted: false,
+      permit: null,
+      reason: 'recovery_not_armed',
+      status: 'held'
+    });
+
+    await expect(holdLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      identity,
+      expectedVersion: 2
+    })).resolves.toEqual({
+      status: 'denied',
+      held: false,
+      reason: 'armed_hold_cas_failed'
+    });
+  });
+
+  test('does not hold or revoke an armed recovery after permit minting', async () => {
+    const identity = makeIdentity(93002);
+    await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    const armed = await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+    const minted = await mintLegacyReplayPermitForCommittedClaim({
+      store: Journal,
+      recoveryStore: Recovery,
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId,
+      ownerId: identity.ownerExecutionToken
+    });
+    expect(minted.granted).toBe(true);
+
+    await expect(holdLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      identity,
+      expectedVersion: armed.version
+    })).resolves.toEqual({
+      status: 'denied',
+      held: false,
+      reason: 'armed_hold_cas_failed'
+    });
+
+    const persisted = await Recovery.findOne({
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId
+    }).lean();
+    expect(persisted.status).toBe('armed');
+    expect(persisted.permitMintedAt).toBeInstanceOf(Date);
+  });
 
   test('serializes concurrent retirement and claim without a partial tombstone', async () => {
     const identity = makeIdentity(92002);

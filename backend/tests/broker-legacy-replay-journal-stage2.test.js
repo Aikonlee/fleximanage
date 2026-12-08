@@ -1142,6 +1142,80 @@ describe(
       });
 
     test(
+      'journal flag without recovery selects the local journal permit',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        mockConfigState.brokerLegacyReplayRecoveryEnabled = false;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-journal-only'
+        });
+
+        const acquirePermitSpy = jest.spyOn(
+          legacyReplayJournal,
+          'acquireLegacyReplayPermit'
+        );
+
+        try {
+          await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+          const processor = queueProcessors[TEST_DEVICE_ID];
+          socketHarness = attachLiveSocket({
+            onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+          });
+          const job = makeScopedLegacyJob({ id: '42402' });
+
+          await expect(processor(job)).resolves.toBe(true);
+
+          expect(acquirePermitSpy).toHaveBeenCalledTimes(1);
+          expect(mockPrepareLegacyReplayRecoveryPermit).not.toHaveBeenCalled();
+          expect(journalStore.recordedCreates).toHaveLength(1);
+          expect(journalStore.rowsByKey.size).toBe(1);
+          expect(socketHarness.sentFrames).toHaveLength(2);
+        } finally {
+          acquirePermitSpy.mockRestore();
+        }
+      });
+
+    test(
+      'recovery coordinator permit without local authenticity is denied before sending',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        mockConfigState.brokerLegacyReplayRecoveryEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-recovery-deny'
+        });
+        mockPrepareLegacyReplayRecoveryPermit.mockResolvedValue({
+          granted: true,
+          outcome: 'granted',
+          permit: { permitId: 'not-authentic' }
+        });
+
+        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+        const processor = queueProcessors[TEST_DEVICE_ID];
+        socketHarness = attachLiveSocket({
+          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+        });
+        const job = makeScopedLegacyJob({ id: '42403' });
+
+        await expect(processor(job)).rejects.toMatchObject({
+          code: 'LEGACY_REPLAY_UNKNOWN_CLAIM',
+          journalDenied: true,
+          retrySafe: false
+        });
+
+        expect(mockPrepareLegacyReplayRecoveryPermit).toHaveBeenCalledTimes(1);
+        expect(socketHarness.sentFrames).toHaveLength(0);
+        expect(mockRedisSetex).not.toHaveBeenCalled();
+      });
+
+    test(
       'crash injection BEFORE insert leaves zero tombstone and allows clean retry ' +
     'on restarted worker',
       async () => {

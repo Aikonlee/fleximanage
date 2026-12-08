@@ -10,6 +10,12 @@ const mockMongoConnsFactory = jest.fn(() => {
 });
 jest.mock('../mongoConns', () => mockMongoConnsFactory);
 
+const mockPrepareLegacyReplayRecoveryPermit = jest.fn();
+jest.mock('../broker/legacyReplayRecoveryPermit', () => ({
+  prepareLegacyReplayRecoveryPermit: (...args) =>
+    mockPrepareLegacyReplayRecoveryPermit(...args)
+}));
+
 const mockConfigState = {
   environment: 'testing',
   kuePrefix: 'testq',
@@ -26,7 +32,8 @@ const mockConfigState = {
   brokerPreDispatchFenceEnabled: false,
   brokerOutboxRelayEnabled: false,
   brokerCutoverGuardEnabled: false,
-  brokerLegacyReplayJournalEnabled: false
+  brokerLegacyReplayJournalEnabled: false,
+  brokerLegacyReplayRecoveryEnabled: false
 };
 
 const mockConfigs = {
@@ -666,6 +673,7 @@ describe(
       mockConfigState.brokerOutboxRelayEnabled = false;
       mockConfigState.brokerCutoverGuardEnabled = false;
       mockConfigState.brokerLegacyReplayJournalEnabled = false;
+      mockConfigState.brokerLegacyReplayRecoveryEnabled = false;
 
       ({ cutoverStore, markerStore, workerStore } = createInMemoryCutoverStores());
       cutoverGuard.configureRuntime({
@@ -702,21 +710,32 @@ describe(
     'without touching journal',
       async () => {
         let realDefaultFlag = null;
+        let realDefaultRecoveryFlag = null;
         jest.isolateModules(() => {
-          const saved = process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED;
+          const savedJournalFlag = process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED;
+          const savedRecoveryFlag = process.env.BROKER_LEGACY_REPLAY_RECOVERY_ENABLED;
           delete process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED;
+          delete process.env.BROKER_LEGACY_REPLAY_RECOVERY_ENABLED;
           const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
           try {
             const realCfg = require('../configs')('testing');
             realDefaultFlag = realCfg.get('brokerLegacyReplayJournalEnabled', 'boolean');
+            realDefaultRecoveryFlag = realCfg.get(
+              'brokerLegacyReplayRecoveryEnabled',
+              'boolean'
+            );
           } finally {
             logSpy.mockRestore();
-            if (saved !== undefined) {
-              process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED = saved;
+            if (savedJournalFlag !== undefined) {
+              process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED = savedJournalFlag;
+            }
+            if (savedRecoveryFlag !== undefined) {
+              process.env.BROKER_LEGACY_REPLAY_RECOVERY_ENABLED = savedRecoveryFlag;
             }
           }
         });
         expect(realDefaultFlag).toBe(false);
+        expect(realDefaultRecoveryFlag).toBe(false);
 
         // Configure a broken journal store with NO unique index; flag-OFF must NEVER touch it.
         const brokenJournalStore = createStage2JournalStore({
@@ -1059,6 +1078,67 @@ describe(
           replayBlocked: true
         });
         expect(socketHarness.sentFrames).toHaveLength(2);
+      });
+
+    test(
+      'recovery flag selects the recovery coordinator with the real operation identity',
+      async () => {
+        mockConfigState.brokerLegacyReplayJournalEnabled = true;
+        mockConfigState.brokerLegacyReplayRecoveryEnabled = true;
+        const journalStore = createStage2JournalStore();
+        legacyReplayJournal.configureRuntime({
+          store: journalStore,
+          configs: mockConfigs,
+          deploymentNamespace: 'testing:testq',
+          ownerId: 'worker-recovery-bridge'
+        });
+
+        const authenticPermitSpy = jest.spyOn(
+          legacyReplayJournal,
+          'isAuthenticLocalPermit'
+        ).mockReturnValue(true);
+        const acquirePermitSpy = jest.spyOn(
+          legacyReplayJournal,
+          'acquireLegacyReplayPermit'
+        );
+        mockPrepareLegacyReplayRecoveryPermit.mockResolvedValue({
+          granted: true,
+          outcome: 'granted',
+          permit: { permitId: 'test-recovery-permit' }
+        });
+
+        try {
+          await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+          const processor = queueProcessors[TEST_DEVICE_ID];
+          socketHarness = attachLiveSocket({
+            onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+          });
+          const jobId = 42401;
+          const job = makeScopedLegacyJob({ id: String(jobId) });
+
+          await expect(processor(job)).resolves.toBe(true);
+
+          expect(socketHarness.sentFrames).toHaveLength(2);
+          expect(mockPrepareLegacyReplayRecoveryPermit).toHaveBeenCalledTimes(1);
+          expect(mockPrepareLegacyReplayRecoveryPermit).toHaveBeenCalledWith({
+            identity: {
+              deploymentNamespace: 'testing:testq',
+              kueJobId: String(jobId),
+              ownerExecutionToken: 'worker-recovery-bridge',
+              organizationId: TEST_ORG,
+              tunnelId: '507f1f77bcf86cd799439022',
+              generation: 1,
+              operationId: `op-stage2-${jobId}`,
+              action: 'reprovision',
+              side: 'deviceA',
+              machineId: TEST_DEVICE_ID
+            }
+          });
+          expect(acquirePermitSpy).not.toHaveBeenCalled();
+        } finally {
+          authenticPermitSpy.mockRestore();
+          acquirePermitSpy.mockRestore();
+        }
       });
 
     test(

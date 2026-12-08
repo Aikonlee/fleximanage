@@ -619,11 +619,37 @@ const executeDeviceJob = async (job) => {
       // disconnect) MUST quarantine and NEVER retry.
       journalArmed = true;
 
-      const acquireDecision = await legacyReplayJournal.acquireLegacyReplayPermit({
-        deploymentNamespace: journalContext.deploymentNamespace,
-        kueJobId: journalContext.kueJobId,
-        ownerId: journalContext.ownerId
-      });
+      const recoveryEnabled = journalEnabled &&
+        configs.get('brokerLegacyReplayRecoveryEnabled', 'boolean') === true;
+      let acquireDecision;
+      if (recoveryEnabled) {
+        try {
+          const { buildLegacyReplayRecoveryIdentity } =
+            require('./legacyReplayRecovery');
+          const { prepareLegacyReplayRecoveryPermit } =
+            require('./legacyReplayRecoveryPermit');
+          const identity = buildLegacyReplayRecoveryIdentity({
+            job,
+            deploymentNamespace: journalContext.deploymentNamespace,
+            ownerExecutionToken: journalContext.ownerId
+          });
+          acquireDecision = await prepareLegacyReplayRecoveryPermit({ identity });
+        } catch (recoveryErr) {
+          acquireDecision = {
+            granted: false,
+            outcome: legacyReplayJournal.JOURNAL_OUTCOMES.DENIED_UNKNOWN,
+            errorCode: recoveryErr && recoveryErr.code
+              ? recoveryErr.code
+              : 'LEGACY_REPLAY_RECOVERY_ERROR'
+          };
+        }
+      } else {
+        acquireDecision = await legacyReplayJournal.acquireLegacyReplayPermit({
+          deploymentNamespace: journalContext.deploymentNamespace,
+          kueJobId: journalContext.kueJobId,
+          ownerId: journalContext.ownerId
+        });
+      }
 
       if (
         !acquireDecision ||

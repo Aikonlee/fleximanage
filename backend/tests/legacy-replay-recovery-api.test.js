@@ -452,7 +452,7 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
     })).rejects.toMatchObject({ code: 'RECOVERY_UNIQUE_INDEX_MISSING' });
   });
 
-  test('keeps the recovery transaction API unwired from broker, transport, and sync paths', () => {
+  test('gates broker recovery permit integration behind its opt-in flag', () => {
     const files = [
       'expressserver.js',
       'broker/broker.js',
@@ -465,6 +465,8 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
       /require\(\s*['"][^'"]*legacyReplayRecovery(?:Permit)?['"]\s*\)/,
       /from\s*['"][^'"]*legacyReplayRecovery(?:Permit)?['"]/
     ];
+    const brokerPath = path.join(__dirname, '..', 'broker', 'broker.js');
+    const brokerSource = fs.readFileSync(brokerPath, 'utf8');
     const recoverySource = fs.readFileSync(
       path.join(__dirname, '..', 'broker', 'legacyReplayRecovery.js'),
       'utf8'
@@ -476,6 +478,17 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
 
     for (const file of files) {
       const source = fs.readFileSync(file, 'utf8');
+      if (file === brokerPath) {
+        expect(source).toMatch(
+          new RegExp([
+            'if\\s*\\(\\s*recoveryEnabled\\s*\\)\\s*\\{',
+            '[\\s\\S]*?require\\([\'"]\\.\\/legacyReplayRecovery[\'"]\\)',
+            '[\\s\\S]*?require\\([\'"]\\.\\/legacyReplayRecoveryPermit[\'"]\\)',
+            '[\\s\\S]*?\\}\\s*else\\s*\\{[\\s\\S]*?acquireLegacyReplayPermit'
+          ].join(''))
+        );
+        continue;
+      }
       expect({
         file: path.relative(path.join(__dirname, '..'), file),
         wired: recoveryImportPatterns.some((pattern) => pattern.test(source))
@@ -485,6 +498,14 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
       });
     }
 
+    expect(brokerSource).toMatch(
+      new RegExp([
+        'journalEnabled\\s*&&\\s*configs\\.get\\(',
+        '[\'"]brokerLegacyReplayRecoveryEnabled[\'"],\\s*[\'"]boolean[\'"]\\)',
+        '\\s*===\\s*true'
+      ].join(''))
+    );
+    expect(brokerSource).toMatch(/prepareLegacyReplayRecoveryPermit\(\{\s*identity\s*\}\)/);
     expect(recoverySource).not.toMatch(/job\.save\s*\(/);
     expect(recoverySource).not.toMatch(/job\.data\s*=[^=]/);
     expect(recoverySource).not.toMatch(/job\.data\.[A-Za-z0-9_]+\s*=[^=]/);

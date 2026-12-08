@@ -305,6 +305,8 @@ const configEnv = {
     // provisioned & verified (autoIndex is false) before enabling.
     brokerLegacyReplayJournalEnabled:
       process.env.BROKER_LEGACY_REPLAY_JOURNAL_ENABLED === 'true',
+    brokerLegacyReplayRecoveryEnabled:
+      process.env.BROKER_LEGACY_REPLAY_RECOVERY_ENABLED === 'true',
     // Optional explicit safe deployment namespace override for legacyReplayJournal keys;
     // when blank, derived from "<environment>:<kuePrefix>".
     brokerLegacyReplayJournalNamespace:

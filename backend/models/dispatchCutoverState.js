@@ -175,7 +175,12 @@ const dispatchCutoverStateSchema = new Schema({
     type: Date,
     default: Date.now
   }
-}, { collection: 'dispatchCutoverState', versionKey: false });
+}, {
+  collection: 'dispatchCutoverState',
+  versionKey: false,
+  autoIndex: false,
+  autoCreate: false
+});
 
 dispatchCutoverStateSchema.index({ scope: 1 }, { unique: true });
 
@@ -279,7 +284,12 @@ const dispatchWorkerCapabilitySchema = new Schema({
     type: Date,
     default: Date.now
   }
-}, { collection: 'dispatchWorkerCapability', versionKey: false });
+}, {
+  collection: 'dispatchWorkerCapability',
+  versionKey: false,
+  autoIndex: false,
+  autoCreate: false
+});
 
 // SECURITY INVARIANT: NEVER attach a MongoDB TTL index (`expireAfterSeconds`) to
 // `dispatchWorkerCapability`. TTL expiry / registry absence must NEVER be treated as proof
@@ -349,7 +359,12 @@ const dispatchCutoverMarkerSchema = new Schema({
     type: Date,
     default: Date.now
   }
-}, { collection: 'dispatchCutoverMarker', versionKey: false });
+}, {
+  collection: 'dispatchCutoverMarker',
+  versionKey: false,
+  autoIndex: false,
+  autoCreate: false
+});
 
 dispatchCutoverMarkerSchema.index({ scope: 1 }, { unique: true });
 

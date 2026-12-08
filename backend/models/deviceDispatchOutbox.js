@@ -216,7 +216,12 @@ const deviceDispatchOutboxSchema = new Schema({
     type: Date,
     default: Date.now
   }
-}, { collection: 'deviceDispatchOutbox', versionKey: false });
+}, {
+  collection: 'deviceDispatchOutbox',
+  versionKey: false,
+  autoIndex: false,
+  autoCreate: false
+});
 
 deviceDispatchOutboxSchema.index({ opId: 1, machineId: 1 }, { unique: true });
 deviceDispatchOutboxSchema.index(

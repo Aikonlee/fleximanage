@@ -739,6 +739,7 @@ class ExpressServer {
     const relayLeaseMs = configs.get('brokerOutboxRelayLeaseMs', 'number');
     const batchSize = configs.get('brokerOutboxRelayBatchSize', 'number');
 
+    const cutoverGuard = require('./broker/cutoverGuard');
     const worker = new OutboxRelayWorker({
       configs,
       store: outboxStore,
@@ -746,6 +747,10 @@ class ExpressServer {
       intervalMs,
       relayLeaseMs,
       batchSize,
+      healthGate: ({ operation } = {}) => cutoverGuard.assertWorkerHeartbeatHealthy({
+        configs,
+        operation: operation || 'outbox relay'
+      }),
       logger
     });
 

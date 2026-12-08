@@ -215,6 +215,8 @@ jest.mock('../utils/roleSelector', () => () => mockRoleSelector);
 const cutoverGuard = require('../broker/cutoverGuard');
 const preDispatchFence = require('../broker/preDispatchFence');
 const broker = require('../broker/broker');
+const syncModule = require('../deviceLogic/sync');
+const dispatcherModule = require('../deviceLogic/dispatcher');
 const ExpressServer = require('../expressserver');
 const { createServerLifecycle } = require('../bin/www');
 
@@ -447,7 +449,7 @@ function makeMarkerDoc ({
   };
 }
 
-function makeNonScopedJob (id = 'modify-job-1') {
+function makeNonScopedJob (id = 'modify-job-1', tasks = null, { remaining = 1 } = {}) {
   return {
     id,
     data: {
@@ -459,10 +461,85 @@ function makeNonScopedJob (id = 'modify-job-1') {
         sendAttempts: 0
       },
       message: {
-        tasks: [{ entity: 'agent', message: 'modify-device' }]
+        tasks: tasks || [{ entity: 'agent', message: 'modify-device' }]
       },
       response: {
         method: 'modify',
+        data: {}
+      }
+    },
+    toJSON: () => ({ attempts: { remaining } }),
+    error: jest.fn(),
+    failed: jest.fn(),
+    state: jest.fn(),
+    save: jest.fn()
+  };
+}
+
+function makeScopedLegacyJob (id = 'reprov-legacy-1', tasks = null, { remaining = 2 } = {}) {
+  return {
+    id,
+    data: {
+      metadata: {
+        target: 'dev-a-machine',
+        org: '507f1f77bcf86cd799439011',
+        username: 'ops',
+        init: false,
+        sendAttempts: 0
+      },
+      message: {
+        tasks: tasks || [
+          { entity: 'tunnel', message: 'reprovision-step-1' },
+          { entity: 'tunnel', message: 'reprovision-step-2' }
+        ]
+      },
+      response: {
+        method: 'tunnelEndpointReprovision',
+        data: { tunnelId: '507f1f77bcf86cd799439022' }
+      }
+    },
+    toJSON: () => ({ attempts: { remaining } }),
+    error: jest.fn(),
+    failed: jest.fn(),
+    state: jest.fn(),
+    save: jest.fn()
+  };
+}
+
+function makeFencedJob ({
+  id = 'fenced-job-1',
+  opId = 'op-fenced-1',
+  revision = 1,
+  entityType = 'tunnel',
+  entityId = '507f1f77bcf86cd799439022',
+  machineId = 'dev-a-machine',
+  side = 'deviceA',
+  action = 'reprovision'
+} = {}) {
+  return {
+    id,
+    data: {
+      metadata: {
+        target: machineId,
+        org: '507f1f77bcf86cd799439011',
+        username: 'outbox-relay',
+        init: false,
+        jobUpdated: false
+      },
+      message: {
+        fence: {
+          version: 1,
+          opId,
+          revision,
+          entityType,
+          entityId,
+          machineId,
+          side,
+          action
+        }
+      },
+      response: {
+        method: 'fencedOutbox',
         data: {}
       }
     },
@@ -471,6 +548,206 @@ function makeNonScopedJob (id = 'modify-job-1') {
     failed: jest.fn(),
     state: jest.fn(),
     save: jest.fn()
+  };
+}
+
+function makeFencedOnlyBaselineDoc ({
+  expectedNewWorkerIds = ['worker-fenced-1'],
+  expectedOldWorkerIds = ['worker-old-1']
+} = {}) {
+  const now = new Date().toISOString();
+  return {
+    scope: 'tunnelEndpointReprovision',
+    mode: 'fenced_only',
+    epoch: 2,
+    minGuardVersion: 1,
+    quiescenceGate: {
+      attested: true,
+      attestedBy: 'ops-admin',
+      attestedAt: now,
+      drainingEpoch: 1,
+      oldWorkersTerminatedConfirmed: true,
+      kueDrainVerifiedConfirmed: true,
+      attestationTicket: 'CHG-HEALTH-GATE-1',
+      expectedNewWorkerIds,
+      expectedOldWorkerIds,
+      oldWorkerEvidence: expectedOldWorkerIds.map((workerId) => ({
+        workerId,
+        verifiedRetired: true,
+        verificationMethod: 'systemd_unit_inactive_verified',
+        evidenceRef: `audit://${workerId}`,
+        verifiedAt: now
+      }))
+    }
+  };
+}
+
+function makeActiveGuardWorkerDoc (workerId) {
+  return {
+    workerId,
+    scope: 'tunnelEndpointReprovision',
+    role: 'all',
+    supportsCutoverGuard: true,
+    guardVersion: 1,
+    cutoverGuardEnabled: true,
+    preDispatchFenceEnabled: true,
+    outboxRelayEnabled: true,
+    observedCutoverMode: 'fenced_only',
+    observedCutoverEpoch: 2,
+    heartbeatSeq: 1,
+    status: 'active'
+  };
+}
+
+function matchesOutboxFilter (doc, filter = {}) {
+  for (const [key, cond] of Object.entries(filter)) {
+    if (key === '$or' && Array.isArray(cond)) {
+      if (!cond.some((sub) => matchesOutboxFilter(doc, sub))) return false;
+      continue;
+    }
+    if (key === '$and' && Array.isArray(cond)) {
+      if (!cond.every((sub) => matchesOutboxFilter(doc, sub))) return false;
+      continue;
+    }
+    const actual = doc[key];
+    const toComparable = (v) => (v instanceof Date ? v.getTime() : v);
+    if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+      if ('$exists' in cond) {
+        const exists = Object.prototype.hasOwnProperty.call(doc, key) && actual !== undefined;
+        if (Boolean(cond.$exists) !== exists) return false;
+      }
+      if ('$ne' in cond && toComparable(actual) === toComparable(cond.$ne)) return false;
+      if ('$gt' in cond) {
+        const a = toComparable(actual);
+        const b = toComparable(cond.$gt);
+        if (typeof a !== 'number' || !(a > b)) return false;
+      }
+      if ('$lt' in cond) {
+        const a = toComparable(actual);
+        const b = toComparable(cond.$lt);
+        if (typeof a !== 'number' || !(a < b)) return false;
+      }
+      if ('$lte' in cond) {
+        const a = toComparable(actual);
+        const b = toComparable(cond.$lte);
+        if (typeof a !== 'number' || !(a <= b)) return false;
+      }
+      if ('$gte' in cond) {
+        const a = toComparable(actual);
+        const b = toComparable(cond.$gte);
+        if (typeof a !== 'number' || !(a >= b)) return false;
+      }
+      if ('$in' in cond && !cond.$in.includes(actual)) return false;
+    } else if (toComparable(actual) !== toComparable(cond)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function createStatefulOutboxStore (initialDocs = []) {
+  const docs = initialDocs.map((d) => ({
+    _id: d._id || new mongoose.Types.ObjectId(),
+    ...d
+  }));
+  const cloneDoc = (d) => ({ ...d });
+  return {
+    _docs: docs,
+    find: jest.fn((filter = {}) => {
+      const matched = docs.filter((d) => matchesOutboxFilter(d, filter)).map(cloneDoc);
+      const res = Promise.resolve(matched);
+      res.sort = () => res;
+      res.limit = () => res;
+      res.lean = () => res;
+      return res;
+    }),
+    findOne: jest.fn(async (filter = {}) => {
+      const found = docs.find((d) => matchesOutboxFilter(d, filter));
+      return found ? cloneDoc(found) : null;
+    }),
+    create: jest.fn(async (doc) => {
+      const stored = { _id: new mongoose.Types.ObjectId(), ...doc };
+      docs.push(stored);
+      return cloneDoc(stored);
+    }),
+    updateOne: jest.fn(async (filter, update) => {
+      const idx = docs.findIndex((d) => matchesOutboxFilter(d, filter));
+      if (idx === -1) return { modifiedCount: 0, matchedCount: 0 };
+      applyUpdate(docs[idx], update);
+      return { modifiedCount: 1, matchedCount: 1 };
+    }),
+    updateMany: jest.fn(async (filter, update) => {
+      let count = 0;
+      for (const d of docs) {
+        if (matchesOutboxFilter(d, filter)) {
+          applyUpdate(d, update);
+          count += 1;
+        }
+      }
+      return { modifiedCount: count, matchedCount: count };
+    }),
+    findOneAndUpdate: jest.fn(async (filter, update) => {
+      const idx = docs.findIndex((d) => matchesOutboxFilter(d, filter));
+      if (idx === -1) return null;
+      applyUpdate(docs[idx], update);
+      return cloneDoc(docs[idx]);
+    })
+  };
+}
+
+function makeOutboxRecord ({
+  opId = 'op-fenced-1',
+  revision = 1,
+  entityType = 'tunnel',
+  entityId = '507f1f77bcf86cd799439022',
+  machineId = 'dev-a-machine',
+  org = '507f1f77bcf86cd799439011',
+  side = 'deviceA',
+  action = 'reprovision',
+  status = 'queued'
+} = {}) {
+  const now = new Date();
+  return {
+    _id: new mongoose.Types.ObjectId(),
+    opId,
+    org,
+    entityType,
+    entityId,
+    machineId,
+    side,
+    revision,
+    action,
+    status,
+    intent: {},
+    kueJobId: status === 'queued' ? 'fenced-job-1' : null,
+    enqueueAttempts: 0,
+    lastEnqueueError: '',
+    relayToken: null,
+    relayLeaseExpiresAt: null,
+    nextEnqueueAt: null,
+    lastRelayAt: null,
+    leaseRecoveredAt: null,
+    dispatchToken: null,
+    dispatchLeaseExpiresAt: null,
+    dispatchedAt: null,
+    completedAt: null,
+    completedTaskCount: 0,
+    totalTaskCount: 0,
+    requiresSyncBarrier: false,
+    syncBarrierClearedAt: null,
+    completionAppliedAt: null,
+    completionLastError: '',
+    completionAttempts: 0,
+    nextCompletionRetryAt: null,
+    completionState: 'pending',
+    completionClaimToken: null,
+    completionLeaseExpiresAt: null,
+    completionLeaseRecoveredAt: null,
+    completionEscalatedAt: null,
+    completionEscalationReason: '',
+    lastError: '',
+    createdAt: now,
+    updatedAt: now
   };
 }
 
@@ -1402,6 +1679,803 @@ describe('Phase 4 DispatchWorkerCapability lifecycle in ExpressServer & broker',
             await server.workerCapabilityLifecycle.inFlightHeartbeat;
           }
         }
+      }
+    );
+  });
+
+  describe('6. Centralized pre-send & relay lifecycle health gate (review repair)', () => {
+    test(
+      'heartbeat fails AFTER job admitted and BEFORE first send (non-scoped & scoped legacy): ' +
+      'blocks first send and keeps pre-send non-delivery retry-safe',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+
+        const { cutoverStore, markerStore, workerStore } = createTransactionalStores({
+          cutoverDocs: [makeLegacyBaselineDoc()],
+          markerDocs: [makeMarkerDoc()],
+          workerDocs: []
+        });
+
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs,
+          workerId: 'worker-pre-send-first-1'
+        });
+
+        await startServer();
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        // 1) Non-scoped legacy job: pause ensureStartupCompatibilityValidated AFTER
+        // deviceProcessor's entry health check passed, fail heartbeat while paused, then resume.
+        const origCutoverFindOne = cutoverStore.findOne;
+        const origWorkerFau = workerStore.findOneAndUpdate;
+        let pauseOnce = true;
+        let releaseValidation;
+        let markValidationEntered;
+        const validationEntered = new Promise((resolve) => { markValidationEntered = resolve; });
+
+        cutoverStore.findOne = jest.fn((filter) => {
+          if (pauseOnce) {
+            pauseOnce = false;
+            markValidationEntered();
+            return makeMockQuery(() => new Promise((resolve) => {
+              releaseValidation = () => resolve(JSON.parse(JSON.stringify(cutoverStore._docs[0])));
+            }));
+          }
+          return origCutoverFindOne(filter);
+        });
+
+        mockDevUtils.sendMsg.mockClear();
+        syncModule.updateSyncStatusBasedOnJobResult.mockClear();
+        dispatcherModule.error.mockClear();
+
+        const nonScopedJob = makeNonScopedJob('job-after-admit-before-first', [
+          { entity: 'agent', message: 'step-1' }
+        ], { remaining: 2 });
+        const jobPromise = processor(nonScopedJob);
+        await validationEntered;
+
+        // Heartbeat fails while job is already admitted past broker.js:202!
+        workerStore.findOneAndUpdate = jest.fn(async () => {
+          throw new Error('MongoNetworkError: heartbeat lost after admit');
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        releaseValidation();
+        await expect(jobPromise).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_LOST',
+          retrySafe: true,
+          ambiguous: false,
+          requiresSyncBarrier: false,
+          sentTaskCount: 0
+        });
+        expect(mockDevUtils.sendMsg).not.toHaveBeenCalled();
+        expect(syncModule.updateSyncStatusBasedOnJobResult).not.toHaveBeenCalled();
+        expect(dispatcherModule.error).not.toHaveBeenCalled();
+        expect(nonScopedJob.failed).not.toHaveBeenCalled();
+
+        // Recover heartbeat for scoped legacy sub-case
+        cutoverStore.findOne = origCutoverFindOne;
+        workerStore.findOneAndUpdate = origWorkerFau;
+        await jest.advanceTimersByTimeAsync(1000);
+
+        // 2) Scoped legacy job: let pre_dispatch admission pass, pause pre_first_task
+        // admission (broker.js:277), fail heartbeat while paused, then resume.
+        let cutoverReads = 0;
+        let releasePreFirst;
+        let markPreFirstEntered;
+        const preFirstEntered = new Promise((resolve) => { markPreFirstEntered = resolve; });
+        cutoverStore.findOne = jest.fn((filter) => {
+          cutoverReads += 1;
+          // 1: ensureStartupCompatibilityValidated, 2: pre_dispatch, 3: pre_first_task
+          if (cutoverReads === 3) {
+            markPreFirstEntered();
+            return makeMockQuery(() => new Promise((resolve) => {
+              releasePreFirst = () => resolve(JSON.parse(JSON.stringify(cutoverStore._docs[0])));
+            }));
+          }
+          return origCutoverFindOne(filter);
+        });
+
+        mockDevUtils.sendMsg.mockClear();
+        syncModule.updateSyncStatusBasedOnJobResult.mockClear();
+        dispatcherModule.error.mockClear();
+
+        const scopedJob = makeScopedLegacyJob('scoped-before-first-1', [
+          { entity: 'tunnel', message: 'reprov-1' },
+          { entity: 'tunnel', message: 'reprov-2' }
+        ], { remaining: 2 });
+        const scopedPromise = processor(scopedJob);
+        await preFirstEntered;
+
+        workerStore.findOneAndUpdate = jest.fn(async () => {
+          throw new Error('MongoNetworkError: heartbeat lost before first scoped send');
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        releasePreFirst();
+        await expect(scopedPromise).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_LOST',
+          retrySafe: true,
+          ambiguous: false,
+          requiresSyncBarrier: false,
+          sentTaskCount: 0
+        });
+        expect(mockDevUtils.sendMsg).not.toHaveBeenCalled();
+        expect(syncModule.updateSyncStatusBasedOnJobResult).not.toHaveBeenCalled();
+        expect(dispatcherModule.error).not.toHaveBeenCalled();
+        expect(scopedJob.failed).not.toHaveBeenCalled();
+      }
+    );
+
+    test(
+      'heartbeat fails BETWEEN two sends (multi-task legacy non-scoped & scoped): ' +
+      'blocks second send and marks uncertain multi-task result ambiguous with sync barrier',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+
+        const { cutoverStore, markerStore, workerStore } = createTransactionalStores({
+          cutoverDocs: [makeLegacyBaselineDoc()],
+          markerDocs: [makeMarkerDoc()],
+          workerDocs: []
+        });
+
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs,
+          workerId: 'worker-between-sends-1'
+        });
+
+        await startServer();
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+        const origWorkerFau = workerStore.findOneAndUpdate;
+
+        // 1) Non-scoped 2-task legacy job: fail heartbeat while task 1 is in flight
+        let releaseTask1;
+        let markTask1Entered;
+        const task1Entered = new Promise((resolve) => { markTask1Entered = resolve; });
+        mockDevUtils.sendMsg.mockImplementationOnce(() => (inp, cb) => {
+          markTask1Entered();
+          releaseTask1 = () => cb(null, { message: 'task-1-ok', 'router-cfg-hash': 'h1' });
+        });
+
+        syncModule.updateSyncStatusBasedOnJobResult.mockClear();
+        dispatcherModule.error.mockClear();
+
+        const multiJob = makeNonScopedJob('multi-nonscoped-1', [
+          { entity: 'agent', message: 'step-1' },
+          { entity: 'agent', message: 'step-2' }
+        ], { remaining: 2 });
+        const multiPromise = processor(multiJob);
+        await task1Entered;
+
+        workerStore.findOneAndUpdate = jest.fn(async () => {
+          throw new Error('MongoNetworkError: heartbeat lost between tasks');
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        releaseTask1();
+        await expect(multiPromise).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_LOST',
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          sentTaskCount: 1,
+          totalTaskCount: 2
+        });
+        expect(mockDevUtils.sendMsg).toHaveBeenCalledTimes(1);
+        expect(syncModule.updateSyncStatusBasedOnJobResult).toHaveBeenCalledWith(
+          '507f1f77bcf86cd799439011',
+          expect.anything(),
+          'dev-a-machine',
+          false
+        );
+        expect(dispatcherModule.error).toHaveBeenCalledWith(
+          'multi-nonscoped-1',
+          expect.objectContaining({
+            data: expect.objectContaining({
+              ambiguous: true,
+              requiresSyncBarrier: true,
+              sentTaskCount: 1,
+              totalTaskCount: 2
+            })
+          })
+        );
+        expect(multiJob.failed).toHaveBeenCalled();
+
+        // Recover heartbeat for scoped legacy 2-task test
+        workerStore.findOneAndUpdate = origWorkerFau;
+        await jest.advanceTimersByTimeAsync(1000);
+
+        // 2) Scoped legacy 2-task job: stale heartbeat between task 1 and task 2
+        mockDevUtils.sendMsg.mockClear();
+        syncModule.updateSyncStatusBasedOnJobResult.mockClear();
+        dispatcherModule.error.mockClear();
+
+        let releaseScopedTask1;
+        let markScopedTask1Entered;
+        const scopedTask1Entered = new Promise((resolve) => {
+          markScopedTask1Entered = resolve;
+        });
+        mockDevUtils.sendMsg.mockImplementationOnce(() => (inp, cb) => {
+          markScopedTask1Entered();
+          releaseScopedTask1 = () => cb(null, { message: 'scoped-1-ok', 'router-cfg-hash': 'h2' });
+        });
+
+        const scopedMultiJob = makeScopedLegacyJob('multi-scoped-1', [
+          { entity: 'tunnel', message: 'step-1' },
+          { entity: 'tunnel', message: 'step-2' }
+        ], { remaining: 2 });
+        const scopedMultiPromise = processor(scopedMultiJob);
+        await scopedTask1Entered;
+
+        let releaseHungHb;
+        workerStore.findOneAndUpdate = jest.fn(() => new Promise((resolve) => {
+          releaseHungHb = () => resolve(null);
+        }));
+        await jest.advanceTimersByTimeAsync(3100);
+
+        releaseScopedTask1();
+        await expect(scopedMultiPromise).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_STALE',
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          sentTaskCount: 1,
+          totalTaskCount: 2
+        });
+        expect(mockDevUtils.sendMsg).toHaveBeenCalledTimes(1);
+        expect(syncModule.updateSyncStatusBasedOnJobResult).toHaveBeenCalledWith(
+          '507f1f77bcf86cd799439011',
+          expect.anything(),
+          'dev-a-machine',
+          false
+        );
+        expect(scopedMultiJob.failed).toHaveBeenCalled();
+
+        if (releaseHungHb) releaseHungHb();
+      }
+    );
+
+    test(
+      'fenced path (preDispatchFence): blocks before first send (releases claim to queued ' +
+      'retry-safe) and blocks between two sends (marks outbox ambiguous with sync barrier)',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = true;
+        mockConfigState.brokerOutboxRelayEnabled = true;
+
+        const workerId = 'worker-fenced-health-1';
+        const { cutoverStore, markerStore, workerStore } = createTransactionalStores({
+          cutoverDocs: [makeFencedOnlyBaselineDoc({ expectedNewWorkerIds: [workerId] })],
+          markerDocs: [makeMarkerDoc({
+            highestMode: 'fenced_only',
+            highestEpoch: 2,
+            highestRank: 2
+          })],
+          workerDocs: [makeActiveGuardWorkerDoc(workerId)]
+        });
+
+        const recBeforeFirst = makeOutboxRecord({
+          opId: 'op-fenced-before-first',
+          revision: 1,
+          status: 'queued'
+        });
+        const recBetweenSends = makeOutboxRecord({
+          opId: 'op-fenced-between-sends',
+          revision: 2,
+          entityId: '507f1f77bcf86cd799439033',
+          status: 'queued'
+        });
+        const statefulOutbox = createStatefulOutboxStore([recBeforeFirst, recBetweenSends]);
+        const completionHandler = jest.fn(async () => ({ status: 'applied' }));
+
+        let releaseHydrator;
+        let markHydratorEntered;
+        const hydratorEntered = new Promise((resolve) => { markHydratorEntered = resolve; });
+        const hydrator = jest.fn(async (record) => {
+          if (record.opId === 'op-fenced-before-first') {
+            markHydratorEntered();
+            await new Promise((resolve) => { releaseHydrator = resolve; });
+          }
+          return [
+            { entity: 'tunnel', message: 'fenced-task-1' },
+            { entity: 'tunnel', message: 'fenced-task-2' }
+          ];
+        });
+
+        preDispatchFence.configureRuntime({
+          outboxStore: statefulOutbox,
+          hydrators: { tunnel: hydrator },
+          preSendValidators: { tunnel: jest.fn(async () => ({ allowed: true })) },
+          completionHandlers: { tunnel: completionHandler }
+        });
+
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs,
+          workerId
+        });
+
+        await startServer();
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+        const origWorkerFau = workerStore.findOneAndUpdate;
+
+        // 1) Fenced pre-send BEFORE first task: heartbeat fails while hydrator is awaiting
+        mockDevUtils.sendMsg.mockClear();
+        const fencedJob1 = makeFencedJob({
+          id: 'fenced-job-before-first',
+          opId: 'op-fenced-before-first',
+          revision: 1
+        });
+        const fencedPromise1 = processor(fencedJob1);
+        await hydratorEntered;
+
+        workerStore.findOneAndUpdate = jest.fn(async () => {
+          throw new Error('MongoNetworkError: heartbeat lost during hydration');
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        releaseHydrator();
+        await expect(fencedPromise1).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_LOST',
+          retrySafe: true,
+          ambiguous: false,
+          requiresSyncBarrier: false,
+          sentTaskCount: 0
+        });
+        expect(mockDevUtils.sendMsg).not.toHaveBeenCalled();
+        expect(completionHandler).not.toHaveBeenCalled();
+        expect(statefulOutbox._docs[0]).toMatchObject({
+          opId: 'op-fenced-before-first',
+          status: 'queued',
+          dispatchToken: null,
+          dispatchLeaseExpiresAt: null,
+          requiresSyncBarrier: false
+        });
+
+        // Recover heartbeat for fenced between-sends test
+        workerStore.findOneAndUpdate = origWorkerFau;
+        await jest.advanceTimersByTimeAsync(1000);
+
+        // 2) Fenced BETWEEN two sends: task 1 sends, heartbeat fails before task 2
+        let releaseFencedTask1;
+        let markFencedTask1Entered;
+        const fencedTask1Entered = new Promise((resolve) => {
+          markFencedTask1Entered = resolve;
+        });
+        mockDevUtils.sendMsg.mockImplementationOnce(() => (inp, cb) => {
+          markFencedTask1Entered();
+          releaseFencedTask1 = () => cb(null, { message: 'fenced-1-ok', 'router-cfg-hash': 'h3' });
+        });
+
+        const fencedJob2 = makeFencedJob({
+          id: 'fenced-job-between-sends',
+          opId: 'op-fenced-between-sends',
+          revision: 2,
+          entityId: '507f1f77bcf86cd799439033'
+        });
+        const fencedPromise2 = processor(fencedJob2);
+        await fencedTask1Entered;
+
+        workerStore.findOneAndUpdate = jest.fn(async () => {
+          throw new Error('MongoNetworkError: heartbeat lost between fenced sends');
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        releaseFencedTask1();
+        await expect(fencedPromise2).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_LOST',
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          sentTaskCount: 1,
+          totalTaskCount: 2
+        });
+        expect(mockDevUtils.sendMsg).toHaveBeenCalledTimes(1);
+        expect(statefulOutbox._docs[1]).toMatchObject({
+          opId: 'op-fenced-between-sends',
+          status: 'ambiguous',
+          requiresSyncBarrier: true,
+          completedTaskCount: 1,
+          totalTaskCount: 2,
+          dispatchToken: null,
+          dispatchLeaseExpiresAt: null
+        });
+        expect(completionHandler).toHaveBeenCalledWith(expect.objectContaining({
+          outcome: 'ambiguous',
+          requiresSyncBarrier: true
+        }));
+      }
+    );
+
+    test(
+      'relay enqueue blocked on stale/lost heartbeat (before cycle AND mid-cycle before ' +
+      'enqueueFromOutbox) and recovers cleanly after valid heartbeat',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = true;
+        mockConfigState.brokerOutboxRelayEnabled = true;
+        mockConfigState.brokerOutboxRelayIntervalMs = 60000;
+        mockConfigState.brokerWorkerHeartbeatIntervalMs = 1000;
+        mockConfigState.brokerWorkerHeartbeatTimeoutMs = 2500;
+
+        const { cutoverStore, markerStore, workerStore } = createTransactionalStores({
+          cutoverDocs: [makeLegacyBaselineDoc()],
+          markerDocs: [makeMarkerDoc()],
+          workerDocs: []
+        });
+
+        const pendingRec = makeOutboxRecord({
+          opId: 'op-relay-health-1',
+          revision: 1,
+          status: 'pending_enqueue'
+        });
+        const statefulOutbox = createStatefulOutboxStore([pendingRec]);
+        preDispatchFence.configureRuntime({ outboxStore: statefulOutbox });
+
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs,
+          workerId: 'worker-relay-health-1'
+        });
+
+        const server = await startServer();
+        const origWorkerFau = workerStore.findOneAndUpdate;
+
+        // 1) Stale heartbeat blocks relay cycle BEFORE any enqueue
+        let releaseHungHb;
+        workerStore.findOneAndUpdate = jest.fn(() => new Promise((resolve) => {
+          releaseHungHb = () => resolve(null);
+        }));
+        await jest.advanceTimersByTimeAsync(2600);
+
+        mockDeviceQueues.addJob.mockClear();
+        await expect(server.outboxRelayWorker.runOnce())
+          .rejects.toMatchObject({ code: 'WORKER_HEARTBEAT_STALE' });
+        expect(mockDeviceQueues.addJob).not.toHaveBeenCalled();
+        expect(statefulOutbox._docs[0]).toMatchObject({
+          opId: 'op-relay-health-1',
+          status: 'pending_enqueue',
+          enqueueAttempts: 0,
+          relayToken: null,
+          nextEnqueueAt: null
+        });
+
+        // Recover with valid DB heartbeat
+        if (releaseHungHb) releaseHungHb();
+        if (server.workerCapabilityLifecycle.inFlightHeartbeat) {
+          await server.workerCapabilityLifecycle.inFlightHeartbeat;
+        }
+        workerStore.findOneAndUpdate = origWorkerFau;
+        await jest.advanceTimersByTimeAsync(1000);
+
+        // 2) Mid-cycle heartbeat loss AFTER candidate claimed and right before enqueueFromOutbox
+        const origOutboxFindOne = statefulOutbox.findOne;
+        let pauseEnqueueLookup = true;
+        let releaseEnqueueLookup;
+        let markEnqueueLookupEntered;
+        const enqueueLookupEntered = new Promise((resolve) => {
+          markEnqueueLookupEntered = resolve;
+        });
+        statefulOutbox.findOne = jest.fn(async (filter) => {
+          // enqueueFromOutbox looks up { opId, machineId } after relay claimed relayToken
+          if (
+            pauseEnqueueLookup &&
+            filter &&
+            filter.opId === 'op-relay-health-1' &&
+            filter.machineId === 'dev-a-machine' &&
+            !filter.revision
+          ) {
+            pauseEnqueueLookup = false;
+            markEnqueueLookupEntered();
+            await new Promise((resolve) => { releaseEnqueueLookup = resolve; });
+          }
+          return origOutboxFindOne(filter);
+        });
+
+        const midCyclePromise = server.outboxRelayWorker.runOnce();
+        await enqueueLookupEntered;
+
+        workerStore.findOneAndUpdate = jest.fn(async () => {
+          throw new Error('MongoNetworkError: heartbeat lost mid-relay');
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        releaseEnqueueLookup();
+        await expect(midCyclePromise).rejects.toMatchObject({ code: 'WORKER_HEARTBEAT_LOST' });
+        expect(mockDeviceQueues.addJob).not.toHaveBeenCalled();
+        expect(statefulOutbox._docs[0]).toMatchObject({
+          opId: 'op-relay-health-1',
+          status: 'pending_enqueue',
+          enqueueAttempts: 0,
+          relayToken: null,
+          relayLeaseExpiresAt: null,
+          nextEnqueueAt: null
+        });
+
+        // 3) Recovery after valid heartbeat: relay resumes and enqueues the preserved intent!
+        statefulOutbox.findOne = origOutboxFindOne;
+        workerStore.findOneAndUpdate = origWorkerFau;
+        await jest.advanceTimersByTimeAsync(1000);
+
+        const recoveredCycle = await server.outboxRelayWorker.runOnce();
+        expect(recoveredCycle.relay.enqueued).toBe(1);
+        expect(mockDeviceQueues.addJob).toHaveBeenCalledTimes(1);
+        expect(statefulOutbox._docs[0]).toMatchObject({
+          opId: 'op-relay-health-1',
+          status: 'queued',
+          kueJobId: 'job-1',
+          enqueueAttempts: 1
+        });
+      }
+    );
+
+    test(
+      'recovery after valid heartbeat allows retry of previously pre-send-blocked fenced and ' +
+      'legacy jobs',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = true;
+        mockConfigState.brokerOutboxRelayEnabled = true;
+
+        const workerId = 'worker-recovery-retry-1';
+        const { cutoverStore, markerStore, workerStore } = createTransactionalStores({
+          cutoverDocs: [makeFencedOnlyBaselineDoc({ expectedNewWorkerIds: [workerId] })],
+          markerDocs: [makeMarkerDoc({
+            highestMode: 'fenced_only',
+            highestEpoch: 2,
+            highestRank: 2
+          })],
+          workerDocs: [makeActiveGuardWorkerDoc(workerId)]
+        });
+
+        const fencedRec = makeOutboxRecord({
+          opId: 'op-recover-retry-1',
+          revision: 1,
+          status: 'queued'
+        });
+        const statefulOutbox = createStatefulOutboxStore([fencedRec]);
+        const completionHandler = jest.fn(async () => ({ status: 'applied' }));
+        let shouldPauseHydrator = true;
+        let releaseHydrator;
+        let markHydratorEntered;
+        const hydratorEntered = new Promise((resolve) => { markHydratorEntered = resolve; });
+
+        preDispatchFence.configureRuntime({
+          outboxStore: statefulOutbox,
+          hydrators: {
+            tunnel: jest.fn(async () => {
+              if (shouldPauseHydrator) {
+                shouldPauseHydrator = false;
+                markHydratorEntered();
+                await new Promise((resolve) => { releaseHydrator = resolve; });
+              }
+              return [{ entity: 'tunnel', message: 'recover-task-1' }];
+            })
+          },
+          preSendValidators: { tunnel: jest.fn(async () => ({ allowed: true })) },
+          completionHandlers: { tunnel: completionHandler }
+        });
+
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs,
+          workerId
+        });
+
+        await startServer();
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+        const origWorkerFau = workerStore.findOneAndUpdate;
+
+        const fencedJob = makeFencedJob({
+          id: 'fenced-recover-1',
+          opId: 'op-recover-retry-1',
+          revision: 1
+        });
+        const firstAttempt = processor(fencedJob);
+        await hydratorEntered;
+
+        workerStore.findOneAndUpdate = jest.fn(async () => {
+          throw new Error('MongoNetworkError: temporary outage');
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+
+        releaseHydrator();
+        await expect(firstAttempt).rejects.toMatchObject({
+          code: 'WORKER_HEARTBEAT_LOST',
+          retrySafe: true
+        });
+        expect(mockDevUtils.sendMsg).not.toHaveBeenCalled();
+        expect(statefulOutbox._docs[0].status).toBe('queued');
+
+        // Restore DB and let next heartbeat succeed
+        workerStore.findOneAndUpdate = origWorkerFau;
+        await jest.advanceTimersByTimeAsync(1000);
+
+        // Retry same fenced job -> succeeds cleanly!
+        await expect(processor(fencedJob)).resolves.toBe(true);
+        expect(mockDevUtils.sendMsg).toHaveBeenCalledTimes(1);
+        expect(statefulOutbox._docs[0].status).toBe('completed');
+        expect(completionHandler).toHaveBeenCalledWith(expect.objectContaining({
+          outcome: 'completed'
+        }));
+
+        // And non-scoped legacy job also succeeds cleanly after recovery
+        await expect(processor(makeNonScopedJob('legacy-after-recover-1'))).resolves.toBe(true);
+        expect(mockDevUtils.sendMsg).toHaveBeenCalledTimes(2);
+      }
+    );
+
+    test(
+      'shutdown timeout blocks any late pre-send (marking multi-task ambiguous with sync ' +
+      'barrier) AND blocks any late relay enqueue without marking capability stopped',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        mockConfigState.brokerPreDispatchFenceEnabled = true;
+        mockConfigState.brokerOutboxRelayEnabled = true;
+        mockConfigState.brokerOutboxRelayIntervalMs = 5000;
+
+        const { cutoverStore, markerStore, workerStore } = createTransactionalStores({
+          cutoverDocs: [makeLegacyBaselineDoc()],
+          markerDocs: [makeMarkerDoc()],
+          workerDocs: []
+        });
+
+        const pendingRec = makeOutboxRecord({
+          opId: 'op-shutdown-timeout-1',
+          revision: 1,
+          status: 'pending_enqueue'
+        });
+        const statefulOutbox = createStatefulOutboxStore([pendingRec]);
+        preDispatchFence.configureRuntime({ outboxStore: statefulOutbox });
+
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs,
+          workerId: 'worker-shutdown-gate-1'
+        });
+
+        const server = await startServer();
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        // Start a 2-task job whose task 1 hangs past shutdown drain timeout
+        let releaseTask1;
+        let markTask1Entered;
+        const task1Entered = new Promise((resolve) => { markTask1Entered = resolve; });
+        mockDevUtils.sendMsg.mockImplementationOnce(() => (inp, cb) => {
+          markTask1Entered();
+          releaseTask1 = () => cb(null, { message: 'task-1-late-ok', 'router-cfg-hash': 'h4' });
+        });
+
+        const multiJob = makeNonScopedJob('hung-multi-shutdown-1', [
+          { entity: 'agent', message: 'step-1' },
+          { entity: 'agent', message: 'step-2' }
+        ], { remaining: 2 });
+        const multiPromise = processor(multiJob);
+        await task1Entered;
+
+        // Also start a relay cycle hung right before enqueueFromOutbox lookup
+        const origOutboxFindOne = statefulOutbox.findOne;
+        let releaseRelayLookup;
+        let markRelayLookupEntered;
+        const relayLookupEntered = new Promise((resolve) => { markRelayLookupEntered = resolve; });
+        statefulOutbox.findOne = jest.fn(async (filter) => {
+          if (
+            filter &&
+            filter.opId === 'op-shutdown-timeout-1' &&
+            filter.machineId === 'dev-a-machine' &&
+            !filter.revision
+          ) {
+            markRelayLookupEntered();
+            await new Promise((resolve) => { releaseRelayLookup = resolve; });
+          }
+          return origOutboxFindOne(filter);
+        });
+        const relayCyclePromise = server.outboxRelayWorker.runOnce();
+        await relayLookupEntered;
+
+        // Trigger shutdown with short drain timeout -> BOTH relay and broker queue time out!
+        const closePromise = server.close({ drainTimeoutMs: 250 });
+        await jest.advanceTimersByTimeAsync(250);
+        await jest.advanceTimersByTimeAsync(10);
+        const closeRes = await closePromise;
+
+        expect(closeRes.relayStopResult).toMatchObject({ drained: false, timedOut: true });
+        expect(closeRes.capabilityStopResult).toMatchObject({
+          transitionedToStopped: false,
+          status: 'active_unknown',
+          requiresOperatorReview: true
+        });
+        expect(workerStore._docs[0].status).toBe('active');
+
+        // Now release late task 1 -> task 2 MUST be blocked (no new send) and marked ambiguous!
+        syncModule.updateSyncStatusBasedOnJobResult.mockClear();
+        dispatcherModule.error.mockClear();
+        releaseTask1();
+        await expect(multiPromise).rejects.toMatchObject({
+          code: 'WORKER_STOP_REQUIRES_OPERATOR_REVIEW',
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          sentTaskCount: 1,
+          totalTaskCount: 2
+        });
+        expect(mockDevUtils.sendMsg).toHaveBeenCalledTimes(1);
+        expect(syncModule.updateSyncStatusBasedOnJobResult).toHaveBeenCalledWith(
+          '507f1f77bcf86cd799439011',
+          expect.anything(),
+          'dev-a-machine',
+          false
+        );
+
+        // Release late relay lookup -> enqueue MUST be blocked (zero addJob calls)!
+        mockDeviceQueues.addJob.mockClear();
+        releaseRelayLookup();
+        await expect(relayCyclePromise).rejects.toMatchObject({
+          code: 'WORKER_STOP_REQUIRES_OPERATOR_REVIEW'
+        });
+        expect(mockDeviceQueues.addJob).not.toHaveBeenCalled();
+        expect(statefulOutbox._docs[0]).toMatchObject({
+          opId: 'op-shutdown-timeout-1',
+          status: 'pending_enqueue',
+          enqueueAttempts: 0,
+          relayToken: null
+        });
+      }
+    );
+
+    test(
+      'preserves flag-OFF legacy multi-task behavior with zero capability or health-gate ' +
+      'interference',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = false;
+        mockConfigState.brokerPreDispatchFenceEnabled = false;
+        mockConfigState.brokerOutboxRelayEnabled = false;
+
+        const { cutoverStore, markerStore, workerStore } = createTransactionalStores({
+          cutoverDocs: [makeLegacyBaselineDoc()],
+          markerDocs: [makeMarkerDoc()],
+          workerDocs: []
+        });
+
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs,
+          workerId: 'worker-flag-off-1'
+        });
+
+        await startServer();
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        mockDevUtils.sendMsg.mockClear();
+        const multiJob = makeNonScopedJob('flag-off-multi-1', [
+          { entity: 'agent', message: 'step-1' },
+          { entity: 'agent', message: 'step-2' }
+        ]);
+        await expect(processor(multiJob)).resolves.toBe(true);
+        expect(mockDevUtils.sendMsg).toHaveBeenCalledTimes(2);
+        expect(workerStore._docs).toHaveLength(0);
       }
     );
   });

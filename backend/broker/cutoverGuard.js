@@ -430,7 +430,8 @@ function clearWorkerLifecycleHealth (scope = SCOPED_REPROVISION_SCOPE) {
 function assertWorkerHeartbeatHealthy ({
   configs = null,
   scope = SCOPED_REPROVISION_SCOPE,
-  now = new Date()
+  now = new Date(),
+  operation = 'broker work'
 } = {}) {
   assertValidScope(scope);
   const cfg = resolveConfigs(configs);
@@ -441,21 +442,44 @@ function assertWorkerHeartbeatHealthy ({
   if (!health || health.active !== true) {
     return { checked: false, healthy: true };
   }
+  const throwHealthError = (message, opts) => {
+    const err = new CutoverCompatibilityError(message, opts);
+    err.healthGateBlocked = true;
+    throw err;
+  };
   if (health.stopped === true) {
-    throw new CutoverCompatibilityError(
-      `Refusing broker work for "${scope}": worker "${health.workerId}" is stopped`,
+    throwHealthError(
+      `Refusing ${operation} for "${scope}": worker "${health.workerId}" is stopped`,
       { code: 'WORKER_ALREADY_STOPPED', status: 503, details: { scope, workerId: health.workerId } }
     );
   }
+  if (health.requiresOperatorReview === true) {
+    const errCode = health.lastErrorCode || 'WORKER_STOP_REQUIRES_OPERATOR_REVIEW';
+    const errDetail = health.lastErrorMessage || 'shutdown drain incomplete';
+    throwHealthError(
+      `Refusing ${operation} for "${scope}": worker "${health.workerId}" requires operator ` +
+      `review (${errDetail}); failing closed`,
+      {
+        code: errCode,
+        status: 503,
+        details: {
+          scope,
+          workerId: health.workerId,
+          requiresOperatorReview: true,
+          lastErrorCode: errCode
+        }
+      }
+    );
+  }
   if (health.draining === true) {
-    throw new CutoverCompatibilityError(
-      `Refusing broker work for "${scope}": worker "${health.workerId}" is draining for shutdown`,
+    throwHealthError(
+      `Refusing ${operation} for "${scope}": worker "${health.workerId}" is draining for shutdown`,
       { code: 'WORKER_SHUTTING_DOWN', status: 503, details: { scope, workerId: health.workerId } }
     );
   }
   if (health.registered !== true) {
-    throw new CutoverCompatibilityError(
-      `Refusing broker work for "${scope}": worker capability is not yet registered`,
+    throwHealthError(
+      `Refusing ${operation} for "${scope}": worker capability is not yet registered`,
       {
         code: 'WORKER_CAPABILITY_NOT_REGISTERED',
         status: 503,
@@ -464,8 +488,8 @@ function assertWorkerHeartbeatHealthy ({
     );
   }
   if (health.monotonicViolation === true) {
-    throw new CutoverCompatibilityError(
-      `Refusing broker work for "${scope}": monotonic cutover violation observed during ` +
+    throwHealthError(
+      `Refusing ${operation} for "${scope}": monotonic cutover violation observed during ` +
       `worker capability heartbeat (${health.lastErrorMessage || 'epoch regression'})`,
       {
         code: 'CUTOVER_MONOTONICITY_VIOLATION',
@@ -476,9 +500,9 @@ function assertWorkerHeartbeatHealthy ({
   }
   if (health.healthy !== true) {
     const errDetail = health.lastErrorMessage || 'heartbeat failed';
-    throw new CutoverCompatibilityError(
-      `Refusing broker work for "${scope}": worker DB heartbeat lost ` +
-      `(${errDetail}); failing closed before accepting new jobs`,
+    throwHealthError(
+      `Refusing ${operation} for "${scope}": worker DB heartbeat lost ` +
+      `(${errDetail}); failing closed`,
       {
         code: 'WORKER_HEARTBEAT_LOST',
         status: 503,
@@ -500,10 +524,10 @@ function assertWorkerHeartbeatHealthy ({
     health.healthy = false;
     health.lastErrorCode = 'WORKER_HEARTBEAT_STALE';
     health.lastErrorMessage = `Last DB heartbeat exceeded timeout (${timeoutMs}ms)`;
-    throw new CutoverCompatibilityError(
-      `Refusing broker work for "${scope}": worker DB heartbeat is stale ` +
+    throwHealthError(
+      `Refusing ${operation} for "${scope}": worker DB heartbeat is stale ` +
       `(ageMs=${Number.isFinite(lastAckMs) ? nowMs - lastAckMs : 'unknown'}, ` +
-      `timeoutMs=${timeoutMs}); failing closed before accepting new jobs`,
+      `timeoutMs=${timeoutMs}); failing closed`,
       {
         code: 'WORKER_HEARTBEAT_STALE',
         status: 503,

@@ -24,6 +24,34 @@ function getPreDispatchFence () {
   return require('./preDispatchFence');
 }
 
+function getCutoverGuard () {
+  return require('./cutoverGuard');
+}
+
+function assertRelayHealthy ({
+  healthGate = null,
+  configs = null,
+  operation = 'outbox relay'
+} = {}) {
+  try {
+    if (typeof healthGate === 'function') {
+      return healthGate({ operation });
+    }
+    if (configs) {
+      return getCutoverGuard().assertWorkerHeartbeatHealthy({
+        configs,
+        operation
+      });
+    }
+    return { checked: false, healthy: true };
+  } catch (err) {
+    if (err && typeof err === 'object') {
+      err.healthGateBlocked = true;
+    }
+    throw err;
+  }
+}
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const PRODUCTION_DATABASE_NAMES = new Set([
   'flexiwan',
@@ -533,6 +561,8 @@ async function recoverOrphanedQueuedJobs ({
 async function relayPendingEnqueues ({
   store,
   queue,
+  configs = null,
+  healthGate = null,
   authoritativeRevisionProvider = null,
   now = new Date(),
   batchSize = DEFAULT_RELAY_BATCH_SIZE,
@@ -550,6 +580,8 @@ async function relayPendingEnqueues ({
   if (!queue || typeof queue.addJob !== 'function') {
     throw new Error('Device queue adapter with addJob() is required');
   }
+
+  assertRelayHealthy({ healthGate, configs, operation: 'outbox relay pending enqueues' });
 
   const eligibilityFilter = {
     status: 'pending_enqueue',
@@ -580,6 +612,7 @@ async function relayPendingEnqueues ({
     if (typeof shouldStop === 'function' && shouldStop()) {
       break;
     }
+    assertRelayHealthy({ healthGate, configs, operation: 'outbox relay claim' });
     const relayToken = crypto.randomBytes(16).toString('hex');
     const relayLeaseExpiresAt = new Date(now.getTime() + relayLeaseMs);
 
@@ -675,6 +708,40 @@ async function relayPendingEnqueues ({
     const backoffMs = computeEnqueueBackoffMs(nextAttemptNum, { baseBackoffMs, maxBackoffMs });
     const nextEnqueueAtOnFailure = new Date(now.getTime() + backoffMs);
 
+    const preEnqueueHealthGate = () => assertRelayHealthy({
+      healthGate,
+      configs,
+      operation: 'outbox relay enqueue'
+    });
+    const releaseRelayLeaseOnHealthFailure = async () => {
+      try {
+        await store.updateOne(
+          {
+            opId: claimed.opId,
+            machineId: claimed.machineId,
+            status: 'pending_enqueue',
+            relayToken
+          },
+          {
+            $set: {
+              relayToken: null,
+              relayLeaseExpiresAt: null,
+              updatedAt: now
+            }
+          }
+        );
+      } catch (_releaseErr) {
+        // Bounded relayLeaseExpiresAt guarantees safe recovery even if lease release fails.
+      }
+    };
+
+    try {
+      preEnqueueHealthGate();
+    } catch (healthErr) {
+      await releaseRelayLeaseOnHealthFailure();
+      throw healthErr;
+    }
+
     try {
       await enqueueFromOutbox({
         store,
@@ -687,10 +754,15 @@ async function relayPendingEnqueues ({
         queueOptions,
         now,
         expectedRelayToken: relayToken,
-        nextEnqueueAtOnFailure
+        nextEnqueueAtOnFailure,
+        healthGate: preEnqueueHealthGate
       });
       stats.enqueued += 1;
     } catch (err) {
+      if (err && err.healthGateBlocked === true) {
+        await releaseRelayLeaseOnHealthFailure();
+        throw err;
+      }
       stats.enqueueFailed += 1;
       if (!(err instanceof EnqueueFailedError)) {
         const errMsg = err && err.message ? String(err.message) : String(err);
@@ -739,6 +811,8 @@ async function relayPendingEnqueues ({
 async function runOutboxRelayCycle ({
   store,
   queue,
+  configs = null,
+  healthGate = null,
   authoritativeRevisionProvider = null,
   queuedJobStateResolver = null,
   completionHandlerResolver = null,
@@ -761,6 +835,8 @@ async function runOutboxRelayCycle ({
   logger = null
 } = {}) {
   const stopRequested = () => typeof shouldStop === 'function' && shouldStop();
+
+  assertRelayHealthy({ healthGate, configs, operation: 'outbox relay cycle' });
 
   const recovery = await recoverExpiredDispatchLeases({
     store,
@@ -798,6 +874,8 @@ async function runOutboxRelayCycle ({
     };
   }
 
+  assertRelayHealthy({ healthGate, configs, operation: 'outbox relay completion retries' });
+
   const { processDueCompletionRetries } = getPreDispatchFence();
   const completionRetries = await processDueCompletionRetries({
     outboxStore: store,
@@ -829,6 +907,8 @@ async function runOutboxRelayCycle ({
     };
   }
 
+  assertRelayHealthy({ healthGate, configs, operation: 'outbox relay orphan recovery' });
+
   const orphanedQueued = await recoverOrphanedQueuedJobs({
     store,
     queuedJobStateResolver,
@@ -855,9 +935,13 @@ async function runOutboxRelayCycle ({
     };
   }
 
+  assertRelayHealthy({ healthGate, configs, operation: 'outbox relay enqueue phase' });
+
   const relay = await relayPendingEnqueues({
     store,
     queue,
+    configs,
+    healthGate,
     authoritativeRevisionProvider,
     now,
     batchSize,
@@ -898,6 +982,7 @@ class OutboxRelayWorker {
     maxCompletionAttempts = null,
     stopDrainTimeoutMs = DEFAULT_STOP_DRAIN_TIMEOUT_MS,
     username = 'outbox-relay',
+    healthGate = null,
     logger = null
   } = {}) {
     this.configs = configs;
@@ -924,6 +1009,7 @@ class OutboxRelayWorker {
     this.maxCompletionAttempts = maxCompletionAttempts;
     this.stopDrainTimeoutMs = stopDrainTimeoutMs;
     this.username = username;
+    this.healthGate = healthGate;
     this.logger = logger;
     this.handle = null;
     this.running = false;
@@ -1007,6 +1093,12 @@ class OutboxRelayWorker {
     }
     this.resolveAndGuardMongoTarget();
 
+    assertRelayHealthy({
+      healthGate: this.healthGate,
+      configs: this.configs,
+      operation: 'outbox relay cycle'
+    });
+
     if (this.running || this.inFlightCycle !== null) {
       return { skipped: true, reason: 'already_running' };
     }
@@ -1021,6 +1113,8 @@ class OutboxRelayWorker {
         cycleResult = await runOutboxRelayCycle({
           store: this.store,
           queue: this.queue,
+          configs: this.configs,
+          healthGate: this.healthGate,
           authoritativeRevisionProvider: this.authoritativeRevisionProvider,
           queuedJobStateResolver: this.queuedJobStateResolver,
           completionHandlerResolver: this.completionHandlerResolver,

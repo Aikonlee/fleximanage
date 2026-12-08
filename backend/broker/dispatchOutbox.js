@@ -513,7 +513,8 @@ async function enqueueFromOutbox ({
   queueOptions = { priority: 'high', attempts: 1, removeOnComplete: true },
   now = new Date(),
   expectedRelayToken = null,
-  nextEnqueueAtOnFailure = null
+  nextEnqueueAtOnFailure = null,
+  healthGate = null
 }) {
   if (!store || typeof store.findOne !== 'function') {
     throw new Error('Durable outbox store is required');
@@ -554,6 +555,12 @@ async function enqueueFromOutbox ({
     action: record.action
   });
   const safeResponse = validateKueResponse(response, { path: '$.response' });
+
+  // Synchronous fail-closed worker lifecycle health gate immediately before queue.addJob
+  // (zero awaits between this check and Redis/Kue enqueue).
+  if (typeof healthGate === 'function') {
+    healthGate({ operation: 'outbox relay enqueue' });
+  }
 
   let job;
   try {

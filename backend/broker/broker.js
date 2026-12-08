@@ -199,8 +199,19 @@ const deviceProcessor = async (job) => {
   // Fail closed before admitting any job if worker capability DB heartbeat is lost/stale
   // (when cutover guard lifecycle is active) or if durable cutover startup compatibility
   // has not been validated for this process.
-  cutoverGuard.assertWorkerHeartbeatHealthy({ configs });
+  cutoverGuard.assertWorkerHeartbeatHealthy({ configs, operation: 'broker job admission' });
   await cutoverGuard.ensureStartupCompatibilityValidated({ configs });
+  // Re-verify worker health after async startup compatibility DB read before starting dispatch.
+  try {
+    cutoverGuard.assertWorkerHeartbeatHealthy({ configs, operation: 'broker job dispatch' });
+  } catch (healthErr) {
+    healthErr.healthGateBlocked = true;
+    healthErr.retrySafe = true;
+    healthErr.ambiguous = false;
+    healthErr.requiresSyncBarrier = false;
+    healthErr.sentTaskCount = 0;
+    throw healthErr;
+  }
 
   const jobExecution = executeDeviceJob(job);
   activeBrokerJobs.add(jobExecution);
@@ -268,12 +279,48 @@ const executeDeviceJob = async (job) => {
   const operations = [];
   const mId = job.data.metadata.target;
   const org = job.data.metadata.org;
+
+  // Centralized fail-closed worker lifecycle health check run synchronously immediately
+  // before every socket send (all legacy tasks, scoped and non-scoped).
+  // Note: residual read-to-socket TOCTOU after this check passes remains a device-side gate.
+  const assertPreSendWorkerHealth = (taskIndex) => {
+    try {
+      cutoverGuard.assertWorkerHeartbeatHealthy({
+        configs,
+        operation: `broker socket send (task ${taskIndex}/${tasksLength})`
+      });
+      return null;
+    } catch (healthErr) {
+      healthErr.healthGateBlocked = true;
+      healthErr.sentTaskCount = sentTaskCount;
+      healthErr.totalTaskCount = tasksLength;
+      healthErr.taskIndex = taskIndex;
+      if (sentTaskCount > 0) {
+        healthErr.ambiguous = true;
+        healthErr.requiresSyncBarrier = true;
+        healthErr.retrySafe = false;
+        healthErr.message =
+          `${healthErr.message} (ambiguous partial dispatch after ` +
+          `${sentTaskCount}/${tasksLength} tasks; sync barrier required)`;
+      } else {
+        healthErr.ambiguous = false;
+        healthErr.requiresSyncBarrier = false;
+        healthErr.retrySafe = true;
+      }
+      return healthErr;
+    }
+  };
+
   return new Promise((resolve, reject) => {
     operations.push((callback) => { callback(null, 'Start Job Tasks, job ID=' + job.id); });
     tasks.forEach((task) => {
       const taskIndex = ++curTask;
       if (isScopedLegacy) {
         operations.push((inp, done) => {
+          const preAdmissionHealthErr = assertPreSendWorkerHealth(taskIndex);
+          if (preAdmissionHealthErr) {
+            return done(preAdmissionHealthErr, false);
+          }
           cutoverGuard.assertLegacyConsumerAdmission({
             configs,
             job,
@@ -283,6 +330,10 @@ const executeDeviceJob = async (job) => {
             expectedEpoch: preDispatchEpoch
           })
             .then(() => {
+              const preSendHealthErr = assertPreSendWorkerHealth(taskIndex);
+              if (preSendHealthErr) {
+                return done(preSendHealthErr, false);
+              }
               const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
               step(inp, (err, res) => {
                 if (!err) sentTaskCount += 1;
@@ -296,7 +347,17 @@ const executeDeviceJob = async (job) => {
             });
         });
       } else {
-        operations.push(devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength));
+        operations.push((inp, done) => {
+          const preSendHealthErr = assertPreSendWorkerHealth(taskIndex);
+          if (preSendHealthErr) {
+            return done(preSendHealthErr, false);
+          }
+          const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
+          step(inp, (err, res) => {
+            if (!err) sentTaskCount += 1;
+            done(err, res);
+          });
+        });
       }
     });
     // Execute all tasks
@@ -306,12 +367,38 @@ const executeDeviceJob = async (job) => {
     async.waterfall(operations, async (error, results) => {
       if (error) {
         logger.error('Job error', { params: { job: job, err: error.message }, job: job });
+        if (error.healthGateBlocked === true && error.sentTaskCount === 0) {
+          // Pre-send non-delivery before any task crossed the socket boundary:
+          // keep retry-safe without marking device out-of-sync or failing the job permanently.
+          return reject(error);
+        }
         // Call error callback only if the job reached maximal retries
         // We check if the remaining attempts are less than 1 instead of 0
         // since this code runs before the number of attempts is decreased.
         const { remaining } = job.toJSON().attempts;
         const sendAttempts = job.data.metadata.sendAttempts ?? 0;
-        if (error.cutoverBlocked === true) {
+        if (error.healthGateBlocked === true && error.sentTaskCount > 0) {
+          try {
+            const resp = job && job.data && job.data.response ? job.data.response : {};
+            await dispatcher.error(job.id, {
+              ...resp,
+              data: {
+                ...(resp.data && typeof resp.data === 'object' ? resp.data : {}),
+                error: error.message,
+                ambiguous: true,
+                requiresSyncBarrier: true,
+                sentTaskCount: error.sentTaskCount,
+                totalTaskCount: error.totalTaskCount
+              }
+            });
+          } catch (cbErr) {
+            logger.error('Dispatcher error callback failed after mid-job health gate rejection', {
+              params: { jobId: job.id, err: cbErr.message }
+            });
+          }
+          if (typeof job.error === 'function') job.error(error.message);
+          if (typeof job.failed === 'function') job.failed();
+        } else if (error.cutoverBlocked === true) {
           try {
             const resp = job && job.data && job.data.response ? job.data.response : {};
             await dispatcher.error(job.id, {
@@ -366,7 +453,11 @@ const executeDeviceJob = async (job) => {
             params: { err: err.message, machineId: mId }
           });
         }
-        reject(error.cutoverBlocked === true ? error : error.message);
+        reject(
+          error.cutoverBlocked === true || error.healthGateBlocked === true
+            ? error
+            : error.message
+        );
       } else {
         logger.info('Job completed', {
           params: {

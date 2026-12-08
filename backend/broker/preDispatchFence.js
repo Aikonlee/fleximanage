@@ -1482,6 +1482,26 @@ async function matchesAuthoritativeRevision (authoritativeRevisionProvider, fenc
   return true;
 }
 
+function checkPreSendWorkerHealth (configs, taskIndex) {
+  try {
+    cutoverGuard.assertWorkerHeartbeatHealthy({
+      configs,
+      operation: `fenced pre-send (task ${taskIndex || 1})`
+    });
+    return null;
+  } catch (err) {
+    return {
+      allowed: false,
+      reason: 'worker_heartbeat_unhealthy',
+      staleRevision: false,
+      failClosed: true,
+      healthGateBlocked: true,
+      code: (err && err.code) || 'WORKER_HEARTBEAT_LOST',
+      errorMessage: sanitizeErrorMessage(err && err.message ? err.message : err)
+    };
+  }
+}
+
 async function verifyPreSendFence ({
   outboxStore,
   record = null,
@@ -1497,16 +1517,21 @@ async function verifyPreSendFence ({
 }) {
   // Final backend authoritative fence run after async hydration and immediately before socket
   // send (zero awaits between this returning { allowed: true } and synchronous socket.send).
-  // Re-checks BOTH outbox state (higher revision, claim ownership/lease, sync barrier, in-flight
-  // dispatch) AND authoritative entity/operation/lifecycle state (preventing stale reprovision
-  // or slot-reuse sends if operationId/state/lifecycleGeneration changes without a higher outbox
-  // revision).
-  // Residual TOCTOU limit: bounded MongoDB rereads alone cannot eliminate the irreducible window
-  // between the final DB read snapshot and socket.send(...) / remote flexiagent execution; full
-  // post-check-to-socket and post-send fencing requires device-side (flexiagent) monotonic
-  // revision/generation enforcement.
+  // Re-checks worker lifecycle heartbeat health, outbox state (higher revision, claim
+  // ownership/lease, sync barrier, in-flight dispatch), AND authoritative entity/operation/
+  // lifecycle state (preventing stale reprovision or slot-reuse sends if operationId/state/
+  // lifecycleGeneration changes without a higher outbox revision).
+  // Residual TOCTOU limit: bounded MongoDB rereads and pre-send health checks alone cannot
+  // eliminate the irreducible window between the final check and socket.send(...) / remote
+  // flexiagent execution; full post-check-to-socket and post-send fencing remains a device-side
+  // (flexiagent) monotonic revision/generation gate.
   const useLiveClock = now === undefined;
   const checkTime = useLiveClock ? new Date() : now;
+
+  const entryHealthFailure = checkPreSendWorkerHealth(configs, taskIndex);
+  if (entryHealthFailure) {
+    return entryHealthFailure;
+  }
 
   if (await hasHigherRevision(outboxStore, fence)) {
     return { allowed: false, reason: 'superseded_before_send', staleRevision: true };
@@ -1621,6 +1646,13 @@ async function verifyPreSendFence ({
     ) {
       return { allowed: false, reason: 'dispatch_lease_expired_before_send' };
     }
+  }
+
+  // Final synchronous worker lifecycle health gate immediately before returning { allowed: true }
+  // (zero awaits between this check and socket.send).
+  const finalHealthFailure = checkPreSendWorkerHealth(configs, taskIndex);
+  if (finalHealthFailure) {
+    return finalHealthFailure;
   }
 
   return { allowed: true };
@@ -1836,6 +1868,21 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
     );
   }
 
+  const assertFencedPreClaimHealth = (operation) => {
+    try {
+      cutoverGuard.assertWorkerHeartbeatHealthy({ configs, operation });
+    } catch (healthErr) {
+      healthErr.healthGateBlocked = true;
+      healthErr.retrySafe = true;
+      healthErr.ambiguous = false;
+      healthErr.requiresSyncBarrier = false;
+      healthErr.sentTaskCount = 0;
+      throw healthErr;
+    }
+  };
+
+  assertFencedPreClaimHealth('fenced job admission');
+
   if (cutoverGuard.isScopedFencedReprovisionFence(fence)) {
     await cutoverGuard.assertFencedConsumerAdmission({
       configs,
@@ -1844,6 +1891,7 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
       taskIndex: 0,
       sentTaskCount: 0
     });
+    assertFencedPreClaimHealth('fenced job claim');
   }
 
   const outboxStore = getOutboxStore();
@@ -2069,6 +2117,66 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             leaseErr.alreadyFinalized = true;
             throw leaseErr;
           }
+          if (preSend.reason === 'worker_heartbeat_unhealthy') {
+            const healthErrMsg = preSend.errorMessage ||
+              `Worker lifecycle health check failed (${preSend.code || 'WORKER_HEARTBEAT_LOST'}) ` +
+              `before task 1 for opId=${fence.opId}`;
+            const releaseRes = await outboxStore.updateOne(
+              buildDispatchCasFilter(fence, dispatchToken),
+              {
+                $set: {
+                  status: 'queued',
+                  dispatchToken: null,
+                  dispatchLeaseExpiresAt: null,
+                  lastError: healthErrMsg,
+                  updatedAt: now
+                }
+              }
+            );
+            if (!didCasModify(releaseRes)) {
+              await projectLostLeaseIfAmbiguous({
+                completionHandler,
+                outboxStore,
+                fence,
+                jobId: jobIdStr,
+                fallbackError: healthErrMsg,
+                logger
+              });
+            }
+            if (logger && typeof logger.warn === 'function') {
+              logger.warn(
+                'Pre-send worker lifecycle health gate blocked fenced job before task 1; ' +
+                'released claim back to queued for safe retry',
+                {
+                  params: {
+                    jobId: job.id,
+                    opId: fence.opId,
+                    revision: fence.revision,
+                    code: preSend.code || 'WORKER_HEARTBEAT_LOST'
+                  }
+                }
+              );
+            }
+            const healthErr = new cutoverGuard.CutoverCompatibilityError(healthErrMsg, {
+              code: preSend.code || 'WORKER_HEARTBEAT_LOST',
+              status: 503,
+              details: {
+                opId: fence.opId,
+                revision: fence.revision,
+                sentTaskCount: 0,
+                totalTaskCount,
+                retrySafe: true
+              }
+            });
+            healthErr.alreadyFinalized = true;
+            healthErr.healthGateBlocked = true;
+            healthErr.retrySafe = true;
+            healthErr.ambiguous = false;
+            healthErr.requiresSyncBarrier = false;
+            healthErr.sentTaskCount = 0;
+            healthErr.totalTaskCount = totalTaskCount;
+            throw healthErr;
+          }
           if (preSend.failClosed === true) {
             const failErrMsg = preSend.errorMessage ||
               `Pre-send authoritative entity fence failed (${preSend.reason}) before sending ` +
@@ -2187,8 +2295,31 @@ async function processFencedJob (job, { configs, devUtils, logger } = {}) {
             logger
           });
         }
-        const midErr = new Error(midErrMsg);
+        const midErr = preSend.healthGateBlocked === true
+          ? new cutoverGuard.CutoverCompatibilityError(midErrMsg, {
+            code: preSend.code || 'WORKER_HEARTBEAT_LOST',
+            status: 503,
+            details: {
+              opId: fence.opId,
+              revision: fence.revision,
+              sentTaskCount,
+              totalTaskCount,
+              ambiguous: true,
+              requiresSyncBarrier: true,
+              retrySafe: false
+            }
+          })
+          : new Error(midErrMsg);
         midErr.alreadyFinalized = true;
+        if (preSend.code && !midErr.code) midErr.code = preSend.code;
+        if (preSend.healthGateBlocked === true) {
+          midErr.healthGateBlocked = true;
+          midErr.ambiguous = true;
+          midErr.requiresSyncBarrier = true;
+          midErr.retrySafe = false;
+          midErr.sentTaskCount = sentTaskCount;
+          midErr.totalTaskCount = totalTaskCount;
+        }
         throw midErr;
       }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-// flexiWAN SD-WAN software - flexiEdge, flexiManage. For more information go to https://flexiwan.com
+// flexiWAN SD-WAN software - flexiEdge, flexiManage.
+// For more information go to https://flexiwan.com
 // Copyright (C) 2019  flexiWAN Ltd.
 
 // This program is free software: you can redistribute it and/or modify
@@ -16,27 +17,212 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+'use strict';
+
 const path = require('path');
-require('dotenv').config({ path: path.join(__dirname, '../.env') });
-const configs = require('../configs')();
-const logger = require('../logging/logging')({ module: module.filename, type: 'req' });
 
-const ExpressServer = require('../expressserver');
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15000;
+const DEFAULT_RELAY_DRAIN_TIMEOUT_MS = 10000;
+const SHUTDOWN_SIGNALS = Object.freeze(['SIGINT', 'SIGTERM']);
 
-const launchServer = async () => {
-  try {
-    const openapiYaml = path.join(__dirname, '../api', 'openapi.yaml');
-    const httpPort = configs.get('httpPort');
-    const httpsPort = configs.get('httpsPort');
-    this.expressServer = new ExpressServer(httpPort, httpsPort, openapiYaml);
-    await this.expressServer.startupPromise;
-  } catch (error) {
-    logger.error(error);
-    if (this.expressServer && typeof this.expressServer.close === 'function') {
-      await this.expressServer.close();
-    }
-    process.exit(1);
+function createServerLifecycle ({
+  ExpressServerClass = null,
+  configsObj = null,
+  loggerObj = null,
+  processObj = process,
+  openapiYamlPath = path.join(__dirname, '../api', 'openapi.yaml'),
+  shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  relayDrainTimeoutMs = undefined,
+  signals = SHUTDOWN_SIGNALS
+} = {}) {
+  if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0) {
+    throw new Error('Invalid shutdownTimeoutMs');
   }
-};
+  const effectiveRelayDrainTimeoutMs = relayDrainTimeoutMs !== undefined
+    ? relayDrainTimeoutMs
+    : Math.min(DEFAULT_RELAY_DRAIN_TIMEOUT_MS, shutdownTimeoutMs);
+  if (!Number.isFinite(effectiveRelayDrainTimeoutMs) || effectiveRelayDrainTimeoutMs < 0) {
+    throw new Error('Invalid relayDrainTimeoutMs');
+  }
 
-launchServer().catch(e => logger.error(e));
+  let expressServer = null;
+  let shutdownPromise = null;
+  let exited = false;
+  const attachedListeners = [];
+
+  const detachSignals = () => {
+    while (attachedListeners.length > 0) {
+      const { signal, listener } = attachedListeners.pop();
+      if (processObj && typeof processObj.removeListener === 'function') {
+        processObj.removeListener(signal, listener);
+      } else if (processObj && typeof processObj.off === 'function') {
+        processObj.off(signal, listener);
+      }
+    }
+  };
+
+  const exitOnce = (code) => {
+    if (exited) {
+      return;
+    }
+    exited = true;
+    detachSignals();
+    if (processObj && typeof processObj.exit === 'function') {
+      processObj.exit(code);
+    }
+  };
+
+  const shutdown = (reason, { exitCode = 0 } = {}) => {
+    if (shutdownPromise !== null) {
+      if (loggerObj && typeof loggerObj.warn === 'function') {
+        loggerObj.warn(
+          `Shutdown already in progress; ignoring duplicate trigger (${reason})`
+        );
+      }
+      return shutdownPromise;
+    }
+
+    const runShutdown = async () => {
+      let finalExitCode = exitCode;
+      let timeoutHandle = null;
+      const timeoutToken = { __shutdownTimedOut: true };
+
+      if (loggerObj && typeof loggerObj.info === 'function') {
+        loggerObj.info(`Initiating server shutdown (${reason})`);
+      }
+
+      const serverToClose = expressServer;
+      if (serverToClose && typeof serverToClose.close === 'function') {
+        const closeAttempt = Promise.resolve()
+          .then(() => serverToClose.close({ drainTimeoutMs: effectiveRelayDrainTimeoutMs }))
+          .then((result) => ({ ok: true, result }))
+          .catch((error) => ({ ok: false, error }));
+
+        const budgetPromise = new Promise((resolve) => {
+          timeoutHandle = setTimeout(() => resolve(timeoutToken), shutdownTimeoutMs);
+        });
+
+        try {
+          const winner = await Promise.race([closeAttempt, budgetPromise]);
+          if (winner === timeoutToken) {
+            finalExitCode = 1;
+            if (loggerObj && typeof loggerObj.error === 'function') {
+              loggerObj.error(
+                `Server shutdown exceeded time budget (${shutdownTimeoutMs}ms) during ${reason}; ` +
+                'forcing exit with non-zero code'
+              );
+            }
+          } else if (!winner.ok) {
+            finalExitCode = 1;
+            if (loggerObj && typeof loggerObj.error === 'function') {
+              loggerObj.error(winner.error);
+            }
+          } else if (
+            winner.result &&
+            winner.result.relayStopResult &&
+            winner.result.relayStopResult.stopped === false
+          ) {
+            finalExitCode = 1;
+            if (loggerObj && typeof loggerObj.warn === 'function') {
+              loggerObj.warn(
+                'OutboxRelayWorker did not finish draining within budget; ' +
+                'preserving leased state and exiting non-zero'
+              );
+            }
+          }
+        } finally {
+          if (timeoutHandle !== null) {
+            clearTimeout(timeoutHandle);
+            timeoutHandle = null;
+          }
+        }
+      }
+
+      exitOnce(finalExitCode);
+      return { reason, exitCode: finalExitCode };
+    };
+
+    shutdownPromise = runShutdown();
+    return shutdownPromise;
+  };
+
+  const attachSignals = () => {
+    if (attachedListeners.length > 0 || !processObj || typeof processObj.on !== 'function') {
+      return;
+    }
+    for (const signal of signals) {
+      const listener = () => {
+        shutdown(signal, { exitCode: 0 }).catch((err) => {
+          if (loggerObj && typeof loggerObj.error === 'function') {
+            loggerObj.error(err);
+          }
+          exitOnce(1);
+        });
+      };
+      processObj.on(signal, listener);
+      attachedListeners.push({ signal, listener });
+    }
+  };
+
+  const start = async () => {
+    attachSignals();
+    try {
+      const ServerCtor = ExpressServerClass || require('../expressserver');
+      const cfg = configsObj || require('../configs')();
+      const httpPort = cfg.get('httpPort');
+      const httpsPort = cfg.get('httpsPort');
+      if (shutdownPromise !== null) {
+        return await shutdownPromise;
+      }
+      expressServer = new ServerCtor(httpPort, httpsPort, openapiYamlPath);
+      if (shutdownPromise !== null) {
+        return await shutdownPromise;
+      }
+      await expressServer.startupPromise;
+      return expressServer;
+    } catch (error) {
+      if (loggerObj && typeof loggerObj.error === 'function') {
+        loggerObj.error(error);
+      }
+      return await shutdown('startup_failure', { exitCode: 1 });
+    }
+  };
+
+  return {
+    start,
+    shutdown,
+    detachSignals,
+    getServer: () => expressServer,
+    getShutdownPromise: () => shutdownPromise
+  };
+}
+
+function launchServer () {
+  require('dotenv').config({ path: path.join(__dirname, '../.env') });
+  const configs = require('../configs')();
+  const logger = require('../logging/logging')({ module: module.filename, type: 'req' });
+  const ExpressServer = require('../expressserver');
+
+  const lifecycle = createServerLifecycle({
+    ExpressServerClass: ExpressServer,
+    configsObj: configs,
+    loggerObj: logger,
+    processObj: process
+  });
+  return lifecycle.start();
+}
+
+if (require.main === module) {
+  launchServer().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  DEFAULT_RELAY_DRAIN_TIMEOUT_MS,
+  SHUTDOWN_SIGNALS,
+  createServerLifecycle,
+  launchServer
+};

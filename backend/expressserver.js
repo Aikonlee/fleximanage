@@ -120,7 +120,9 @@ class ExpressServer {
 
     this.outboxRelayWorker = null;
     this.outboxRelayStopped = false;
+    this.outboxRelayStopPromise = null;
     this.closed = false;
+    this.closePromise = null;
 
     this.setupMiddleware = this.setupMiddleware.bind(this);
     this.startPeriodicTasks = this.startPeriodicTasks.bind(this);
@@ -539,7 +541,7 @@ class ExpressServer {
    */
   onError (port) {
     return (error) => {
-      this.stopOutboxRelayWorker();
+      Promise.resolve(this.stopOutboxRelayWorker()).catch(() => {});
       if (error.syscall !== 'listen') {
         throw error;
       }
@@ -611,7 +613,7 @@ class ExpressServer {
     }
 
     if (activeOutboxRelayEntry && activeOutboxRelayEntry.owner !== this) {
-      activeOutboxRelayEntry.owner.stopOutboxRelayWorker();
+      Promise.resolve(activeOutboxRelayEntry.owner.stopOutboxRelayWorker()).catch(() => {});
     }
 
     const preDispatchFence = require('./broker/preDispatchFence');
@@ -641,7 +643,7 @@ class ExpressServer {
     } catch (err) {
       if (worker.handle !== null) {
         try {
-          worker.stop();
+          Promise.resolve(worker.stop()).catch(() => {});
         } catch (_stopErr) {}
       }
       throw err;
@@ -658,23 +660,79 @@ class ExpressServer {
     return worker;
   }
 
-  stopOutboxRelayWorker () {
+  stopOutboxRelayWorker ({ drainTimeoutMs } = {}) {
+    if (this.outboxRelayStopPromise) {
+      return this.outboxRelayStopPromise;
+    }
     const worker = this.outboxRelayWorker;
     if (!worker || this.outboxRelayStopped) {
-      return false;
+      return Promise.resolve({
+        stopped: true,
+        drained: true,
+        timedOut: false,
+        hadInFlight: false,
+        inFlight: false
+      });
     }
-    this.outboxRelayStopped = true;
-    this.outboxRelayWorker = null;
-    if (activeOutboxRelayEntry && activeOutboxRelayEntry.worker === worker) {
-      activeOutboxRelayEntry = null;
-    }
-    worker.stop();
-    logger.info('OutboxRelayWorker stopped');
-    return true;
+
+    const stopOptions = drainTimeoutMs !== undefined ? { drainTimeoutMs } : undefined;
+    const stopPromise = Promise.resolve(worker.stop(stopOptions)).then((rawResult) => {
+      const result = rawResult && typeof rawResult === 'object'
+        ? rawResult
+        : {
+            stopped: true,
+            drained: true,
+            timedOut: false,
+            hadInFlight: false,
+            inFlight: false
+          };
+
+      if (result.stopped) {
+        this.outboxRelayStopped = true;
+        if (this.outboxRelayWorker === worker) {
+          this.outboxRelayWorker = null;
+        }
+        if (activeOutboxRelayEntry && activeOutboxRelayEntry.worker === worker) {
+          activeOutboxRelayEntry = null;
+        }
+        logger.info('OutboxRelayWorker stopped');
+      } else {
+        this.outboxRelayStopped = false;
+        logger.warn(
+          'OutboxRelayWorker drain timed out with cycle still in flight; ' +
+          'not marking stopped and preserving leased state for safe recovery',
+          { params: { drainTimeoutMs: stopOptions ? stopOptions.drainTimeoutMs : undefined } }
+        );
+        if (worker.inFlightCycle && typeof worker.inFlightCycle.then === 'function') {
+          worker.inFlightCycle.then(() => {
+            if (typeof worker.isStopped === 'function' && worker.isStopped()) {
+              this.outboxRelayStopped = true;
+              if (this.outboxRelayWorker === worker) {
+                this.outboxRelayWorker = null;
+              }
+              if (activeOutboxRelayEntry && activeOutboxRelayEntry.worker === worker) {
+                activeOutboxRelayEntry = null;
+              }
+              logger.info('OutboxRelayWorker late in-flight cycle settled; worker now stopped');
+            }
+          }).catch(() => {});
+        }
+      }
+      return result;
+    }).finally(() => {
+      if (this.outboxRelayStopPromise === stopPromise) {
+        this.outboxRelayStopPromise = null;
+      }
+    });
+
+    this.outboxRelayStopPromise = stopPromise;
+    return stopPromise;
   }
 
   async launch () {
-    this.closed = false;
+    if (this.closed) {
+      return;
+    }
     this.addErrorHandler();
 
     // Always load durable cutover state and validate startup compatibility before
@@ -736,7 +794,7 @@ class ExpressServer {
       this.secureServer.on('error', this.onError(this.securePort));
       this.secureServer.on('listening', this.onListening(this.secureServer));
     } catch (error) {
-      this.stopOutboxRelayWorker();
+      await this.stopOutboxRelayWorker();
       if (wssCreated && this.wss && typeof this.wss.close === 'function') {
         try {
           this.wss.close();
@@ -760,26 +818,39 @@ class ExpressServer {
     }
   }
 
-  async close () {
+  async close ({ drainTimeoutMs } = {}) {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
     this.closed = true;
-    this.stopOutboxRelayWorker();
-    const wss = this.wss;
-    this.wss = undefined;
-    if (wss !== undefined && typeof wss.close === 'function') {
-      await wss.close();
-    }
-    const server = this.server;
-    this.server = undefined;
-    if (server !== undefined) {
-      await server.close();
-      console.log(`HTTP Server on port ${this.port} shut down`);
-    }
-    const secureServer = this.secureServer;
-    this.secureServer = undefined;
-    if (secureServer !== undefined) {
-      await secureServer.close();
-      console.log(`HTTPS Server on port ${this.securePort} shut down`);
-    }
+    const runClose = async () => {
+      const relayStopResult = await this.stopOutboxRelayWorker(
+        drainTimeoutMs !== undefined ? { drainTimeoutMs } : undefined
+      );
+      const wss = this.wss;
+      this.wss = undefined;
+      if (wss !== undefined && typeof wss.close === 'function') {
+        await wss.close();
+      }
+      const server = this.server;
+      this.server = undefined;
+      if (server !== undefined) {
+        await server.close();
+        console.log(`HTTP Server on port ${this.port} shut down`);
+      }
+      const secureServer = this.secureServer;
+      this.secureServer = undefined;
+      if (secureServer !== undefined) {
+        await secureServer.close();
+        console.log(`HTTPS Server on port ${this.securePort} shut down`);
+      }
+      return {
+        closed: true,
+        relayStopResult
+      };
+    };
+    this.closePromise = runClose();
+    return this.closePromise;
   }
 }
 

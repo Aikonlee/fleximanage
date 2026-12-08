@@ -1887,4 +1887,294 @@ describe('Phase 2: Durable outbox relay, lease recovery, CAS & DB target guards'
       expect(mockDeviceSendMessage.mock.calls.length).toBeLessThanOrEqual(1);
       expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
     });
+
+  test(
+    'OutboxRelayWorker.stop awaits in-flight cycle, refuses new cycles, stops before next ' +
+    'batch item, and reports stopped only after DB write finishes',
+    async () => {
+      const t0 = new Date('2026-12-08T01:00:00.000Z');
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: 'tun-drain-1',
+        machineId,
+        opId: 'op-drain-graceful-1',
+        revision: 1,
+        action: 'reprovision',
+        now: t0
+      });
+      await createDurableIntent({
+        store: outboxStore,
+        org: orgId,
+        entityType: 'tunnel',
+        entityId: 'tun-drain-2',
+        machineId,
+        opId: 'op-drain-graceful-2',
+        revision: 1,
+        action: 'reprovision',
+        now: new Date(t0.getTime() + 10)
+      });
+
+      const enabledConfigs = {
+        get: (k) => ({
+          brokerPreDispatchFenceEnabled: true,
+          brokerOutboxRelayEnabled: true,
+          mongoUrl: 'mongodb://127.0.0.1:27099/flexi_outbox_test'
+        }[k])
+      };
+
+      const worker = new OutboxRelayWorker({
+        configs: enabledConfigs,
+        store: outboxStore,
+        queue: deviceQueues,
+        requireIsolatedLoopback: true,
+        intervalMs: 60000
+      });
+
+      expect(worker.start()).toBe(true);
+
+      let releaseSave;
+      let markSaveEntered;
+      const saveEntered = new Promise((resolve) => { markSaveEntered = resolve; });
+      saveHook = () => {
+        markSaveEntered();
+        return new Promise((resolve) => { releaseSave = resolve; });
+      };
+
+      const cyclePromise = worker.runOnce({ now: t0 });
+      await saveEntered;
+
+      let stopSettled = false;
+      const stopPromise = worker.stop({ drainTimeoutMs: 5000 }).then((res) => {
+        stopSettled = true;
+        return res;
+      });
+
+      // Flush microtasks: stop must STILL be waiting on the in-flight cycle
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(stopSettled).toBe(false);
+      expect(worker.handle).toBeNull();
+      expect(worker.isStopped()).toBe(false);
+
+      // New cycles must be refused while draining
+      const refusedRun = await worker.runOnce({ now: t0 });
+      expect(refusedRun).toEqual({ skipped: true, reason: 'stopping' });
+
+      // Release in-flight enqueue/DB write so graceful drain completes
+      saveHook = null;
+      releaseSave();
+
+      const [cycleRes, stopRes] = await Promise.all([cyclePromise, stopPromise]);
+      expect(cycleRes.relay.enqueued).toBe(1);
+      expect(stopRes).toMatchObject({
+        stopped: true,
+        drained: true,
+        timedOut: false,
+        hadInFlight: true,
+        inFlight: false
+      });
+      expect(worker.isStopped()).toBe(true);
+
+      // Doc 1 finished cleanly; Doc 2 was NOT claimed after stop was requested
+      const doc1 = await outboxStore.findOne({ opId: 'op-drain-graceful-1', machineId });
+      const doc2 = await outboxStore.findOne({ opId: 'op-drain-graceful-2', machineId });
+      expect(doc1.status).toBe('queued');
+      expect(doc1.relayToken).toBeNull();
+      expect(doc2.status).toBe('pending_enqueue');
+      expect(doc2.relayToken).toBeNull();
+    });
+
+  test(
+    'OutboxRelayWorker.stop force-timeout does NOT falsely claim stopped and preserves leased ' +
+    'state for safe recovery while DB write is ongoing',
+    async () => {
+      jest.useFakeTimers();
+      try {
+        const t0 = new Date('2026-12-08T01:10:00.000Z');
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: 'tun-timeout-1',
+          machineId,
+          opId: 'op-drain-timeout-1',
+          revision: 1,
+          action: 'reprovision',
+          now: t0
+        });
+
+        const enabledConfigs = {
+          get: (k) => ({
+            brokerPreDispatchFenceEnabled: true,
+            brokerOutboxRelayEnabled: true,
+            mongoUrl: 'mongodb://127.0.0.1:27099/flexi_outbox_test'
+          }[k])
+        };
+        const mockLogger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+
+        const worker = new OutboxRelayWorker({
+          configs: enabledConfigs,
+          store: outboxStore,
+          queue: deviceQueues,
+          requireIsolatedLoopback: true,
+          intervalMs: 60000,
+          relayLeaseMs: 30000,
+          logger: mockLogger
+        });
+
+        expect(worker.start()).toBe(true);
+
+        // Pause inside store.updateOne (after queue.addJob) to simulate an ongoing DB write
+        // with uncertain dispatch/enqueue persistence
+        let releaseDbWrite;
+        let markDbWriteEntered;
+        const dbWriteEntered = new Promise((resolve) => { markDbWriteEntered = resolve; });
+        const origUpdateOne = outboxStore.updateOne.bind(outboxStore);
+        outboxStore.updateOne = async (...args) => {
+          markDbWriteEntered();
+          await new Promise((resolve) => { releaseDbWrite = resolve; });
+          return origUpdateOne(...args);
+        };
+
+        const cyclePromise = worker.runOnce({ now: t0 });
+        await dbWriteEntered;
+
+        const stopPromise = worker.stop({ drainTimeoutMs: 500 });
+        await jest.advanceTimersByTimeAsync(500);
+        const stopRes = await stopPromise;
+
+        // Must NOT falsely claim stopped while DB write is still ongoing
+        expect(stopRes).toMatchObject({
+          stopped: false,
+          drained: false,
+          timedOut: true,
+          hadInFlight: true,
+          inFlight: true
+        });
+        expect(worker.isStopped()).toBe(false);
+        expect(worker.running).toBe(true);
+        expect(mockLogger.warn).toHaveBeenCalled();
+
+        // Leased state MUST be preserved (not cleared/abandoned) on force timeout
+        const docDuringHang = await outboxStore.findOne({ opId: 'op-drain-timeout-1', machineId });
+        expect(docDuringHang.status).toBe('pending_enqueue');
+        expect(docDuringHang.relayToken).toBeTruthy();
+        expect(docDuringHang.relayLeaseExpiresAt).toEqual(new Date(t0.getTime() + 30000));
+
+        // While still in-flight after timeout, new cycles and restart must be refused
+        expect(await worker.runOnce({ now: t0 })).toEqual({ skipped: true, reason: 'stopping' });
+        expect(worker.start()).toBe(false);
+
+        // A competing relay before lease expiry cannot touch the preserved leased record
+        const beforeExpiry = await relayPendingEnqueues({
+          store: outboxStore,
+          queue: deviceQueues,
+          now: new Date(t0.getTime() + 15000)
+        });
+        expect(beforeExpiry.scanned).toBe(0);
+
+        // Once the hung DB write finally settles, worker transitions cleanly to stopped
+        releaseDbWrite();
+        await cyclePromise;
+        expect(worker.isStopped()).toBe(true);
+        expect(worker.running).toBe(false);
+
+        const docAfterSettle = await outboxStore.findOne({ opId: 'op-drain-timeout-1', machineId });
+        expect(docAfterSettle.status).toBe('queued');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+  test(
+    'OutboxRelayWorker handles reentrant start/stop cleanly during drain, after clean stop, ' +
+    'and after force timeout',
+    async () => {
+      jest.useFakeTimers();
+      try {
+        const t0 = new Date('2026-12-08T01:20:00.000Z');
+        await createDurableIntent({
+          store: outboxStore,
+          org: orgId,
+          entityType: 'tunnel',
+          entityId: 'tun-reentrant-1',
+          machineId,
+          opId: 'op-reentrant-1',
+          revision: 1,
+          action: 'reprovision',
+          now: t0
+        });
+
+        const enabledConfigs = {
+          get: (k) => ({
+            brokerPreDispatchFenceEnabled: true,
+            brokerOutboxRelayEnabled: true,
+            mongoUrl: 'mongodb://127.0.0.1:27099/flexi_outbox_test'
+          }[k])
+        };
+
+        const worker = new OutboxRelayWorker({
+          configs: enabledConfigs,
+          store: outboxStore,
+          queue: deviceQueues,
+          requireIsolatedLoopback: true,
+          intervalMs: 60000
+        });
+
+        // Idempotent start
+        expect(worker.start()).toBe(true);
+        expect(worker.start()).toBe(true);
+        expect(jest.getTimerCount()).toBe(1);
+
+        let releaseSave;
+        let markSaveEntered;
+        const saveEntered = new Promise((resolve) => { markSaveEntered = resolve; });
+        saveHook = () => {
+          markSaveEntered();
+          return new Promise((resolve) => { releaseSave = resolve; });
+        };
+
+        const cyclePromise = worker.runOnce({ now: t0 });
+        await saveEntered;
+
+        // Reentrant concurrent stop() calls coalesce on the single drain
+        const stopP1 = worker.stop({ drainTimeoutMs: 5000 });
+        const stopP2 = worker.stop({ drainTimeoutMs: 5000 });
+
+        // Reentrant start() during active drain MUST be refused and create zero interval timers
+        expect(worker.start()).toBe(false);
+        expect(worker.handle).toBeNull();
+
+        saveHook = null;
+        releaseSave();
+        await cyclePromise;
+
+        const [res1, res2] = await Promise.all([stopP1, stopP2]);
+        expect(res1).toMatchObject({ stopped: true, drained: true, timedOut: false });
+        expect(res2).toEqual(res1);
+        expect(worker.isStopped()).toBe(true);
+        expect(jest.getTimerCount()).toBe(0);
+
+        // After clean stop finishes, start() cleanly restarts the worker and allows new cycles
+        expect(worker.start()).toBe(true);
+        expect(jest.getTimerCount()).toBe(1);
+
+        const nextCycle = await worker.runOnce({ now: new Date(t0.getTime() + 1000) });
+        expect(nextCycle.skipped).toBeUndefined();
+
+        const finalStop = await worker.stop();
+        expect(finalStop).toMatchObject({
+          stopped: true,
+          drained: true,
+          timedOut: false,
+          hadInFlight: false,
+          inFlight: false
+        });
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
 });

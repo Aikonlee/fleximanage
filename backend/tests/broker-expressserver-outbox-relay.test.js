@@ -918,6 +918,214 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
     });
 
   test(
+    'ExpressServer.close awaits in-flight OutboxRelayWorker cycle and does not log stopped ' +
+    'until DB write completes',
+    async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
+      mockConfigState.brokerOutboxRelayEnabled = true;
+      mockConfigState.brokerPreDispatchFenceEnabled = true;
+
+      const cutoverStore = createInMemoryCutoverStore([makeLegacyBaselineDoc()]);
+      const markerStore = createInMemoryMarkerStore([makeMarkerDoc()]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      let releaseFind;
+      let markFindEntered;
+      const findEntered = new Promise((resolve) => { markFindEntered = resolve; });
+      outboxStore.find = jest.fn(() => {
+        markFindEntered();
+        const p = new Promise((resolve) => {
+          releaseFind = () => resolve([]);
+        });
+        p.sort = () => p;
+        p.limit = () => p;
+        p.lean = () => p;
+        return p;
+      });
+
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      const server = await startServer();
+      const cyclePromise = server.outboxRelayWorker.runOnce();
+      await findEntered;
+
+      let closeResolved = false;
+      const closeP1 = server.close({ drainTimeoutMs: 5000 }).then((res) => {
+        closeResolved = true;
+        return res;
+      });
+      // Concurrent close() must deduplicate without calling worker.stop() twice
+      const closeP2 = server.close({ drainTimeoutMs: 5000 });
+
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(closeResolved).toBe(false);
+      expect(server.outboxRelayStopped).toBe(false);
+      expect(mockLogger.info).not.toHaveBeenCalledWith('OutboxRelayWorker stopped');
+
+      releaseFind();
+      await cyclePromise;
+      const [res1, res2] = await Promise.all([closeP1, closeP2]);
+
+      expect(closeResolved).toBe(true);
+      expect(res1.relayStopResult).toMatchObject({
+        stopped: true,
+        drained: true,
+        timedOut: false,
+        hadInFlight: true,
+        inFlight: false
+      });
+      expect(res2).toEqual(res1);
+      expect(server.outboxRelayStopped).toBe(true);
+      expect(server.outboxRelayWorker).toBeNull();
+      expect(workerStopSpy).toHaveBeenCalledTimes(1);
+      expect(mockLogger.info).toHaveBeenCalledWith('OutboxRelayWorker stopped');
+    });
+
+  test(
+    'ExpressServer.close on relay drain timeout does NOT falsely mark stopped or log stopped',
+    async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
+      mockConfigState.brokerOutboxRelayEnabled = true;
+      mockConfigState.brokerPreDispatchFenceEnabled = true;
+
+      const cutoverStore = createInMemoryCutoverStore([makeLegacyBaselineDoc()]);
+      const markerStore = createInMemoryMarkerStore([makeMarkerDoc()]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      let releaseFind;
+      let markFindEntered;
+      const findEntered = new Promise((resolve) => { markFindEntered = resolve; });
+      outboxStore.find = jest.fn(() => {
+        markFindEntered();
+        const p = new Promise((resolve) => {
+          releaseFind = () => resolve([]);
+        });
+        p.sort = () => p;
+        p.limit = () => p;
+        p.lean = () => p;
+        return p;
+      });
+
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      const server = await startServer();
+      const cyclePromise = server.outboxRelayWorker.runOnce();
+      await findEntered;
+
+      const closePromise = server.close({ drainTimeoutMs: 250 });
+      await jest.advanceTimersByTimeAsync(250);
+      const closeRes = await closePromise;
+
+      expect(closeRes.relayStopResult).toMatchObject({
+        stopped: false,
+        drained: false,
+        timedOut: true,
+        hadInFlight: true,
+        inFlight: true
+      });
+      expect(server.outboxRelayStopped).toBe(false);
+      expect(mockLogger.info).not.toHaveBeenCalledWith('OutboxRelayWorker stopped');
+      expect(mockLogger.warn).toHaveBeenCalled();
+
+      // Release hung DB call to leave clean state for afterEach
+      releaseFind();
+      await cyclePromise;
+    });
+
+  test(
+    'end-to-end bin/www SIGTERM twice drains real ExpressServer and in-flight OutboxRelayWorker ' +
+    'exactly once and exits 0',
+    async () => {
+      const EventEmitter = require('events');
+      const { createServerLifecycle } = require('../bin/www');
+
+      mockConfigState.brokerCutoverGuardEnabled = true;
+      mockConfigState.brokerOutboxRelayEnabled = true;
+      mockConfigState.brokerPreDispatchFenceEnabled = true;
+      mockConfigState.httpPort = 3000;
+      mockConfigState.httpsPort = 3443;
+
+      const cutoverStore = createInMemoryCutoverStore([makeLegacyBaselineDoc()]);
+      const markerStore = createInMemoryMarkerStore([makeMarkerDoc()]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      let releaseFind;
+      let markFindEntered;
+      const findEntered = new Promise((resolve) => { markFindEntered = resolve; });
+      outboxStore.find = jest.fn(() => {
+        markFindEntered();
+        const p = new Promise((resolve) => {
+          releaseFind = () => resolve([]);
+        });
+        p.sort = () => p;
+        p.limit = () => p;
+        p.lean = () => p;
+        return p;
+      });
+
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      const proc = new EventEmitter();
+      proc.exit = jest.fn();
+
+      const lifecycle = createServerLifecycle({
+        ExpressServerClass: ExpressServer,
+        configsObj: mockConfigs,
+        loggerObj: mockLogger,
+        processObj: proc,
+        openapiYamlPath: openApiPath,
+        shutdownTimeoutMs: 5000,
+        relayDrainTimeoutMs: 3000
+      });
+
+      const server = await lifecycle.start();
+      activeServers.push(server);
+      const closeSpy = jest.spyOn(server, 'close');
+
+      const cyclePromise = server.outboxRelayWorker.runOnce();
+      await findEntered;
+
+      // Send SIGTERM twice while relay cycle is in flight
+      proc.emit('SIGTERM');
+      proc.emit('SIGTERM');
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(proc.exit).not.toHaveBeenCalled();
+      expect(server.outboxRelayStopped).toBe(false);
+
+      releaseFind();
+      await cyclePromise;
+      await lifecycle.getShutdownPromise();
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(workerStopSpy).toHaveBeenCalledTimes(1);
+      expect(server.outboxRelayStopped).toBe(true);
+      expect(server.outboxRelayWorker).toBeNull();
+      expect(proc.exit).toHaveBeenCalledTimes(1);
+      expect(proc.exit).toHaveBeenCalledWith(0);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+  test(
     'production configs.js keeps broker cutover, pre-dispatch fence, and outbox relay ' +
     'flags OFF by default',
     () => {

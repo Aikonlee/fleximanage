@@ -18,6 +18,7 @@ const DEFAULT_COMPLETION_BATCH_SIZE = 50;
 const DEFAULT_ENQUEUE_BASE_BACKOFF_MS = 1000;
 const DEFAULT_ENQUEUE_MAX_BACKOFF_MS = 60000;
 const DEFAULT_FALLBACK_DISPATCH_LEASE_MS = 60000;
+const DEFAULT_STOP_DRAIN_TIMEOUT_MS = 10000;
 
 function getPreDispatchFence () {
   return require('./preDispatchFence');
@@ -336,6 +337,7 @@ async function recoverExpiredDispatchLeases ({
   now = new Date(),
   batchSize = DEFAULT_RECOVERY_BATCH_SIZE,
   fallbackDispatchLeaseMs = DEFAULT_FALLBACK_DISPATCH_LEASE_MS,
+  shouldStop = null,
   logger = null
 } = {}) {
   if (!store || typeof store.findOneAndUpdate !== 'function') {
@@ -366,6 +368,9 @@ async function recoverExpiredDispatchLeases ({
   };
 
   for (const doc of candidates) {
+    if (typeof shouldStop === 'function' && shouldStop()) {
+      break;
+    }
     const casFilter = {
       opId: doc.opId,
       machineId: doc.machineId,
@@ -436,6 +441,7 @@ async function recoverOrphanedQueuedJobs ({
   queuedJobStateResolver = null,
   now = new Date(),
   batchSize = DEFAULT_RECOVERY_BATCH_SIZE,
+  shouldStop = null,
   logger = null
 } = {}) {
   if (typeof queuedJobStateResolver !== 'function') {
@@ -460,6 +466,9 @@ async function recoverOrphanedQueuedJobs ({
   };
 
   for (const doc of candidates) {
+    if (typeof shouldStop === 'function' && shouldStop()) {
+      break;
+    }
     if (await hasHigherRevision(store, doc)) {
       continue;
     }
@@ -532,6 +541,7 @@ async function relayPendingEnqueues ({
   maxBackoffMs = DEFAULT_ENQUEUE_MAX_BACKOFF_MS,
   username = 'outbox-relay',
   queueOptions = { priority: 'high', attempts: 1, removeOnComplete: true },
+  shouldStop = null,
   logger = null
 } = {}) {
   if (!store || typeof store.findOneAndUpdate !== 'function') {
@@ -567,6 +577,9 @@ async function relayPendingEnqueues ({
   };
 
   for (const doc of candidates) {
+    if (typeof shouldStop === 'function' && shouldStop()) {
+      break;
+    }
     const relayToken = crypto.randomBytes(16).toString('hex');
     const relayLeaseExpiresAt = new Date(now.getTime() + relayLeaseMs);
 
@@ -744,15 +757,47 @@ async function runOutboxRelayCycle ({
   maxCompletionAttempts = null,
   username = 'outbox-relay',
   queueOptions = { priority: 'high', attempts: 1, removeOnComplete: true },
+  shouldStop = null,
   logger = null
 } = {}) {
+  const stopRequested = () => typeof shouldStop === 'function' && shouldStop();
+
   const recovery = await recoverExpiredDispatchLeases({
     store,
     now,
     batchSize: recoveryBatchSize,
     fallbackDispatchLeaseMs,
+    shouldStop,
     logger
   });
+  if (stopRequested()) {
+    return {
+      recovery,
+      completionRetries: {
+        scanned: 0,
+        leaseRecovery: { scanned: 0, recovered: 0, escalated: 0, casMissed: 0 },
+        applied: 0,
+        alreadyConverged: 0,
+        retried: 0,
+        escalated: 0,
+        casMissed: 0,
+        noHandler: 0,
+        throttled: 0
+      },
+      orphanedQueued: { scanned: 0, requeuedToPending: 0, casMissed: 0, stillActiveInQueue: 0 },
+      relay: {
+        scanned: 0,
+        enqueued: 0,
+        enqueueFailed: 0,
+        superseded: 0,
+        blockedBySyncBarrier: 0,
+        deferredByInFlightDispatch: 0,
+        casMissed: 0
+      },
+      stoppedEarly: true
+    };
+  }
+
   const { processDueCompletionRetries } = getPreDispatchFence();
   const completionRetries = await processDueCompletionRetries({
     outboxStore: store,
@@ -766,13 +811,50 @@ async function runOutboxRelayCycle ({
     completionHandlerResolver,
     logger
   });
+  if (stopRequested()) {
+    return {
+      recovery,
+      completionRetries,
+      orphanedQueued: { scanned: 0, requeuedToPending: 0, casMissed: 0, stillActiveInQueue: 0 },
+      relay: {
+        scanned: 0,
+        enqueued: 0,
+        enqueueFailed: 0,
+        superseded: 0,
+        blockedBySyncBarrier: 0,
+        deferredByInFlightDispatch: 0,
+        casMissed: 0
+      },
+      stoppedEarly: true
+    };
+  }
+
   const orphanedQueued = await recoverOrphanedQueuedJobs({
     store,
     queuedJobStateResolver,
     now,
     batchSize: recoveryBatchSize,
+    shouldStop,
     logger
   });
+  if (stopRequested()) {
+    return {
+      recovery,
+      completionRetries,
+      orphanedQueued,
+      relay: {
+        scanned: 0,
+        enqueued: 0,
+        enqueueFailed: 0,
+        superseded: 0,
+        blockedBySyncBarrier: 0,
+        deferredByInFlightDispatch: 0,
+        casMissed: 0
+      },
+      stoppedEarly: true
+    };
+  }
+
   const relay = await relayPendingEnqueues({
     store,
     queue,
@@ -784,6 +866,7 @@ async function runOutboxRelayCycle ({
     maxBackoffMs,
     username,
     queueOptions,
+    shouldStop,
     logger
   });
   return { recovery, completionRetries, orphanedQueued, relay };
@@ -813,6 +896,7 @@ class OutboxRelayWorker {
     completionRetryBaseMs = null,
     completionRetryMaxMs = null,
     maxCompletionAttempts = null,
+    stopDrainTimeoutMs = DEFAULT_STOP_DRAIN_TIMEOUT_MS,
     username = 'outbox-relay',
     logger = null
   } = {}) {
@@ -838,10 +922,14 @@ class OutboxRelayWorker {
     this.completionRetryBaseMs = completionRetryBaseMs;
     this.completionRetryMaxMs = completionRetryMaxMs;
     this.maxCompletionAttempts = maxCompletionAttempts;
+    this.stopDrainTimeoutMs = stopDrainTimeoutMs;
     this.username = username;
     this.logger = logger;
     this.handle = null;
     this.running = false;
+    this.stopping = false;
+    this.inFlightCycle = null;
+    this.activeDrainPromise = null;
   }
 
   resolveAndGuardMongoTarget () {
@@ -854,6 +942,10 @@ class OutboxRelayWorker {
       requireIsolatedLoopback: this.requireIsolatedLoopback,
       expectedDatabaseName: this.expectedDatabaseName
     });
+  }
+
+  isStopped () {
+    return this.handle === null && !this.running && this.inFlightCycle === null;
   }
 
   start () {
@@ -871,14 +963,27 @@ class OutboxRelayWorker {
     if (!Number.isSafeInteger(this.batchSize) || this.batchSize < 1) {
       throw new Error('Invalid outbox relay batchSize');
     }
+    if (!Number.isFinite(this.stopDrainTimeoutMs) || this.stopDrainTimeoutMs < 0) {
+      throw new Error('Invalid outbox relay stopDrainTimeoutMs');
+    }
     if (!this.store || !this.queue) {
       throw new Error('OutboxRelayWorker requires explicit store and queue');
+    }
+    if (
+      this.stopping &&
+      (this.running || this.inFlightCycle !== null || this.activeDrainPromise !== null)
+    ) {
+      return false;
     }
     if (this.handle !== null) {
       return true;
     }
 
+    this.stopping = false;
     this.handle = setInterval(() => {
+      if (this.stopping) {
+        return;
+      }
       this.runOnce().catch((err) => {
         if (this.logger && typeof this.logger.error === 'function') {
           this.logger.error('Outbox relay cycle failed', {
@@ -894,48 +999,153 @@ class OutboxRelayWorker {
   }
 
   async runOnce ({ now = new Date() } = {}) {
+    if (this.stopping) {
+      return { skipped: true, reason: 'stopping' };
+    }
     if (!isOutboxRelayEnabled(this.configs)) {
       return { skipped: true, reason: 'feature_flag_disabled' };
     }
     this.resolveAndGuardMongoTarget();
 
-    if (this.running) {
+    if (this.running || this.inFlightCycle !== null) {
       return { skipped: true, reason: 'already_running' };
     }
+
     this.running = true;
-    try {
-      return await runOutboxRelayCycle({
-        store: this.store,
-        queue: this.queue,
-        authoritativeRevisionProvider: this.authoritativeRevisionProvider,
-        queuedJobStateResolver: this.queuedJobStateResolver,
-        completionHandlerResolver: this.completionHandlerResolver,
-        now,
-        batchSize: this.batchSize,
-        recoveryBatchSize: this.recoveryBatchSize,
-        completionBatchSize: this.completionBatchSize,
-        relayLeaseMs: this.relayLeaseMs,
-        baseBackoffMs: this.baseBackoffMs,
-        maxBackoffMs: this.maxBackoffMs,
-        fallbackDispatchLeaseMs: this.fallbackDispatchLeaseMs,
-        completionLeaseMs: this.completionLeaseMs,
-        fallbackCompletionLeaseMs: this.fallbackCompletionLeaseMs,
-        completionRetryBaseMs: this.completionRetryBaseMs,
-        completionRetryMaxMs: this.completionRetryMaxMs,
-        maxCompletionAttempts: this.maxCompletionAttempts,
-        username: this.username,
-        logger: this.logger
-      });
-    } finally {
-      this.running = false;
+    let cycleResult;
+    let cycleError = null;
+    let hasError = false;
+
+    const trackedCycle = (async () => {
+      try {
+        cycleResult = await runOutboxRelayCycle({
+          store: this.store,
+          queue: this.queue,
+          authoritativeRevisionProvider: this.authoritativeRevisionProvider,
+          queuedJobStateResolver: this.queuedJobStateResolver,
+          completionHandlerResolver: this.completionHandlerResolver,
+          now,
+          batchSize: this.batchSize,
+          recoveryBatchSize: this.recoveryBatchSize,
+          completionBatchSize: this.completionBatchSize,
+          relayLeaseMs: this.relayLeaseMs,
+          baseBackoffMs: this.baseBackoffMs,
+          maxBackoffMs: this.maxBackoffMs,
+          fallbackDispatchLeaseMs: this.fallbackDispatchLeaseMs,
+          completionLeaseMs: this.completionLeaseMs,
+          fallbackCompletionLeaseMs: this.fallbackCompletionLeaseMs,
+          completionRetryBaseMs: this.completionRetryBaseMs,
+          completionRetryMaxMs: this.completionRetryMaxMs,
+          maxCompletionAttempts: this.maxCompletionAttempts,
+          username: this.username,
+          shouldStop: () => this.stopping,
+          logger: this.logger
+        });
+      } catch (err) {
+        cycleError = err;
+        hasError = true;
+      } finally {
+        this.running = false;
+        if (this.inFlightCycle === trackedCycle) {
+          this.inFlightCycle = null;
+        }
+      }
+      return { error: cycleError };
+    })();
+
+    this.inFlightCycle = trackedCycle;
+    await trackedCycle;
+    if (hasError) {
+      throw cycleError;
     }
+    return cycleResult;
   }
 
-  stop () {
+  stop ({ drainTimeoutMs = this.stopDrainTimeoutMs } = {}) {
+    if (!Number.isFinite(drainTimeoutMs) || drainTimeoutMs < 0) {
+      throw new Error('Invalid outbox relay drainTimeoutMs');
+    }
+
+    this.stopping = true;
     if (this.handle !== null) {
       clearInterval(this.handle);
       this.handle = null;
     }
+
+    if (this.activeDrainPromise !== null) {
+      return this.activeDrainPromise;
+    }
+
+    const inFlight = this.inFlightCycle;
+    if (!inFlight) {
+      return Promise.resolve({
+        stopped: true,
+        drained: true,
+        timedOut: false,
+        hadInFlight: false,
+        inFlight: false,
+        cycleError: null
+      });
+    }
+
+    const drainPromise = (async () => {
+      let timeoutHandle = null;
+      const timeoutToken = { __drainTimedOut: true };
+      const timeoutPromise = new Promise((resolve) => {
+        timeoutHandle = setTimeout(() => resolve(timeoutToken), drainTimeoutMs);
+      });
+
+      try {
+        const winner = await Promise.race([inFlight, timeoutPromise]);
+        if (winner === timeoutToken) {
+          const stillInFlight = this.running || this.inFlightCycle !== null;
+          if (stillInFlight) {
+            if (this.logger && typeof this.logger.warn === 'function') {
+              this.logger.warn(
+                'Outbox relay drain timed out with in-flight cycle still running; ' +
+                'not marking stopped and preserving leased state for safe recovery',
+                { params: { drainTimeoutMs } }
+              );
+            }
+            return {
+              stopped: false,
+              drained: false,
+              timedOut: true,
+              hadInFlight: true,
+              inFlight: true,
+              cycleError: null
+            };
+          }
+          return {
+            stopped: true,
+            drained: true,
+            timedOut: false,
+            hadInFlight: true,
+            inFlight: false,
+            cycleError: null
+          };
+        }
+
+        return {
+          stopped: true,
+          drained: true,
+          timedOut: false,
+          hadInFlight: true,
+          inFlight: false,
+          cycleError: winner ? winner.error : null
+        };
+      } finally {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+        }
+        if (this.activeDrainPromise === drainPromise) {
+          this.activeDrainPromise = null;
+        }
+      }
+    })();
+
+    this.activeDrainPromise = drainPromise;
+    return drainPromise;
   }
 }
 
@@ -948,6 +1158,7 @@ module.exports = {
   DEFAULT_ENQUEUE_BASE_BACKOFF_MS,
   DEFAULT_ENQUEUE_MAX_BACKOFF_MS,
   DEFAULT_FALLBACK_DISPATCH_LEASE_MS,
+  DEFAULT_STOP_DRAIN_TIMEOUT_MS,
   PRODUCTION_DATABASE_NAMES,
   PRODUCTION_MONGO_PORTS,
   PRODUCTION_REDIS_PORTS,

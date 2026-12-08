@@ -176,7 +176,6 @@ const legacyReplayRecoverySchema = new Schema({
   strict: 'throw',
   autoIndex: false,
   autoCreate: false,
-  writeConcern: { w: RECOVERY_WRITE_CONCERN.w, j: RECOVERY_WRITE_CONCERN.j },
   read: RECOVERY_READ_PREFERENCE,
   readConcern: { level: RECOVERY_READ_CONCERN.level }
 });

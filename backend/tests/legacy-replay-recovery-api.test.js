@@ -155,6 +155,9 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
     });
     expect(retired).toEqual({ status: 'retired', retired: true, version: 1 });
     expect(state.status).toBe('retired');
+    expect(Recovery.findOneAndUpdate.mock.calls[0][2]).toMatchObject({
+      writeConcern: { w: 'majority', j: true }
+    });
 
     const result = await armLegacyReplayRecovery({
       recoveryStore: Recovery,
@@ -231,6 +234,7 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
         { session }
       );
       expect(Recovery.findOneAndUpdate.mock.calls[0][2].session).toBe(session);
+      expect(Recovery.findOneAndUpdate.mock.calls[0][2]).not.toHaveProperty('writeConcern');
       expect(result).toEqual({
         status: 'armed',
         armed: true,

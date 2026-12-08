@@ -99,6 +99,7 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
         kueJobId: identity.kueJobId
       }).lean()).toMatchObject({ status: 'reserved', version: 0 });
 
+      const transactionalUpdate = jest.spyOn(Recovery, 'findOneAndUpdate');
       const armed = await armLegacyReplayRecovery({
         recoveryStore: Recovery,
         journalStore: Journal,
@@ -106,6 +107,9 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
         identity,
         expectedVersion: 0
       });
+      expect(transactionalUpdate.mock.calls[0][2]).toMatchObject({ session: expect.anything() });
+      expect(transactionalUpdate.mock.calls[0][2]).not.toHaveProperty('writeConcern');
+      transactionalUpdate.mockRestore();
       expect(armed).toMatchObject({
         status: 'armed',
         armed: true,

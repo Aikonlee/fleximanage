@@ -46,7 +46,7 @@ describe('LegacyReplayRecovery model (offline)', () => {
     expect(legacyReplayRecoverySchema.get('strict')).toBe('throw');
     expect(legacyReplayRecoverySchema.get('autoIndex')).toBe(false);
     expect(legacyReplayRecoverySchema.get('autoCreate')).toBe(false);
-    expect(legacyReplayRecoverySchema.get('writeConcern')).toEqual({ w: 'majority', j: true });
+    expect(legacyReplayRecoverySchema.get('writeConcern')).toBeUndefined();
     expect(legacyReplayRecoverySchema.get('read')).toBe('primary');
     expect(legacyReplayRecoverySchema.get('readConcern')).toEqual({ level: 'majority' });
 

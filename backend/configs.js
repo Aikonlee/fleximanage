@@ -293,7 +293,12 @@ const configEnv = {
     brokerOutboxRelayBatchSize: parseInt(process.env.BROKER_OUTBOX_RELAY_BATCH_SIZE || '50', 10),
     // Cutover protocol Step 1 durable monotonic barrier guard for scoped tunnel endpoint
     // reprovision. Strictly OFF by default so legacy behavior remains unchanged until staged.
-    brokerCutoverGuardEnabled: process.env.BROKER_CUTOVER_GUARD_ENABLED === 'true'
+    brokerCutoverGuardEnabled: process.env.BROKER_CUTOVER_GUARD_ENABLED === 'true',
+    // Phase 4 DispatchWorkerCapability heartbeat interval & fail-closed liveness timeout.
+    // All capability registration, heartbeat, and stopped writes remain strictly gated behind
+    // brokerCutoverGuardEnabled (default OFF).
+    brokerWorkerHeartbeatIntervalMs: parseInt(process.env.BROKER_WORKER_HEARTBEAT_INTERVAL_MS || '10000', 10),
+    brokerWorkerHeartbeatTimeoutMs: parseInt(process.env.BROKER_WORKER_HEARTBEAT_TIMEOUT_MS || '30000', 10)
   },
   // Override for development environment, default environment if not specified
   development: {

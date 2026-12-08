@@ -30,8 +30,8 @@ const HEX_SECRET_PATTERN = /[0-9a-f]{32,}/gi;
 const UNSAFE_VERIFICATION_METHOD_PATTERN = new RegExp(
   '(registry[\\s_-]*absen|absen[\\s_-]*.*registry|not[\\s_-]*in[\\s_-]*registry|' +
   'missing[\\s_-]*from[\\s_-]*registry|capability[\\s_-]*absen|empty[\\s_-]*kue|' +
-  'kue[\\s_-]*empty|expired[\\s_-]*(heartbeat|permit|lease)|stale[\\s_-]*heartbeat|' +
-  'heartbeat[\\s_-]*timeout|ttl[\\s_-]*expir)',
+  'kue[\\s_-]*empty|expired[\\s_-]*(heartbeat|permit|lease|ttl)|stale[\\s_-]*heartbeat|' +
+  'heartbeat[\\s_-]*(timeout|ttl)|worker[\\s_-]*ttl|capability[\\s_-]*ttl|ttl[\\s_-]*expir)',
   'i'
 );
 
@@ -155,11 +155,13 @@ function validateOldWorkerEvidence (
     if (
       entry.inferredFromRegistryAbsence === true ||
       entry.inferredFromEmptyKue === true ||
-      entry.inferredFromExpiredPermit === true
+      entry.inferredFromExpiredPermit === true ||
+      entry.inferredFromTtlExpiry === true ||
+      entry.inferredFromStaleHeartbeat === true
     ) {
       throw new ErrorClass(
         'Refusing fenced_only: old-worker retirement must never be inferred from registry ' +
-        'absence, an empty Kue list, or an expired permit',
+        'absence, an empty Kue list, TTL expiry, stale heartbeat, or an expired permit',
         { code: 'UNSAFE_QUIESCENCE_INFERENCE_REJECTED', status: 400 }
       );
     }
@@ -308,6 +310,9 @@ const markerHighWaterByScope = new Map();
 // always re-verifies durable cutover state + monotonic marker live rather than trusting
 // an indefinitely cached legacy verdict.
 const startupCompatibilityByScope = new Map();
+// Tracks live per-process worker capability lifecycle health (heartbeat liveness/draining/stopped)
+// for fail-closed broker job admission when cutover guard lifecycle is active.
+const workerLifecycleHealthByScope = new Map();
 
 function configureRuntime ({
   cutoverStore = null,
@@ -341,6 +346,7 @@ function resetRuntime () {
   highWaterByScope.clear();
   markerHighWaterByScope.clear();
   startupCompatibilityByScope.clear();
+  workerLifecycleHealthByScope.clear();
 }
 
 function resolveConfigs (configsObj) {
@@ -398,6 +404,126 @@ function getObservedHighWater (scope = SCOPED_REPROVISION_SCOPE) {
 
 function isStartupCompatibilityValidated (scope = SCOPED_REPROVISION_SCOPE) {
   return startupCompatibilityByScope.has(scope);
+}
+
+function getWorkerLifecycleHealth (scope = SCOPED_REPROVISION_SCOPE) {
+  const entry = workerLifecycleHealthByScope.get(scope);
+  return entry ? { ...entry } : null;
+}
+
+function setWorkerLifecycleHealth (scope = SCOPED_REPROVISION_SCOPE, state = null) {
+  assertValidScope(scope);
+  if (!state) {
+    workerLifecycleHealthByScope.delete(scope);
+    return null;
+  }
+  const prev = workerLifecycleHealthByScope.get(scope) || {};
+  const next = { ...prev, ...state };
+  workerLifecycleHealthByScope.set(scope, next);
+  return { ...next };
+}
+
+function clearWorkerLifecycleHealth (scope = SCOPED_REPROVISION_SCOPE) {
+  workerLifecycleHealthByScope.delete(scope);
+}
+
+function assertWorkerHeartbeatHealthy ({
+  configs = null,
+  scope = SCOPED_REPROVISION_SCOPE,
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  const cfg = resolveConfigs(configs);
+  if (!isCutoverGuardEngaged(cfg, scope)) {
+    return { checked: false, healthy: true };
+  }
+  const health = workerLifecycleHealthByScope.get(scope);
+  if (!health || health.active !== true) {
+    return { checked: false, healthy: true };
+  }
+  if (health.stopped === true) {
+    throw new CutoverCompatibilityError(
+      `Refusing broker work for "${scope}": worker "${health.workerId}" is stopped`,
+      { code: 'WORKER_ALREADY_STOPPED', status: 503, details: { scope, workerId: health.workerId } }
+    );
+  }
+  if (health.draining === true) {
+    throw new CutoverCompatibilityError(
+      `Refusing broker work for "${scope}": worker "${health.workerId}" is draining for shutdown`,
+      { code: 'WORKER_SHUTTING_DOWN', status: 503, details: { scope, workerId: health.workerId } }
+    );
+  }
+  if (health.registered !== true) {
+    throw new CutoverCompatibilityError(
+      `Refusing broker work for "${scope}": worker capability is not yet registered`,
+      {
+        code: 'WORKER_CAPABILITY_NOT_REGISTERED',
+        status: 503,
+        details: { scope, workerId: health.workerId }
+      }
+    );
+  }
+  if (health.monotonicViolation === true) {
+    throw new CutoverCompatibilityError(
+      `Refusing broker work for "${scope}": monotonic cutover violation observed during ` +
+      `worker capability heartbeat (${health.lastErrorMessage || 'epoch regression'})`,
+      {
+        code: 'CUTOVER_MONOTONICITY_VIOLATION',
+        status: 503,
+        details: { scope, workerId: health.workerId, lastErrorCode: health.lastErrorCode }
+      }
+    );
+  }
+  if (health.healthy !== true) {
+    const errDetail = health.lastErrorMessage || 'heartbeat failed';
+    throw new CutoverCompatibilityError(
+      `Refusing broker work for "${scope}": worker DB heartbeat lost ` +
+      `(${errDetail}); failing closed before accepting new jobs`,
+      {
+        code: 'WORKER_HEARTBEAT_LOST',
+        status: 503,
+        details: {
+          scope,
+          workerId: health.workerId,
+          consecutiveFailures: health.consecutiveFailures || 1,
+          lastErrorCode: health.lastErrorCode || null
+        }
+      }
+    );
+  }
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  const timeoutMs = Number.isFinite(health.heartbeatTimeoutMs) && health.heartbeatTimeoutMs > 0
+    ? health.heartbeatTimeoutMs
+    : 30000;
+  const lastAckMs = health.lastSuccessfulHeartbeatAt;
+  if (!Number.isFinite(lastAckMs) || (nowMs - lastAckMs) > timeoutMs) {
+    health.healthy = false;
+    health.lastErrorCode = 'WORKER_HEARTBEAT_STALE';
+    health.lastErrorMessage = `Last DB heartbeat exceeded timeout (${timeoutMs}ms)`;
+    throw new CutoverCompatibilityError(
+      `Refusing broker work for "${scope}": worker DB heartbeat is stale ` +
+      `(ageMs=${Number.isFinite(lastAckMs) ? nowMs - lastAckMs : 'unknown'}, ` +
+      `timeoutMs=${timeoutMs}); failing closed before accepting new jobs`,
+      {
+        code: 'WORKER_HEARTBEAT_STALE',
+        status: 503,
+        details: {
+          scope,
+          workerId: health.workerId,
+          ageMs: Number.isFinite(lastAckMs) ? nowMs - lastAckMs : null,
+          heartbeatTimeoutMs: timeoutMs
+        }
+      }
+    );
+  }
+  return {
+    checked: true,
+    healthy: true,
+    workerId: health.workerId,
+    observedMode: health.observedMode,
+    observedEpoch: health.observedEpoch,
+    heartbeatSeq: health.heartbeatSeq
+  };
 }
 
 function isCutoverGuardEngaged (configsObj = null, scope = SCOPED_REPROVISION_SCOPE) {
@@ -2129,11 +2255,13 @@ async function transitionToFencedOnly ({
   if (
     attestation.inferredFromEmptyKue === true ||
     attestation.inferredFromExpiredPermit === true ||
-    attestation.inferredFromRegistryAbsence === true
+    attestation.inferredFromRegistryAbsence === true ||
+    attestation.inferredFromTtlExpiry === true ||
+    attestation.inferredFromStaleHeartbeat === true
   ) {
     throw new CutoverTransitionError(
       'Refusing fenced_only: safety must never be inferred from an empty Kue list, ' +
-      'an expired permit, or absence from the worker capability registry',
+      'an expired permit, TTL expiry, stale heartbeat, or absence from the worker registry',
       { code: 'UNSAFE_QUIESCENCE_INFERENCE_REJECTED', status: 400 }
     );
   }
@@ -2463,6 +2591,43 @@ async function registerWorkerCapability ({
         );
       }
 
+      const prevHighWater = highWaterByScope.get(scope);
+      if (
+        prevHighWater &&
+        (validatedState.epoch < prevHighWater.epoch || validatedState.rank < prevHighWater.rank)
+      ) {
+        throw new CutoverCompatibilityError(
+          `Refusing worker capability registration for "${scope}": durable cutover state ` +
+          `(${validatedState.mode}, epoch=${validatedState.epoch}) regressed below observed ` +
+          `(${prevHighWater.mode}, epoch=${prevHighWater.epoch})`,
+          { code: 'CUTOVER_MONOTONICITY_VIOLATION', status: 503 }
+        );
+      }
+
+      const priorWorkerMatches = await queryWorkers(
+        wStore,
+        { workerId: safeWorkerId },
+        { session }
+      );
+      const priorWorker = Array.isArray(priorWorkerMatches) && priorWorkerMatches.length > 0
+        ? priorWorkerMatches[0]
+        : null;
+      if (
+        priorWorker &&
+        Number.isInteger(priorWorker.observedCutoverEpoch) &&
+        priorWorker.observedCutoverEpoch > validatedState.epoch
+      ) {
+        throw new CutoverCompatibilityError(
+          `Refusing worker capability registration for "${safeWorkerId}": durable epoch ` +
+          `(${validatedState.epoch}) regressed below worker observedCutoverEpoch ` +
+          `(${priorWorker.observedCutoverEpoch})`,
+          { code: 'CUTOVER_MONOTONICITY_VIOLATION', status: 503 }
+        );
+      }
+      const nextHeartbeatSeq = priorWorker && Number.isInteger(priorWorker.heartbeatSeq)
+        ? priorWorker.heartbeatSeq + 1
+        : 1;
+
       const registered = await wStore.findOneAndUpdate(
         { workerId: safeWorkerId },
         {
@@ -2478,8 +2643,14 @@ async function registerWorkerCapability ({
             cutoverGuardEnabled: isCutoverGuardFlagEnabled(cfg),
             preDispatchFenceEnabled: Boolean(cfg.get('brokerPreDispatchFenceEnabled', 'boolean')),
             outboxRelayEnabled: Boolean(cfg.get('brokerOutboxRelayEnabled', 'boolean')),
+            observedCutoverMode: validatedState.mode,
+            observedCutoverEpoch: validatedState.epoch,
+            heartbeatSeq: nextHeartbeatSeq,
             lastHeartbeatAt: now,
             status,
+            stoppedAt: status === 'stopped' ? now : null,
+            stoppedCleanly: status === 'stopped',
+            stopReason: status === 'stopped' ? 'registered_stopped' : '',
             updatedAt: now
           }
         },
@@ -2490,6 +2661,8 @@ async function registerWorkerCapability ({
       commitOutcome = await commitSessionWithRetry(session);
 
       if (commitOutcome.committed) {
+        validateCutoverRecord(stateDoc, scope, { updateHighWater: true });
+        validateMarkerRecord(markerDoc, scope, { updateHighWater: true });
         return registered;
       }
     } catch (err) {
@@ -2568,6 +2741,234 @@ async function registerWorkerCapability ({
       { code: 'CUTOVER_WORKER_REGISTRATION_ABORTED', status: 503 }
     );
   }
+}
+
+async function heartbeatWorkerCapability ({
+  cutoverStore = null,
+  markerStore = null,
+  workerStore = null,
+  workerId = runtime.workerId,
+  scope = SCOPED_REPROVISION_SCOPE,
+  role = runtime.workerRole,
+  configs = null,
+  supportsCutoverGuard = runtime.supportsCutoverGuard,
+  guardVersion = runtime.guardVersion,
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  if (!ALLOWED_WORKER_ROLES.has(role)) {
+    throw new CutoverCompatibilityError(`Invalid worker role "${role}"`, {
+      code: 'INVALID_WORKER_ROLE',
+      status: 400
+    });
+  }
+  const safeWorkerId = assertSafeOperatorString(workerId, 'workerId');
+  const cfg = resolveConfigs(configs);
+  if (!isCutoverGuardFlagEnabled(cfg)) {
+    throw new CutoverCompatibilityError(
+      `Refusing worker capability heartbeat for "${scope}": brokerCutoverGuardEnabled is false`,
+      { code: 'CUTOVER_GUARD_DISABLED', status: 503 }
+    );
+  }
+
+  const wStore = getWorkerStore(workerStore);
+  if (!wStore || typeof wStore.findOneAndUpdate !== 'function') {
+    throw new CutoverCompatibilityError(
+      'Durable worker capability store with findOneAndUpdate() is required',
+      { code: 'WORKER_STORE_UNAVAILABLE' }
+    );
+  }
+
+  // Always verify intact durable baseline + monotonic marker BEFORE writing heartbeat;
+  // NEVER automatically transition cutover mode or epoch.
+  let state;
+  try {
+    state = await readCutoverState({
+      cutoverStore,
+      markerStore,
+      workerStore: wStore,
+      scope,
+      updateHighWater: true
+    });
+  } catch (err) {
+    throw new CutoverCompatibilityError(err.message, {
+      code: err.code || 'CUTOVER_STATE_INVALID',
+      status: 503
+    });
+  }
+
+  const localGuardVersion = Number.isInteger(guardVersion) && guardVersion >= 0 ? guardVersion : 0;
+  if (supportsCutoverGuard !== true || localGuardVersion < state.minGuardVersion) {
+    throw new CutoverCompatibilityError(
+      `Refusing worker capability heartbeat for "${scope}": guard version incompatible ` +
+      `(supports=${supportsCutoverGuard}, version=${localGuardVersion}, ` +
+      `required=${state.minGuardVersion})`,
+      { code: 'LOCAL_WORKER_GUARD_INCOMPATIBLE', status: 503 }
+    );
+  }
+  if (state.mode === CUTOVER_MODES.FENCED_ONLY && !isFencedOutboxFlagsEnabled(cfg)) {
+    throw new CutoverCompatibilityError(
+      `Refusing worker capability heartbeat for "${scope}" in fenced_only ` +
+      `(epoch=${state.epoch}): fence/relay flags reversed OFF`,
+      { code: 'FENCED_FLAGS_REVERSED_IN_FENCED_ONLY', status: 503 }
+    );
+  }
+
+  // Monotonic CAS: never upsert an unregistered worker, never resurrect a stopped worker,
+  // and never allow observedCutoverEpoch to regress below previously persisted epoch.
+  const updated = await wStore.findOneAndUpdate(
+    {
+      workerId: safeWorkerId,
+      scope,
+      status: { $ne: 'stopped' },
+      $or: [
+        { observedCutoverEpoch: { $exists: false } },
+        { observedCutoverEpoch: null },
+        { observedCutoverEpoch: { $lte: state.epoch } }
+      ]
+    },
+    {
+      $inc: { heartbeatSeq: 1 },
+      $set: {
+        role,
+        supportsCutoverGuard: true,
+        guardVersion: localGuardVersion,
+        cutoverGuardEnabled: true,
+        preDispatchFenceEnabled: Boolean(cfg.get('brokerPreDispatchFenceEnabled', 'boolean')),
+        outboxRelayEnabled: Boolean(cfg.get('brokerOutboxRelayEnabled', 'boolean')),
+        observedCutoverMode: state.mode,
+        observedCutoverEpoch: state.epoch,
+        lastHeartbeatAt: now,
+        status: 'active',
+        updatedAt: now
+      }
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    let existing = null;
+    try {
+      const found = await queryWorkers(wStore, { workerId: safeWorkerId });
+      existing = Array.isArray(found) && found.length > 0 ? found[0] : null;
+    } catch {
+      existing = null;
+    }
+    if (!existing) {
+      throw new CutoverCompatibilityError(
+        `Worker capability "${safeWorkerId}" is not registered for "${scope}"; ` +
+        'never heartbeat before baseline registration',
+        { code: 'WORKER_CAPABILITY_NOT_REGISTERED', status: 503 }
+      );
+    }
+    if (existing.status === 'stopped') {
+      throw new CutoverCompatibilityError(
+        `Worker capability "${safeWorkerId}" is already marked stopped for "${scope}"`,
+        { code: 'WORKER_ALREADY_STOPPED', status: 503 }
+      );
+    }
+    if (
+      Number.isInteger(existing.observedCutoverEpoch) &&
+      existing.observedCutoverEpoch > state.epoch
+    ) {
+      throw new CutoverCompatibilityError(
+        `Monotonic cutover violation on heartbeat for "${safeWorkerId}": durable epoch ` +
+        `${state.epoch} regressed below observedCutoverEpoch ${existing.observedCutoverEpoch}`,
+        { code: 'CUTOVER_MONOTONICITY_VIOLATION', status: 503 }
+      );
+    }
+    throw new CutoverCompatibilityError(
+      `Worker capability heartbeat CAS failed for "${safeWorkerId}" in "${scope}"`,
+      { code: 'WORKER_HEARTBEAT_CONFLICT', status: 503 }
+    );
+  }
+
+  return {
+    worker: updated,
+    mode: state.mode,
+    epoch: state.epoch,
+    heartbeatSeq: updated.heartbeatSeq,
+    lastHeartbeatAt: updated.lastHeartbeatAt
+  };
+}
+
+async function markWorkerCapabilityStopped ({
+  workerStore = null,
+  workerId = runtime.workerId,
+  scope = SCOPED_REPROVISION_SCOPE,
+  configs = null,
+  relayDrained = false,
+  queuesDrained = false,
+  reason = 'graceful_shutdown',
+  now = new Date()
+} = {}) {
+  assertValidScope(scope);
+  const safeWorkerId = assertSafeOperatorString(workerId, 'workerId');
+  const safeReason = assertSafeOperatorString(reason, 'reason', 256);
+  const cfg = resolveConfigs(configs);
+  if (!isCutoverGuardFlagEnabled(cfg)) {
+    throw new CutoverCompatibilityError(
+      `Refusing stopped transition for "${safeWorkerId}": brokerCutoverGuardEnabled is false`,
+      { code: 'CUTOVER_GUARD_DISABLED', status: 503 }
+    );
+  }
+  if (relayDrained !== true || queuesDrained !== true) {
+    throw new CutoverCompatibilityError(
+      `Refusing to mark worker "${safeWorkerId}" stopped: relay and broker queues must both ` +
+      `be fully drained first (relayDrained=${Boolean(relayDrained)}, ` +
+      `queuesDrained=${Boolean(queuesDrained)}); capability remains active/unknown and ` +
+      'requires operator review',
+      {
+        code: 'WORKER_STOP_REQUIRES_FULL_DRAIN',
+        status: 409,
+        details: {
+          scope,
+          workerId: safeWorkerId,
+          relayDrained: Boolean(relayDrained),
+          queuesDrained: Boolean(queuesDrained),
+          requiresOperatorReview: true
+        }
+      }
+    );
+  }
+
+  const wStore = getWorkerStore(workerStore);
+  if (!wStore || typeof wStore.findOneAndUpdate !== 'function') {
+    throw new CutoverCompatibilityError(
+      'Durable worker capability store with findOneAndUpdate() is required',
+      { code: 'WORKER_STORE_UNAVAILABLE' }
+    );
+  }
+
+  // Explicit stopped transition ONLY — NEVER modifies DispatchCutoverState or DispatchCutoverMarker
+  const updated = await wStore.findOneAndUpdate(
+    { workerId: safeWorkerId, scope },
+    {
+      $set: {
+        status: 'stopped',
+        stoppedAt: now,
+        stoppedCleanly: true,
+        stopReason: safeReason,
+        updatedAt: now
+      }
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    throw new CutoverCompatibilityError(
+      `Cannot mark unregistered worker "${safeWorkerId}" stopped for "${scope}"`,
+      { code: 'WORKER_CAPABILITY_NOT_REGISTERED', status: 503 }
+    );
+  }
+
+  return {
+    transitioned: true,
+    worker: updated,
+    workerId: safeWorkerId,
+    stoppedAt: now,
+    stopReason: safeReason
+  };
 }
 
 async function validateStartupCompatibility ({
@@ -3108,6 +3509,10 @@ module.exports = {
   isFencedOutboxFlagsEnabled,
   getObservedHighWater,
   isStartupCompatibilityValidated,
+  getWorkerLifecycleHealth,
+  setWorkerLifecycleHealth,
+  clearWorkerLifecycleHealth,
+  assertWorkerHeartbeatHealthy,
   isCutoverGuardEngaged,
   hasMalformedOrFencedIndicator,
   isScopedLegacyReprovisionJob,
@@ -3121,6 +3526,8 @@ module.exports = {
   transitionToDraining,
   transitionToFencedOnly,
   registerWorkerCapability,
+  heartbeatWorkerCapability,
+  markWorkerCapabilityStopped,
   validateStartupCompatibility,
   ensureStartupCompatibilityValidated,
   assertProducerAdmission,

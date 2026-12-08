@@ -47,6 +47,7 @@ class DeviceQueues {
     // Bind class functions
     this.startQueue = this.startQueue.bind(this);
     this.shutdown = this.shutdown.bind(this);
+    this.drainAndShutdown = this.drainAndShutdown.bind(this);
     this.addJob = this.addJob.bind(this);
     this.pauseQueue = this.pauseQueue.bind(this);
     this.resumeQueue = this.resumeQueue.bind(this);
@@ -201,6 +202,59 @@ class DeviceQueues {
       this.queue = undefined;
       this.deviceQueues = {};
       deviceq = null;
+    });
+  }
+
+  /**
+   * Bounded graceful queue shutdown that waits for active Kue workers to drain up to timeoutMs.
+   * @param  {Object} [options]
+   * @param  {number} [options.timeoutMs=10000]
+   * @return {Promise<{drained: boolean, timedOut: boolean, error: Error|null}>}
+   */
+  drainAndShutdown ({ timeoutMs = 10000 } = {}) {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      return Promise.reject(new Error('Invalid deviceQueue drain timeoutMs'));
+    }
+    if (!this.queue || typeof this.queue.shutdown !== 'function') {
+      this.deviceQueues = {};
+      deviceq = null;
+      return Promise.resolve({ drained: true, timedOut: false, error: null });
+    }
+    const queueRef = this.queue;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(result);
+      };
+      timer = setTimeout(() => {
+        finish({ drained: false, timedOut: true, error: null });
+      }, timeoutMs);
+      try {
+        queueRef.shutdown(timeoutMs, (err) => {
+          if (err) {
+            const msg = err && err.message ? err.message : String(err);
+            finish({
+              drained: false,
+              timedOut: /timeout/i.test(msg),
+              error: err
+            });
+            return;
+          }
+          this.queue = undefined;
+          this.deviceQueues = {};
+          deviceq = null;
+          finish({ drained: true, timedOut: false, error: null });
+        });
+      } catch (err) {
+        finish({ drained: false, timedOut: false, error: err });
+      }
     });
   }
 

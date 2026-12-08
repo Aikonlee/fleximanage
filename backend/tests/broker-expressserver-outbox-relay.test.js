@@ -35,7 +35,9 @@ const mockConfigState = {
   brokerCutoverGuardEnabled: false,
   brokerOutboxRelayIntervalMs: 500,
   brokerOutboxRelayLeaseMs: 30000,
-  brokerOutboxRelayBatchSize: 50
+  brokerOutboxRelayBatchSize: 50,
+  brokerWorkerHeartbeatIntervalMs: 10000,
+  brokerWorkerHeartbeatTimeoutMs: 30000
 };
 
 const mockConfigs = {
@@ -223,32 +225,137 @@ function createInMemoryOutboxStore () {
   };
 }
 
-function createInMemoryCutoverStore (initialDocs = []) {
-  const docs = initialDocs.map((d) => ({ ...d }));
+function createMockSharedDb () {
   return {
+    async startSession () {
+      let active = false;
+      let staged = [];
+      return {
+        _staged: staged,
+        inTransaction () { return active; },
+        startTransaction () {
+          active = true;
+          staged = [];
+          this._staged = staged;
+        },
+        async commitTransaction () {
+          if (!active) return;
+          for (const op of staged) {
+            if (op.type === 'insert') {
+              op.docs.push(op.doc);
+            } else if (op.type === 'update') {
+              const idx = op.docs.findIndex((d) => d._id === op.docId);
+              if (idx !== -1) op.docs[idx] = op.after;
+            }
+          }
+          active = false;
+          staged = [];
+          this._staged = staged;
+        },
+        async abortTransaction () {
+          active = false;
+          staged = [];
+          this._staged = staged;
+        },
+        async endSession () {
+          active = false;
+        }
+      };
+    }
+  };
+}
+
+let sharedTestDb = createMockSharedDb();
+
+function makeMockStoreQuery (executor) {
+  let promise = null;
+  const run = () => {
+    if (!promise) promise = Promise.resolve().then(executor);
+    return promise;
+  };
+  const q = {
+    session () { return q; },
+    read () { return q; },
+    readConcern () { return q; },
+    lean () { return q; },
+    then (resolve, reject) { return run().then(resolve, reject); },
+    catch (reject) { return run().catch(reject); },
+    finally (fn) { return run().finally(fn); }
+  };
+  return q;
+}
+
+function matchesMockFilter (doc, filter = {}) {
+  for (const [k, cond] of Object.entries(filter)) {
+    if (k === '$or' && Array.isArray(cond)) {
+      if (!cond.some((sub) => matchesMockFilter(doc, sub))) return false;
+      continue;
+    }
+    const actual = doc[k];
+    if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+      if ('$exists' in cond) {
+        const exists = Object.prototype.hasOwnProperty.call(doc, k) && actual !== undefined;
+        if (Boolean(cond.$exists) !== exists) return false;
+      }
+      if ('$ne' in cond && actual === cond.$ne) return false;
+      if ('$lte' in cond && !(typeof actual === 'number' && actual <= cond.$lte)) return false;
+    } else if (actual !== cond) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyMockUpdate (target, update = {}) {
+  if (update.$set) Object.assign(target, update.$set);
+  if (update.$inc) {
+    for (const [k, delta] of Object.entries(update.$inc)) {
+      target[k] = (typeof target[k] === 'number' ? target[k] : 0) + delta;
+    }
+  }
+  return target;
+}
+
+function createInMemoryCutoverStore (initialDocs = []) {
+  const docs = initialDocs.map((d, idx) => ({ _id: d._id || `cutover-${idx}`, ...d }));
+  return {
+    db: sharedTestDb,
     _docs: docs,
-    findOne: jest.fn(async (filter = {}) => {
-      const found = docs.find((d) => d.scope === filter.scope);
+    findOne: jest.fn((filter = {}) => makeMockStoreQuery(() => {
+      const found = docs.find((d) => matchesMockFilter(d, filter));
       return found ? JSON.parse(JSON.stringify(found)) : null;
-    }),
+    })),
     create: jest.fn(async (doc) => {
       const stored = JSON.parse(JSON.stringify(doc));
       docs.push(stored);
       return JSON.parse(JSON.stringify(stored));
     }),
     updateOne: jest.fn(async () => ({ modifiedCount: 0 })),
-    findOneAndUpdate: jest.fn(async () => null)
+    findOneAndUpdate: jest.fn(async (filter, update, options = {}) => {
+      const session = options && options.session ? options.session : null;
+      const idx = docs.findIndex((d) => matchesMockFilter(d, filter));
+      if (idx === -1) return null;
+      const clone = JSON.parse(JSON.stringify(docs[idx]));
+      applyMockUpdate(clone, update);
+      if (session && session.inTransaction()) {
+        session._staged.push({ type: 'update', docs, docId: docs[idx]._id, after: clone });
+      } else {
+        docs[idx] = clone;
+      }
+      return JSON.parse(JSON.stringify(clone));
+    })
   };
 }
 
 function createInMemoryMarkerStore (initialDocs = []) {
-  const docs = initialDocs.map((d) => ({ ...d }));
+  const docs = initialDocs.map((d, idx) => ({ _id: d._id || `marker-${idx}`, ...d }));
   return {
+    db: sharedTestDb,
     _docs: docs,
-    findOne: jest.fn(async (filter = {}) => {
-      const found = docs.find((d) => d.scope === filter.scope);
+    findOne: jest.fn((filter = {}) => makeMockStoreQuery(() => {
+      const found = docs.find((d) => matchesMockFilter(d, filter));
       return found ? JSON.parse(JSON.stringify(found)) : null;
-    }),
+    })),
     create: jest.fn(async (doc) => {
       const stored = JSON.parse(JSON.stringify(doc));
       docs.push(stored);
@@ -260,17 +367,42 @@ function createInMemoryMarkerStore (initialDocs = []) {
 }
 
 function createInMemoryWorkerStore (initialDocs = []) {
-  const docs = initialDocs.map((d) => ({ ...d }));
+  const docs = initialDocs.map((d, idx) => ({ _id: d._id || `worker-${idx}`, ...d }));
   return {
+    db: sharedTestDb,
     _docs: docs,
-    find: jest.fn(async (filter = {}) => docs.filter((d) => {
-      if (filter.scope && d.scope !== filter.scope) return false;
-      if (filter.status && filter.status.$ne && d.status === filter.status.$ne) return false;
-      return true;
-    }).map((d) => ({ ...d }))),
+    find: jest.fn((filter = {}) => makeMockStoreQuery(() =>
+      docs.filter((d) => matchesMockFilter(d, filter)).map((d) => ({ ...d }))
+    )),
     create: jest.fn(async (doc) => doc),
     updateOne: jest.fn(async () => ({ modifiedCount: 0 })),
-    findOneAndUpdate: jest.fn(async () => null)
+    findOneAndUpdate: jest.fn(async (filter, update, options = {}) => {
+      const session = options && options.session ? options.session : null;
+      const idx = docs.findIndex((d) => matchesMockFilter(d, filter));
+      if (idx === -1) {
+        if (!options.upsert) return null;
+        const created = {
+          _id: `worker-${docs.length + 1}`,
+          ...(filter.workerId ? { workerId: filter.workerId } : {}),
+          ...(update.$setOnInsert || {})
+        };
+        applyMockUpdate(created, update);
+        if (session && session.inTransaction()) {
+          session._staged.push({ type: 'insert', docs, doc: created });
+        } else {
+          docs.push(created);
+        }
+        return JSON.parse(JSON.stringify(created));
+      }
+      const clone = JSON.parse(JSON.stringify(docs[idx]));
+      applyMockUpdate(clone, update);
+      if (session && session.inTransaction()) {
+        session._staged.push({ type: 'update', docs, docId: docs[idx]._id, after: clone });
+      } else {
+        docs[idx] = clone;
+      }
+      return JSON.parse(JSON.stringify(clone));
+    })
   };
 }
 
@@ -398,6 +530,9 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
     mockConfigState.brokerOutboxRelayIntervalMs = 500;
     mockConfigState.brokerOutboxRelayLeaseMs = 30000;
     mockConfigState.brokerOutboxRelayBatchSize = 50;
+    mockConfigState.brokerWorkerHeartbeatIntervalMs = 10000;
+    mockConfigState.brokerWorkerHeartbeatTimeoutMs = 30000;
+    sharedTestDb = createMockSharedDb();
 
     cutoverGuard.resetRuntime();
     preDispatchFence.resetRuntime();
@@ -514,7 +649,7 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
       }
     ]
   ])(
-    'partial flag gating (%s): starts zero relay workers, zero timers, and zero Mongo writes',
+    'partial flag gating (%s): starts zero relay workers and performs zero outbox reads/writes',
     async (_label, flags) => {
       Object.assign(mockConfigState, flags);
 
@@ -533,12 +668,26 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
 
       expect(server.outboxRelayWorker).toBeNull();
       expect(workerStartSpy).not.toHaveBeenCalled();
-      expect(setIntervalSpy).not.toHaveBeenCalled();
-      expect(jest.getTimerCount()).toBe(0);
 
-      await jest.advanceTimersByTimeAsync(5000);
-      expect(outboxStore.find).not.toHaveBeenCalled();
-      expectZeroMongoWrites({ outboxStore, cutoverStore, markerStore, workerStore });
+      if (flags.brokerCutoverGuardEnabled) {
+        // Cutover guard ON registers worker capability & starts heartbeat timer,
+        // while OutboxRelayWorker remains strictly OFF with zero outbox reads/writes.
+        expect(server.workerCapabilityLifecycle).toBeTruthy();
+        expect(jest.getTimerCount()).toBe(1);
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(outboxStore.find).not.toHaveBeenCalled();
+        expect(outboxStore.create).not.toHaveBeenCalled();
+        expect(outboxStore.updateOne).not.toHaveBeenCalled();
+        expect(outboxStore.updateMany).not.toHaveBeenCalled();
+        expect(outboxStore.findOneAndUpdate).not.toHaveBeenCalled();
+      } else {
+        expect(server.workerCapabilityLifecycle).toBeNull();
+        expect(setIntervalSpy).not.toHaveBeenCalled();
+        expect(jest.getTimerCount()).toBe(0);
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(outboxStore.find).not.toHaveBeenCalled();
+        expectZeroMongoWrites({ outboxStore, cutoverStore, markerStore, workerStore });
+      }
     });
 
   test(
@@ -590,9 +739,11 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
       const server = await startServer();
 
       expect(server.outboxRelayWorker).toBeInstanceOf(OutboxRelayWorker);
+      expect(server.workerCapabilityLifecycle).toBeTruthy();
       expect(workerStartSpy).toHaveBeenCalledTimes(1);
-      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
-      expect(jest.getTimerCount()).toBe(1);
+      // 1 worker capability heartbeat interval + 1 outbox relay interval
+      expect(setIntervalSpy).toHaveBeenCalledTimes(2);
+      expect(jest.getTimerCount()).toBe(2);
       expect(mockConnections.registerConnectCallback).toHaveBeenCalledWith(
         'broker',
         expect.any(Function)
@@ -719,7 +870,7 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
       await expect(server.startupPromise).rejects.toThrow(/explicit database name/i);
 
       expect(server.outboxRelayWorker).toBeNull();
-      expect(setIntervalSpy).not.toHaveBeenCalled();
+      expect(server.workerCapabilityLifecycle).toBeNull();
       expect(jest.getTimerCount()).toBe(0);
       expect(mockConnections.registerConnectCallback).not.toHaveBeenCalled();
       expect(mockRoleSelector.initializeSelector).not.toHaveBeenCalled();
@@ -787,18 +938,18 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
 
       const server = await startServer();
       expect(workerStartSpy).toHaveBeenCalledTimes(1);
-      expect(jest.getTimerCount()).toBe(1);
+      expect(jest.getTimerCount()).toBe(2);
 
       await server.close();
       expect(workerStopSpy).toHaveBeenCalledTimes(1);
-      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(2);
       expect(server.outboxRelayWorker).toBeNull();
       expect(jest.getTimerCount()).toBe(0);
 
       // Repeated / concurrent close() calls must remain idempotent: stop called exactly once
       await Promise.all([server.close(), server.close()]);
       expect(workerStopSpy).toHaveBeenCalledTimes(1);
-      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(2);
 
       await jest.advanceTimersByTimeAsync(5000);
       expect(workerRunOnceSpy).not.toHaveBeenCalled();
@@ -828,15 +979,15 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
       const worker1 = server1.outboxRelayWorker;
       expect(worker1).toBeInstanceOf(OutboxRelayWorker);
       expect(workerStartSpy).toHaveBeenCalledTimes(1);
-      expect(jest.getTimerCount()).toBe(1);
+      expect(jest.getTimerCount()).toBe(2);
 
       // 2. Repeated startOutboxRelayWorker() on same running instance is a no-op
       const sameWorker = server1.startOutboxRelayWorker();
       expect(sameWorker).toBe(worker1);
       expect(workerStartSpy).toHaveBeenCalledTimes(1);
-      expect(jest.getTimerCount()).toBe(1);
+      expect(jest.getTimerCount()).toBe(2);
 
-      // 3. Graceful restart: close server1 -> construct server2 -> exactly 1 active timer/worker
+      // 3. Graceful restart: close server1 -> construct server2 -> 1 relay + 1 heartbeat timer
       await server1.close();
       expect(workerStopSpy).toHaveBeenCalledTimes(1);
       expect(jest.getTimerCount()).toBe(0);
@@ -846,25 +997,25 @@ describe('Phase 4 ExpressServer OutboxRelayWorker lifecycle wiring', () => {
       expect(worker2).toBeInstanceOf(OutboxRelayWorker);
       expect(worker2).not.toBe(worker1);
       expect(workerStartSpy).toHaveBeenCalledTimes(2);
-      expect(jest.getTimerCount()).toBe(1);
+      expect(jest.getTimerCount()).toBe(2);
 
       // Advance one interval: exactly 1 cycle runs (no duplicate worker ticking)
       await jest.advanceTimersByTimeAsync(500);
       expect(workerRunOnceSpy).toHaveBeenCalledTimes(1);
 
-      // 4. Overlapping in-process restart without closing server2 first: server2's worker stops
-      // cleanly before server3's worker starts so never >1 active timer exists
+      // 4. Overlapping in-process restart without closing server2 first: server2's workers stop
+      // cleanly before server3's workers start so never >1 relay + 1 heartbeat timer exists
       const server3 = await startServer();
       const worker3 = server3.outboxRelayWorker;
       expect(worker3).toBeInstanceOf(OutboxRelayWorker);
       expect(worker3).not.toBe(worker2);
       expect(workerStopSpy).toHaveBeenCalledTimes(2); // worker1 + worker2
-      expect(jest.getTimerCount()).toBe(1);
+      expect(jest.getTimerCount()).toBe(2);
 
       // Closing superseded server2 must NOT stop worker3 or double-stop worker2
       await server2.close();
       expect(workerStopSpy).toHaveBeenCalledTimes(2);
-      expect(jest.getTimerCount()).toBe(1);
+      expect(jest.getTimerCount()).toBe(2);
 
       // Advance one interval: still only 1 cycle runs for worker3
       await jest.advanceTimersByTimeAsync(500);

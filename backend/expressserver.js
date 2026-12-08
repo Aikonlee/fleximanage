@@ -94,8 +94,11 @@ const ticketsRouter = require('./routes/tickets')(
 // Role selector for authentication
 const roleSelector = require('./utils/roleSelector')(configs.get('redisUrl'));
 
-// Process-scoped active OutboxRelayWorker ownership to prevent duplicate workers across restarts.
+// Process-scoped active OutboxRelayWorker, WorkerCapabilityLifecycle, and broker ownership
+// to prevent duplicate workers/timers or cross-instance teardown across restarts.
 let activeOutboxRelayEntry = null;
+let activeWorkerCapabilityEntry = null;
+let activeBrokerOwner = null;
 
 class ExpressServer {
   constructor (port, securePort, openApiYaml) {
@@ -121,11 +124,19 @@ class ExpressServer {
     this.outboxRelayWorker = null;
     this.outboxRelayStopped = false;
     this.outboxRelayStopPromise = null;
+    this.workerCapabilityLifecycle = null;
+    this.workerCapabilitySuperseded = false;
+    this.workerCapabilityStopPromise = null;
+    this.workerCapabilityStopResult = null;
+    this.brokerCallbacksRegistered = false;
     this.closed = false;
     this.closePromise = null;
 
     this.setupMiddleware = this.setupMiddleware.bind(this);
     this.startPeriodicTasks = this.startPeriodicTasks.bind(this);
+    this.isWorkerCapabilityLifecycleEnabled = this.isWorkerCapabilityLifecycleEnabled.bind(this);
+    this.startWorkerCapabilityLifecycle = this.startWorkerCapabilityLifecycle.bind(this);
+    this.stopWorkerCapabilityLifecycle = this.stopWorkerCapabilityLifecycle.bind(this);
     this.isOutboxRelayStartupEnabled = this.isOutboxRelayStartupEnabled.bind(this);
     this.startOutboxRelayWorker = this.startOutboxRelayWorker.bind(this);
     this.stopOutboxRelayWorker = this.stopOutboxRelayWorker.bind(this);
@@ -541,6 +552,9 @@ class ExpressServer {
    */
   onError (port) {
     return (error) => {
+      if (this.workerCapabilityLifecycle) {
+        this.workerCapabilityLifecycle.beginDraining();
+      }
       Promise.resolve(this.stopOutboxRelayWorker()).catch(() => {});
       if (error.syscall !== 'listen') {
         throw error;
@@ -588,6 +602,104 @@ class ExpressServer {
     statusesInDb.start();
     releasePendingTunnels.start();
     componentReleasePoller.start();
+  }
+
+  isWorkerCapabilityLifecycleEnabled () {
+    return configs.get('brokerCutoverGuardEnabled', 'boolean') === true;
+  }
+
+  async startWorkerCapabilityLifecycle () {
+    if (!this.isWorkerCapabilityLifecycleEnabled()) {
+      return null;
+    }
+
+    if (
+      this.workerCapabilityLifecycle &&
+      !this.workerCapabilityLifecycle.stopping &&
+      !this.workerCapabilityLifecycle.stopped
+    ) {
+      return this.workerCapabilityLifecycle;
+    }
+
+    if (activeWorkerCapabilityEntry && activeWorkerCapabilityEntry.owner !== this) {
+      const priorOwner = activeWorkerCapabilityEntry.owner;
+      const priorLifecycle = activeWorkerCapabilityEntry.lifecycle;
+      priorOwner.workerCapabilitySuperseded = true;
+      priorLifecycle.beginDraining();
+      priorOwner.workerCapabilityLifecycle = null;
+      activeWorkerCapabilityEntry = null;
+    }
+
+    const { WorkerCapabilityLifecycle } = require('./broker/workerCapabilityLifecycle');
+    const lifecycle = new WorkerCapabilityLifecycle({
+      configs,
+      logger
+    });
+
+    const started = await lifecycle.start();
+    if (!started) {
+      return null;
+    }
+
+    this.workerCapabilityLifecycle = lifecycle;
+    this.workerCapabilitySuperseded = false;
+    this.workerCapabilityStopResult = null;
+    activeWorkerCapabilityEntry = { owner: this, lifecycle };
+    logger.info(
+      'DispatchWorkerCapability registered and heartbeat started after baseline compatibility',
+      { params: { workerId: lifecycle.workerId } }
+    );
+    return lifecycle;
+  }
+
+  stopWorkerCapabilityLifecycle ({
+    relayDrained = false,
+    queuesDrained = false,
+    drainTimeoutMs,
+    reason = 'graceful_shutdown'
+  } = {}) {
+    if (this.workerCapabilityStopPromise) {
+      return this.workerCapabilityStopPromise;
+    }
+    if (this.workerCapabilityStopResult) {
+      return Promise.resolve(this.workerCapabilityStopResult);
+    }
+    const lifecycle = this.workerCapabilityLifecycle;
+    if (!lifecycle || this.workerCapabilitySuperseded) {
+      return Promise.resolve({
+        active: false,
+        transitionedToStopped: false,
+        status: this.workerCapabilitySuperseded ? 'superseded' : 'unregistered',
+        requiresOperatorReview: false
+      });
+    }
+
+    const stopOpts = {
+      relayDrained,
+      queuesDrained,
+      reason
+    };
+    if (drainTimeoutMs !== undefined) {
+      stopOpts.drainTimeoutMs = drainTimeoutMs;
+    }
+
+    const stopPromise = Promise.resolve(lifecycle.stop(stopOpts)).then((result) => {
+      this.workerCapabilityStopResult = result;
+      if (this.workerCapabilityLifecycle === lifecycle) {
+        this.workerCapabilityLifecycle = null;
+      }
+      if (activeWorkerCapabilityEntry && activeWorkerCapabilityEntry.lifecycle === lifecycle) {
+        activeWorkerCapabilityEntry = null;
+      }
+      return result;
+    }).finally(() => {
+      if (this.workerCapabilityStopPromise === stopPromise) {
+        this.workerCapabilityStopPromise = null;
+      }
+    });
+
+    this.workerCapabilityStopPromise = stopPromise;
+    return stopPromise;
   }
 
   isOutboxRelayStartupEnabled () {
@@ -748,9 +860,23 @@ class ExpressServer {
     let httpsCreated = false;
     let wssCreated = false;
     try {
-      // Start Phase 4 OutboxRelayWorker strictly AFTER durable startup compatibility
-      // succeeds and strictly BEFORE broker device queue admission or network listeners,
-      // ONLY when explicit cutover guard and outbox relay flags are enabled.
+      // Register DispatchWorkerCapability and start monotonic heartbeat strictly AFTER durable
+      // baseline compatibility succeeds and strictly BEFORE outbox relay, periodic tasks,
+      // broker admission, or network listeners — ONLY when explicit cutover guard is enabled.
+      await this.startWorkerCapabilityLifecycle();
+      if (this.closed) {
+        await this.stopWorkerCapabilityLifecycle({
+          relayDrained: true,
+          queuesDrained: true,
+          reason: 'startup_aborted_closed'
+        });
+        return;
+      }
+
+      // Start Phase 4 OutboxRelayWorker strictly AFTER durable startup compatibility and
+      // worker capability registration succeed, and strictly BEFORE broker device queue
+      // admission or network listeners, ONLY when explicit cutover guard, pre-dispatch fence,
+      // and outbox relay flags are enabled.
       this.startOutboxRelayWorker();
 
       this.server = http.createServer(this.app);
@@ -775,8 +901,13 @@ class ExpressServer {
       roleSelector.initializeSelector('websocketHandler');
       this.startPeriodicTasks();
 
+      if (typeof broker.markAcceptingJobs === 'function') {
+        broker.markAcceptingJobs();
+      }
       connections.registerConnectCallback('broker', broker.deviceConnectionOpened);
       connections.registerCloseCallback('broker', broker.deviceConnectionClosed);
+      this.brokerCallbacksRegistered = true;
+      activeBrokerOwner = this;
       connections.registerCloseCallback('deviceStatus', deviceStatus.deviceConnectionClosed);
 
       this.wss.on('connection', connections.createConnection);
@@ -794,7 +925,36 @@ class ExpressServer {
       this.secureServer.on('error', this.onError(this.securePort));
       this.secureServer.on('listening', this.onListening(this.secureServer));
     } catch (error) {
-      await this.stopOutboxRelayWorker();
+      if (this.workerCapabilityLifecycle) {
+        this.workerCapabilityLifecycle.beginDraining();
+      }
+      const relayStopResult = await this.stopOutboxRelayWorker();
+      let queueDrainResult = {
+        drained: true,
+        timedOut: false,
+        hadInFlight: false,
+        inFlightJobs: 0,
+        queueShutdownError: null
+      };
+      if (
+        this.brokerCallbacksRegistered &&
+        activeBrokerOwner === this &&
+        typeof broker.drainQueues === 'function'
+      ) {
+        queueDrainResult = await broker.drainQueues({ drainTimeoutMs: 5000 });
+        activeBrokerOwner = null;
+      }
+      await this.stopWorkerCapabilityLifecycle({
+        relayDrained: Boolean(
+          relayStopResult && relayStopResult.stopped === true && relayStopResult.drained === true
+        ),
+        queuesDrained: Boolean(
+          queueDrainResult &&
+          queueDrainResult.drained === true &&
+          queueDrainResult.timedOut !== true
+        ),
+        reason: 'startup_rollback'
+      }).catch(() => {});
       if (wssCreated && this.wss && typeof this.wss.close === 'function') {
         try {
           this.wss.close();
@@ -824,9 +984,36 @@ class ExpressServer {
     }
     this.closed = true;
     const runClose = async () => {
+      const effectiveDrainTimeoutMs = drainTimeoutMs !== undefined ? drainTimeoutMs : 10000;
+      const drainDeadline = Date.now() + effectiveDrainTimeoutMs;
+
+      // Stop scheduling new heartbeats and block new broker work immediately,
+      // WITHOUT marking capability stopped until relay and queues fully drain.
+      if (this.workerCapabilityLifecycle) {
+        this.workerCapabilityLifecycle.beginDraining();
+      }
+
       const relayStopResult = await this.stopOutboxRelayWorker(
         drainTimeoutMs !== undefined ? { drainTimeoutMs } : undefined
       );
+
+      let queueDrainResult = {
+        drained: true,
+        timedOut: false,
+        hadInFlight: false,
+        inFlightJobs: 0,
+        queueShutdownError: null
+      };
+      if (
+        this.brokerCallbacksRegistered &&
+        activeBrokerOwner === this &&
+        typeof broker.drainQueues === 'function'
+      ) {
+        const remainingForQueues = Math.max(0, drainDeadline - Date.now());
+        queueDrainResult = await broker.drainQueues({ drainTimeoutMs: remainingForQueues });
+        activeBrokerOwner = null;
+      }
+
       const wss = this.wss;
       this.wss = undefined;
       if (wss !== undefined && typeof wss.close === 'function') {
@@ -844,9 +1031,26 @@ class ExpressServer {
         await secureServer.close();
         console.log(`HTTPS Server on port ${this.securePort} shut down`);
       }
+
+      const relayDrained = Boolean(
+        relayStopResult && relayStopResult.stopped === true && relayStopResult.drained === true
+      );
+      const queuesDrained = Boolean(
+        queueDrainResult && queueDrainResult.drained === true && queueDrainResult.timedOut !== true
+      );
+      const remainingForStop = Math.max(0, drainDeadline - Date.now());
+      const capabilityStopResult = await this.stopWorkerCapabilityLifecycle({
+        relayDrained,
+        queuesDrained,
+        drainTimeoutMs: remainingForStop,
+        reason: 'graceful_shutdown'
+      });
+
       return {
         closed: true,
-        relayStopResult
+        relayStopResult,
+        queueDrainResult,
+        capabilityStopResult
       };
     };
     this.closePromise = runClose();

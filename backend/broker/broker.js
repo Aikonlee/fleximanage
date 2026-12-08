@@ -31,6 +31,98 @@ const connections = require('../websocket/Connections')();
 const preDispatchFence = require('./preDispatchFence');
 const cutoverGuard = require('./cutoverGuard');
 
+const DEFAULT_QUEUE_DRAIN_TIMEOUT_MS = 10000;
+let brokerDraining = false;
+const activeBrokerJobs = new Set();
+
+exports.markAcceptingJobs = () => {
+  brokerDraining = false;
+};
+
+exports.resetDrainState = () => {
+  brokerDraining = false;
+  activeBrokerJobs.clear();
+};
+
+exports.getInFlightJobCount = () => activeBrokerJobs.size;
+
+/**
+ * Drains in-flight broker jobs and shuts down device queues within drainTimeoutMs.
+ * Never falsely reports drained=true when jobs or Kue shutdown time out.
+ * @async
+ * @param  {Object} [options]
+ * @param  {number} [options.drainTimeoutMs=10000]
+ * @return {Promise<Object>}
+ */
+exports.drainQueues = async ({ drainTimeoutMs = DEFAULT_QUEUE_DRAIN_TIMEOUT_MS } = {}) => {
+  if (!Number.isFinite(drainTimeoutMs) || drainTimeoutMs < 0) {
+    throw new Error('Invalid broker queue drainTimeoutMs');
+  }
+  brokerDraining = true;
+  const hadInFlight = activeBrokerJobs.size > 0;
+  const deadline = Date.now() + drainTimeoutMs;
+  let timer = null;
+  const timeoutToken = { __brokerQueueDrainTimedOut: true };
+
+  const waitInFlightJobs = async () => {
+    while (activeBrokerJobs.size > 0) {
+      await Promise.allSettled(Array.from(activeBrokerJobs));
+    }
+  };
+
+  const shutdownDeviceQueueAdapter = async () => {
+    const remainingMs = Math.max(0, deadline - Date.now());
+    if (deviceQueues && typeof deviceQueues.drainAndShutdown === 'function') {
+      return deviceQueues.drainAndShutdown({ timeoutMs: remainingMs });
+    }
+    return { drained: true, timedOut: false, error: null };
+  };
+
+  const drainWork = (async () => {
+    await waitInFlightJobs();
+    const queueRes = await shutdownDeviceQueueAdapter();
+    return { queueRes };
+  })();
+
+  try {
+    const winner = await Promise.race([
+      drainWork,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(timeoutToken), drainTimeoutMs);
+      })
+    ]);
+    if (winner === timeoutToken) {
+      return {
+        drained: false,
+        timedOut: true,
+        hadInFlight,
+        inFlightJobs: activeBrokerJobs.size,
+        queueShutdownError: null
+      };
+    }
+    const queueRes = winner && winner.queueRes
+      ? winner.queueRes
+      : { drained: true, timedOut: false, error: null };
+    const stillInFlight = activeBrokerJobs.size;
+    const fullyDrained = stillInFlight === 0 &&
+      queueRes.drained === true &&
+      queueRes.timedOut !== true &&
+      !queueRes.error;
+    return {
+      drained: fullyDrained,
+      timedOut: Boolean(queueRes.timedOut),
+      hadInFlight,
+      inFlightJobs: stillInFlight,
+      queueShutdownError: queueRes.error ? queueRes.error.message || String(queueRes.error) : null
+    };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+};
+
 /**
  * Validates broker startup compatibility with durable monotonic cutover state.
  * Refuses fenced_only unless all non-stopped workers support the cutover guard.
@@ -54,9 +146,16 @@ exports.validateStartupCompatibility = async (options = {}) => {
 exports.deviceConnectionOpened = async (deviceId) => {
   logger.debug('Broker: device connection opened', { params: { deviceID: deviceId } });
   try {
+    if (brokerDraining) {
+      throw new cutoverGuard.CutoverCompatibilityError(
+        'Broker is draining for shutdown; refusing new device queue admission',
+        { code: 'BROKER_DRAINING', status: 503 }
+      );
+    }
     // Always load durable cutover state and validate startup compatibility before
     // admitting any device queue, even when local guard flag is OFF.
     await cutoverGuard.validateStartupCompatibility({ configs });
+    cutoverGuard.assertWorkerHeartbeatHealthy({ configs });
     await deviceQueues.startQueue(deviceId, deviceProcessor);
   } catch (err) {
     logger.error('Broker starting queue error', { params: { err: err.message } });
@@ -90,10 +189,29 @@ const deviceProcessor = async (job) => {
   // Job is passed twice - for event data and event header.
   logger.info('Processing job', { params: { job: job }, job: job });
 
-  // Fail closed before admitting any job if durable cutover startup compatibility
-  // has not been validated for this process (or if cutover guard is engaged).
+  if (brokerDraining) {
+    throw new cutoverGuard.CutoverCompatibilityError(
+      'Broker is draining for shutdown; refusing new job',
+      { code: 'BROKER_DRAINING', status: 503 }
+    );
+  }
+
+  // Fail closed before admitting any job if worker capability DB heartbeat is lost/stale
+  // (when cutover guard lifecycle is active) or if durable cutover startup compatibility
+  // has not been validated for this process.
+  cutoverGuard.assertWorkerHeartbeatHealthy({ configs });
   await cutoverGuard.ensureStartupCompatibilityValidated({ configs });
 
+  const jobExecution = executeDeviceJob(job);
+  activeBrokerJobs.add(jobExecution);
+  try {
+    return await jobExecution;
+  } finally {
+    activeBrokerJobs.delete(jobExecution);
+  }
+};
+
+const executeDeviceJob = async (job) => {
   if (preDispatchFence.isFencedJob(job)) {
     return preDispatchFence.processFencedJob(job, {
       configs,

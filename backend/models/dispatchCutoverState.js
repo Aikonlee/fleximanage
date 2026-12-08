@@ -233,11 +233,47 @@ const dispatchWorkerCapabilitySchema = new Schema({
     default: Date.now,
     required: true
   },
+  observedCutoverMode: {
+    type: String,
+    enum: CUTOVER_MODES,
+    default: 'legacy'
+  },
+  observedCutoverEpoch: {
+    type: Number,
+    default: 0,
+    min: 0,
+    validate: {
+      validator: (v) => v === null || v === undefined || (Number.isInteger(v) && v >= 0),
+      message: 'observedCutoverEpoch must be a non-negative integer'
+    }
+  },
+  heartbeatSeq: {
+    type: Number,
+    default: 0,
+    min: 0,
+    validate: {
+      validator: (v) => v === null || v === undefined || (Number.isInteger(v) && v >= 0),
+      message: 'heartbeatSeq must be a non-negative integer'
+    }
+  },
   status: {
     type: String,
     enum: WORKER_STATUSES,
     default: 'active',
     required: true
+  },
+  stoppedAt: {
+    type: Date,
+    default: null
+  },
+  stopReason: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  stoppedCleanly: {
+    type: Boolean,
+    default: false
   },
   updatedAt: {
     type: Date,
@@ -245,6 +281,9 @@ const dispatchWorkerCapabilitySchema = new Schema({
   }
 }, { collection: 'dispatchWorkerCapability', versionKey: false });
 
+// SECURITY INVARIANT: NEVER attach a MongoDB TTL index (`expireAfterSeconds`) to
+// `dispatchWorkerCapability`. TTL expiry / registry absence must NEVER be treated as proof
+// that an old worker process has stopped.
 dispatchWorkerCapabilitySchema.index({ workerId: 1 }, { unique: true });
 dispatchWorkerCapabilitySchema.index({ scope: 1, status: 1 });
 

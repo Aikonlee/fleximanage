@@ -118,15 +118,22 @@ function createServerLifecycle ({
               loggerObj.error(winner.error);
             }
           } else if (
-            winner.result &&
-            winner.result.relayStopResult &&
-            winner.result.relayStopResult.stopped === false
+            (winner.result &&
+              winner.result.relayStopResult &&
+              winner.result.relayStopResult.stopped === false) ||
+            (winner.result &&
+              winner.result.queueDrainResult &&
+              winner.result.queueDrainResult.drained === false) ||
+            (winner.result &&
+              winner.result.capabilityStopResult &&
+              winner.result.capabilityStopResult.requiresOperatorReview === true)
           ) {
             finalExitCode = 1;
             if (loggerObj && typeof loggerObj.warn === 'function') {
               loggerObj.warn(
-                'OutboxRelayWorker did not finish draining within budget; ' +
-                'preserving leased state and exiting non-zero'
+                'Shutdown drain or worker capability stopped transition did not complete ' +
+                'within budget; leaving capability active/unknown for operator review and ' +
+                'exiting non-zero'
               );
             }
           }

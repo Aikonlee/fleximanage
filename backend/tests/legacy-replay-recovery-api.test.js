@@ -316,6 +316,10 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
       /require\(\s*['"][^'"]*legacyReplayRecovery['"]\s*\)/,
       /from\s*['"][^'"]*legacyReplayRecovery['"]/
     ];
+    const recoverySource = fs.readFileSync(
+      path.join(__dirname, '..', 'broker', 'legacyReplayRecovery.js'),
+      'utf8'
+    );
 
     for (const file of files) {
       const source = fs.readFileSync(file, 'utf8');
@@ -327,6 +331,9 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
         wired: false
       });
     }
+
+    expect(recoverySource).not.toMatch(/job\.save\s*\(/);
+    expect(recoverySource).not.toMatch(/job\.data/);
   });
 
   test('reads only the recovery projection and never authorizes a send', async () => {

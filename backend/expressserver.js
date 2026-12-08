@@ -94,6 +94,9 @@ const ticketsRouter = require('./routes/tickets')(
 // Role selector for authentication
 const roleSelector = require('./utils/roleSelector')(configs.get('redisUrl'));
 
+// Process-scoped active OutboxRelayWorker ownership to prevent duplicate workers across restarts.
+let activeOutboxRelayEntry = null;
+
 class ExpressServer {
   constructor (port, securePort, openApiYaml) {
     this.port = port;
@@ -115,8 +118,15 @@ class ExpressServer {
       }));
     };
 
+    this.outboxRelayWorker = null;
+    this.outboxRelayStopped = false;
+    this.closed = false;
+
     this.setupMiddleware = this.setupMiddleware.bind(this);
     this.startPeriodicTasks = this.startPeriodicTasks.bind(this);
+    this.isOutboxRelayStartupEnabled = this.isOutboxRelayStartupEnabled.bind(this);
+    this.startOutboxRelayWorker = this.startOutboxRelayWorker.bind(this);
+    this.stopOutboxRelayWorker = this.stopOutboxRelayWorker.bind(this);
     this.addErrorHandler = this.addErrorHandler.bind(this);
     this.onError = this.onError.bind(this);
     this.onListening = this.onListening.bind(this);
@@ -528,7 +538,8 @@ class ExpressServer {
    * Event listener for HTTP/HTTPS server "error" event.
    */
   onError (port) {
-    return function (error) {
+    return (error) => {
+      this.stopOutboxRelayWorker();
       if (error.syscall !== 'listen') {
         throw error;
       }
@@ -577,28 +588,129 @@ class ExpressServer {
     componentReleasePoller.start();
   }
 
+  isOutboxRelayStartupEnabled () {
+    return (
+      configs.get('brokerCutoverGuardEnabled', 'boolean') === true &&
+      configs.get('brokerOutboxRelayEnabled', 'boolean') === true &&
+      configs.get('brokerPreDispatchFenceEnabled', 'boolean') === true
+    );
+  }
+
+  startOutboxRelayWorker () {
+    if (!this.isOutboxRelayStartupEnabled()) {
+      return null;
+    }
+
+    const { OutboxRelayWorker, isOutboxRelayEnabled } = require('./broker/outboxRelay');
+    if (!isOutboxRelayEnabled(configs)) {
+      return null;
+    }
+
+    if (this.outboxRelayWorker && !this.outboxRelayStopped) {
+      return this.outboxRelayWorker;
+    }
+
+    if (activeOutboxRelayEntry && activeOutboxRelayEntry.owner !== this) {
+      activeOutboxRelayEntry.owner.stopOutboxRelayWorker();
+    }
+
+    const preDispatchFence = require('./broker/preDispatchFence');
+    const outboxStore = preDispatchFence.getOutboxStore();
+    const brokerDeviceQueue = require('./utils/deviceQueue')(
+      configs.get('kuePrefix'),
+      configs.get('redisUrl')
+    );
+
+    const intervalMs = configs.get('brokerOutboxRelayIntervalMs', 'number');
+    const relayLeaseMs = configs.get('brokerOutboxRelayLeaseMs', 'number');
+    const batchSize = configs.get('brokerOutboxRelayBatchSize', 'number');
+
+    const worker = new OutboxRelayWorker({
+      configs,
+      store: outboxStore,
+      queue: brokerDeviceQueue,
+      intervalMs,
+      relayLeaseMs,
+      batchSize,
+      logger
+    });
+
+    let started = false;
+    try {
+      started = worker.start();
+    } catch (err) {
+      if (worker.handle !== null) {
+        try {
+          worker.stop();
+        } catch (_stopErr) {}
+      }
+      throw err;
+    }
+
+    if (!started) {
+      return null;
+    }
+
+    this.outboxRelayWorker = worker;
+    this.outboxRelayStopped = false;
+    activeOutboxRelayEntry = { owner: this, worker };
+    logger.info('OutboxRelayWorker started after durable startup compatibility check');
+    return worker;
+  }
+
+  stopOutboxRelayWorker () {
+    const worker = this.outboxRelayWorker;
+    if (!worker || this.outboxRelayStopped) {
+      return false;
+    }
+    this.outboxRelayStopped = true;
+    this.outboxRelayWorker = null;
+    if (activeOutboxRelayEntry && activeOutboxRelayEntry.worker === worker) {
+      activeOutboxRelayEntry = null;
+    }
+    worker.stop();
+    logger.info('OutboxRelayWorker stopped');
+    return true;
+  }
+
   async launch () {
+    this.closed = false;
     this.addErrorHandler();
 
     // Always load durable cutover state and validate startup compatibility before
-    // starting periodic tasks, role selectors, broker callbacks, or network listeners,
-    // even when local guard flag is OFF. Fail closed on any compatibility or DB error.
+    // starting outbox relay, periodic tasks, role selectors, broker callbacks,
+    // or network listeners, even when local guard flag is OFF. Fail closed on any
+    // compatibility or DB error.
     await broker.validateStartupCompatibility();
+    if (this.closed) {
+      return;
+    }
 
+    let httpCreated = false;
+    let httpsCreated = false;
+    let wssCreated = false;
     try {
+      // Start Phase 4 OutboxRelayWorker strictly AFTER durable startup compatibility
+      // succeeds and strictly BEFORE broker device queue admission or network listeners,
+      // ONLY when explicit cutover guard and outbox relay flags are enabled.
+      this.startOutboxRelayWorker();
+
       this.server = http.createServer(this.app);
+      httpCreated = true;
 
       this.options = {
         key: fs.readFileSync(path.join(__dirname, 'bin', configs.get('httpsCertKey'))),
         cert: fs.readFileSync(path.join(__dirname, 'bin', configs.get('httpsCert')))
       };
       this.secureServer = https.createServer(this.options, this.app);
+      httpsCreated = true;
 
       // setup wss here
       this.wss = new WebSocket.Server({
         server: configs.get('shouldRedirectHttps', 'boolean') ? this.secureServer : this.server,
         verifyClient: connections.verifyDevice
       });
+      wssCreated = true;
 
       // Initialize websocket traffic handler role selector and start periodic jobs
       // strictly after unconditional durable cutover compatibility passes.
@@ -624,17 +736,48 @@ class ExpressServer {
       this.secureServer.on('error', this.onError(this.securePort));
       this.secureServer.on('listening', this.onListening(this.secureServer));
     } catch (error) {
+      this.stopOutboxRelayWorker();
+      if (wssCreated && this.wss && typeof this.wss.close === 'function') {
+        try {
+          this.wss.close();
+        } catch (_closeErr) {}
+        this.wss = undefined;
+      }
+      if (httpCreated && this.server && typeof this.server.close === 'function') {
+        try {
+          this.server.close();
+        } catch (_closeErr) {}
+        this.server = undefined;
+      }
+      if (httpsCreated && this.secureServer && typeof this.secureServer.close === 'function') {
+        try {
+          this.secureServer.close();
+        } catch (_closeErr) {}
+        this.secureServer = undefined;
+      }
       console.log('Express server lunch error', { params: { message: error.message } });
+      throw error;
     }
   }
 
   async close () {
-    if (this.server !== undefined) {
-      await this.server.close();
+    this.closed = true;
+    this.stopOutboxRelayWorker();
+    const wss = this.wss;
+    this.wss = undefined;
+    if (wss !== undefined && typeof wss.close === 'function') {
+      await wss.close();
+    }
+    const server = this.server;
+    this.server = undefined;
+    if (server !== undefined) {
+      await server.close();
       console.log(`HTTP Server on port ${this.port} shut down`);
     }
-    if (this.secureServer !== undefined) {
-      await this.secureServer.close();
+    const secureServer = this.secureServer;
+    this.secureServer = undefined;
+    if (secureServer !== undefined) {
+      await secureServer.close();
       console.log(`HTTPS Server on port ${this.securePort} shut down`);
     }
   }

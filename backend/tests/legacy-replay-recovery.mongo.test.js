@@ -22,6 +22,9 @@ let ensureLegacyReplayRecoveryIndex;
 let readLegacyReplayRecovery;
 let reserveLegacyReplayRecovery;
 let retireLegacyReplayRecovery;
+let isAuthenticLocalPermit;
+let mintLegacyReplayPermitForCommittedClaim;
+let prepareLegacyReplayRecoveryPermit;
 
 if (testUrl) {
   jest.doMock('../mongoConns', () => {
@@ -39,6 +42,13 @@ if (testUrl) {
     reserveLegacyReplayRecovery,
     retireLegacyReplayRecovery
   } = require('../broker/legacyReplayRecovery'));
+  ({
+    isAuthenticLocalPermit,
+    mintLegacyReplayPermitForCommittedClaim
+  } = require('../broker/legacyReplayJournal'));
+  ({
+    prepareLegacyReplayRecoveryPermit
+  } = require('../broker/legacyReplayRecoveryPermit'));
 }
 
 const suite = testUrl ? describe : describe.skip;
@@ -164,6 +174,100 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
       integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
     });
   });
+
+  test('mints a recovery permit exactly once from a committed tombstone and armed recovery',
+    async () => {
+      const identity = makeIdentity(92005);
+      await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+      const armed = await armLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity,
+        expectedVersion: 0
+      });
+      expect(armed).toMatchObject({ status: 'armed', armed: true, version: 1 });
+
+      const first = await mintLegacyReplayPermitForCommittedClaim({
+        store: Journal,
+        recoveryStore: Recovery,
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        ownerId: identity.ownerExecutionToken
+      });
+      expect(first).toMatchObject({
+        granted: true,
+        outcome: 'granted',
+        reason: 'committed_recovery_claim'
+      });
+      expect(isAuthenticLocalPermit(first.permit, {
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        ownerId: identity.ownerExecutionToken
+      })).toBe(true);
+
+      const persisted = await Recovery.findOne({
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId
+      }).lean();
+      expect(persisted.permitMintedAt).toBeInstanceOf(Date);
+
+      const second = await mintLegacyReplayPermitForCommittedClaim({
+        store: Journal,
+        recoveryStore: Recovery,
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        ownerId: identity.ownerExecutionToken
+      });
+      expect(second).toMatchObject({
+        granted: false,
+        outcome: 'denied_duplicate',
+        reason: 'recovery_not_armed_or_already_minted',
+        permit: null
+      });
+    });
+
+  test('prepares a recovery permit through reserve, arm, and one-time mint',
+    async () => {
+      const identity = makeIdentity(92006);
+      const first = await prepareLegacyReplayRecoveryPermit({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity
+      });
+
+      expect(first).toMatchObject({
+        granted: true,
+        outcome: 'granted',
+        reason: 'committed_recovery_claim'
+      });
+      expect(isAuthenticLocalPermit(first.permit, {
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        ownerId: identity.ownerExecutionToken
+      })).toBe(true);
+
+      const persisted = await Recovery.findOne({
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId
+      }).lean();
+      expect(persisted).toMatchObject({ status: 'armed', version: 1 });
+      expect(persisted.permitMintedAt).toBeInstanceOf(Date);
+
+      const second = await prepareLegacyReplayRecoveryPermit({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity
+      });
+      expect(second).toMatchObject({
+        granted: false,
+        outcome: 'denied_duplicate',
+        reason: 'recovery_not_armed_or_already_minted',
+        permit: null
+      });
+    });
 
   test('serializes concurrent retirement and claim without a partial tombstone', async () => {
     const identity = makeIdentity(92002);

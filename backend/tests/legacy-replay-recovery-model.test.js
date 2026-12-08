@@ -84,6 +84,7 @@ describe('LegacyReplayRecovery model (offline)', () => {
     expect(recovery.status).toBe('reserved');
     expect(recovery.disposition).toBe('unresolved');
     expect(recovery.cleanupProgress).toBe('not_started');
+    expect(recovery.permitMintedAt).toBeNull();
     expect(recovery.version).toBe(0);
     expect(recovery.schemaVersion).toBe(LEGACY_REPLAY_RECOVERY_SCHEMA_VERSION);
     const storedFields = Object.keys(recovery.toObject());

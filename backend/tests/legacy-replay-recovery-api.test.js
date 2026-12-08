@@ -24,6 +24,10 @@ const {
   reserveLegacyReplayRecovery,
   retireLegacyReplayRecovery
 } = require('../broker/legacyReplayRecovery');
+const {
+  isAuthenticLocalPermit,
+  mintLegacyReplayPermitForCommittedClaim
+} = require('../broker/legacyReplayJournal');
 
 const identity = Object.freeze({
   deploymentNamespace: 'test:deviceq',
@@ -141,6 +145,105 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
       error = err;
     }
     expect(error).toMatchObject({ code: 'INVALID_RECOVERY_IDENTITY' });
+  });
+
+  test('mints a permit only once from a committed tombstone and armed recovery', async () => {
+    const tombstone = {
+      deploymentNamespace: 'test:deviceq',
+      kueJobId: '4012',
+      ownerId: 'worker:execution-9',
+      status: 'claimed',
+      schemaVersion: 1,
+      createdAt: new Date(0)
+    };
+    const journalQuery = {
+      read: jest.fn(() => journalQuery),
+      readConcern: jest.fn(() => journalQuery),
+      lean: jest.fn(async () => tombstone)
+    };
+    let recovery = { status: 'armed', permitMintedAt: null };
+    const recoveryStore = {
+      findOneAndUpdate: jest.fn(async (filter, update) => {
+        if (
+          filter.status !== recovery.status ||
+          filter.permitMintedAt !== recovery.permitMintedAt
+        ) {
+          return null;
+        }
+        recovery = { ...recovery, permitMintedAt: update.$set.permitMintedAt };
+        return { ...recovery };
+      })
+    };
+    const options = {
+      store: { findOne: jest.fn(() => journalQuery) },
+      recoveryStore,
+      deploymentNamespace: 'test:deviceq',
+      kueJobId: '4012',
+      ownerId: 'worker:execution-9',
+      now: new Date(0)
+    };
+
+    const first = await mintLegacyReplayPermitForCommittedClaim(options);
+    expect(first).toMatchObject({
+      granted: true,
+      outcome: 'granted',
+      reason: 'committed_recovery_claim'
+    });
+    expect(isAuthenticLocalPermit(first.permit, {
+      deploymentNamespace: 'test:deviceq',
+      kueJobId: '4012',
+      ownerId: 'worker:execution-9'
+    })).toBe(true);
+    expect(recoveryStore.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'armed',
+        permitMintedAt: null
+      }),
+      { $set: { permitMintedAt: new Date(0) } },
+      expect.objectContaining({
+        writeConcern: { w: 'majority', j: true }
+      })
+    );
+
+    const second = await mintLegacyReplayPermitForCommittedClaim(options);
+    expect(second).toMatchObject({
+      granted: false,
+      outcome: 'denied_duplicate',
+      reason: 'recovery_not_armed_or_already_minted',
+      permit: null
+    });
+  });
+
+  test('refuses to mint when the journal owner does not match', async () => {
+    const tombstone = {
+      deploymentNamespace: 'test:deviceq',
+      kueJobId: '4012',
+      ownerId: 'worker:other',
+      status: 'claimed',
+      schemaVersion: 1,
+      createdAt: new Date(0)
+    };
+    const journalQuery = {
+      read: jest.fn(() => journalQuery),
+      readConcern: jest.fn(() => journalQuery),
+      lean: jest.fn(async () => tombstone)
+    };
+    const recoveryStore = { findOneAndUpdate: jest.fn() };
+
+    const result = await mintLegacyReplayPermitForCommittedClaim({
+      store: { findOne: jest.fn(() => journalQuery) },
+      recoveryStore,
+      deploymentNamespace: 'test:deviceq',
+      kueJobId: '4012',
+      ownerId: 'worker:execution-9'
+    });
+
+    expect(result).toMatchObject({
+      granted: false,
+      reason: 'journal_owner_mismatch',
+      permit: null
+    });
+    expect(recoveryStore.findOneAndUpdate).not.toHaveBeenCalled();
   });
 
   test('reserves durably and fails closed on a duplicate reservation', async () => {
@@ -359,11 +462,15 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
       'deviceLogic/dispatcher.js'
     ].map((relative) => path.join(__dirname, '..', relative));
     const recoveryImportPatterns = [
-      /require\(\s*['"][^'"]*legacyReplayRecovery['"]\s*\)/,
-      /from\s*['"][^'"]*legacyReplayRecovery['"]/
+      /require\(\s*['"][^'"]*legacyReplayRecovery(?:Permit)?['"]\s*\)/,
+      /from\s*['"][^'"]*legacyReplayRecovery(?:Permit)?['"]/
     ];
     const recoverySource = fs.readFileSync(
       path.join(__dirname, '..', 'broker', 'legacyReplayRecovery.js'),
+      'utf8'
+    );
+    const permitSource = fs.readFileSync(
+      path.join(__dirname, '..', 'broker', 'legacyReplayRecoveryPermit.js'),
       'utf8'
     );
 
@@ -381,6 +488,8 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
     expect(recoverySource).not.toMatch(/job\.save\s*\(/);
     expect(recoverySource).not.toMatch(/job\.data\s*=[^=]/);
     expect(recoverySource).not.toMatch(/job\.data\.[A-Za-z0-9_]+\s*=[^=]/);
+    expect(permitSource).not.toMatch(/job\.save\s*\(/);
+    expect(permitSource).not.toMatch(/job\.data\s*=[^=]/);
   });
 
   test('reads only the recovery projection and never authorizes a send', async () => {

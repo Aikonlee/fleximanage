@@ -145,6 +145,15 @@ const ALLOWED_READ_OPTION_KEYS = Object.freeze([
   'kueJobId'
 ]);
 
+const ALLOWED_MINT_OPTION_KEYS = Object.freeze([
+  'store',
+  'recoveryStore',
+  'deploymentNamespace',
+  'kueJobId',
+  'ownerId',
+  'now'
+]);
+
 const ALLOWED_DOCUMENT_FIELD_SET = new Set(ALLOWED_JOURNAL_DOCUMENT_FIELDS);
 
 // In-process registry of authentic local permits minted solely by confirmed inserts.
@@ -895,6 +904,145 @@ async function readLegacyReplayTombstone (options) {
 }
 
 /**
+ * Mints a local permit only after a committed recovery claim exists.
+ *
+ * This is the Stage 2/Stage 3 bridge candidate: it requires BOTH a confirmable journal tombstone
+ * owned by this caller and an `armed` recovery record with `permitMintedAt: null`. The recovery
+ * CAS sets `permitMintedAt` with majority+j, so a permit can be minted at most once. The permit is
+ * added to the in-process registry only after the CAS succeeds; no permit is returned on read,
+ * CAS, or write uncertainty.
+ *
+ * @param  {Object} options
+ * @param  {Object} [options.store]                Journal model / compatible store
+ * @param  {Object} options.recoveryStore          Recovery model / compatible store
+ * @param  {string} options.deploymentNamespace
+ * @param  {string|number} options.kueJobId
+ * @param  {string} options.ownerId
+ * @param  {Date} [options.now]
+ * @return {Promise<Object>}                       Frozen permit decision
+ */
+async function mintLegacyReplayPermitForCommittedClaim (options) {
+  assertPlainOptionsObject(options, ALLOWED_MINT_OPTION_KEYS);
+
+  const safeNamespace = normalizeDeploymentNamespace(options.deploymentNamespace);
+  const safeJobId = normalizeKueJobId(options.kueJobId);
+  const safeOwnerId = normalizeOwnerId(options.ownerId);
+  const resolvedNow = normalizeTimestamp(options.now);
+
+  const resolvedStore = getJournalStore(options.store);
+  if (!resolvedStore || typeof resolvedStore.findOne !== 'function') {
+    throw new LegacyReplayJournalError(
+      'Legacy replay journal store with findOne() is required',
+      {
+        code: 'JOURNAL_STORE_UNAVAILABLE',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+  const recoveryStore = options.recoveryStore;
+  if (!recoveryStore || typeof recoveryStore.findOneAndUpdate !== 'function') {
+    throw new LegacyReplayJournalError(
+      'Recovery store with findOneAndUpdate() is required to mint a recovery permit',
+      {
+        code: 'RECOVERY_STORE_UNAVAILABLE',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+
+  const tombstoneResult = await readLegacyReplayTombstone({
+    store: resolvedStore,
+    deploymentNamespace: safeNamespace,
+    kueJobId: safeJobId
+  });
+  if (!tombstoneResult.exists) {
+    return Object.freeze({
+      granted: false,
+      outcome: JOURNAL_OUTCOMES.DENIED_DUPLICATE,
+      reason: 'missing_journal_tombstone',
+      ambiguous: false,
+      retrySafe: false,
+      permit: null
+    });
+  }
+  if (tombstoneResult.tombstone.ownerId !== safeOwnerId) {
+    return Object.freeze({
+      granted: false,
+      outcome: JOURNAL_OUTCOMES.DENIED_DUPLICATE,
+      reason: 'journal_owner_mismatch',
+      ambiguous: false,
+      retrySafe: false,
+      permit: null
+    });
+  }
+
+  let mintedRecovery;
+  try {
+    mintedRecovery = await recoveryStore.findOneAndUpdate(
+      {
+        deploymentNamespace: safeNamespace,
+        kueJobId: safeJobId,
+        ownerExecutionToken: safeOwnerId,
+        status: 'armed',
+        permitMintedAt: null
+      },
+      { $set: { permitMintedAt: new Date(resolvedNow.getTime()) } },
+      {
+        new: true,
+        runValidators: true,
+        writeConcern: {
+          w: JOURNAL_WRITE_CONCERN.w,
+          j: JOURNAL_WRITE_CONCERN.j
+        }
+      }
+    );
+  } catch (err) {
+    return Object.freeze({
+      granted: false,
+      outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN,
+      reason: 'permit_mint_write_unknown',
+      ambiguous: true,
+      retrySafe: false,
+      permit: null,
+      errorCode: classifyWriteFailure(err)
+    });
+  }
+
+  if (!mintedRecovery) {
+    return Object.freeze({
+      granted: false,
+      outcome: JOURNAL_OUTCOMES.DENIED_DUPLICATE,
+      reason: 'recovery_not_armed_or_already_minted',
+      ambiguous: false,
+      retrySafe: false,
+      permit: null
+    });
+  }
+
+  const permit = Object.freeze({
+    permitId: crypto.randomUUID(),
+    deploymentNamespace: safeNamespace,
+    kueJobId: safeJobId,
+    ownerId: safeOwnerId,
+    acquiredAt: new Date(resolvedNow.getTime()),
+    localOnly: true
+  });
+  mintedLocalPermits.add(permit);
+
+  return Object.freeze({
+    granted: true,
+    outcome: JOURNAL_OUTCOMES.GRANTED,
+    reason: 'committed_recovery_claim',
+    ambiguous: false,
+    retrySafe: false,
+    permit,
+    tombstone: tombstoneResult.tombstone
+  });
+}
+
+/**
  * Verifies that `permit` is a genuine caller-owned local permit minted in this process by a
  * confirmed insert for the exact `(deploymentNamespace, kueJobId, ownerId)`.
  *
@@ -1267,6 +1415,7 @@ module.exports = {
   PRE_SEND_RETRY_COUNTER_LUA_SCRIPT,
   ALLOWED_ACQUIRE_OPTION_KEYS,
   ALLOWED_READ_OPTION_KEYS,
+  ALLOWED_MINT_OPTION_KEYS,
   LegacyReplayJournalError,
   configureRuntime,
   resetRuntime,
@@ -1283,6 +1432,7 @@ module.exports = {
   getJournalStore,
   verifyLegacyReplayJournalUniqueIndex,
   acquireLegacyReplayPermit,
+  mintLegacyReplayPermitForCommittedClaim,
   readLegacyReplayTombstone,
   isAuthenticLocalPermit,
   resolvePreSendAttemptKey,

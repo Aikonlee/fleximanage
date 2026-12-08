@@ -57,6 +57,7 @@ const ALLOWED_RECOVERY_DOCUMENT_FIELDS = Object.freeze([
   'status',
   'disposition',
   'cleanupProgress',
+  'permitMintedAt',
   'version',
   'schemaVersion',
   'createdAt',
@@ -151,6 +152,10 @@ const legacyReplayRecoverySchema = new Schema({
     enum: LEGACY_REPLAY_RECOVERY_CLEANUP_PROGRESS,
     default: 'not_started',
     required: true
+  },
+  permitMintedAt: {
+    type: Date,
+    default: null
   },
   version: {
     type: Number,

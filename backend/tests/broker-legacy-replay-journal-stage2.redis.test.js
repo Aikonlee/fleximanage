@@ -27,14 +27,18 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
   const prefix = `stage2_presend_${runId}`;
   const sentinelKey = `stage2_presend_unrelated_sentinel_${runId}`;
   const sentinelValue = `preserve_${randomUUID()}`;
+  const collisionValue = `foreign_${randomUUID()}`;
+  const runPrefixForeignKey = `${prefix}:job:foreign-sentinel`;
+  const runPrefixForeignValue = `foreign_${randomUUID()}`;
   const deploymentNamespace = 'testing:stage2-presend';
   let redis;
   let kue;
   let inspector;
   let queue;
   let legacyReplayJournal;
-  let sentinelCreated = false;
-  const createdJobs = new Set();
+  let collisionClaimResult;
+  let runPrefixForeignCreated = false;
+  const attemptedJobs = new Map();
 
   const setIfAbsent = (key, value) => new Promise((resolve, reject) => {
     inspector.set(key, value, 'NX', (err, result) => (
@@ -42,27 +46,48 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
     ));
   });
 
-  const deleteIfValueMatches = (key, value) => new Promise((resolve, reject) => {
-    inspector.eval(
-      'if redis.call("GET", KEYS[1]) == ARGV[1] then\n' +
-        '  return redis.call("DEL", KEYS[1])\n' +
-        'else\n' +
-        '  return 0\n' +
-        'end',
-      1,
-      key,
-      value,
-      (err, result) => (err ? reject(err) : resolve(result))
-    );
-  });
-
   const removeJob = (job) => new Promise((resolve, reject) => {
     job.remove((err) => {
       if (err) return reject(err);
-      createdJobs.delete(job);
+      attemptedJobs.delete(job);
       return resolve();
     });
   });
+
+  const captureJobIdentity = (record) => {
+    if (record.job.id === undefined || record.job.id === null) return;
+    record.jobId = String(record.job.id);
+    record.jobKey = `${prefix}:job:${record.jobId}`;
+    record.ownedKeys = [record.jobKey];
+  };
+
+  const cleanupAttemptedJob = async (record) => {
+    captureJobIdentity(record);
+    if (!record.jobKey) {
+      attemptedJobs.delete(record.job);
+      return;
+    }
+
+    const rawData = await hget(record.jobKey, 'data');
+    if (rawData === null) {
+      if (await exists(record.jobKey)) {
+        throw new Error(`Cannot prove ownership of attempted Kue job key: ${record.jobKey}`);
+      }
+      attemptedJobs.delete(record.job);
+      return;
+    }
+
+    let data;
+    try {
+      data = JSON.parse(rawData);
+    } catch {
+      throw new Error(`Cannot parse ownership data for attempted Kue job key: ${record.jobKey}`);
+    }
+    if (data?.metadata?.cleanupOwner !== runId) {
+      throw new Error(`Cannot prove ownership of attempted Kue job key: ${record.jobKey}`);
+    }
+    await removeJob(record.job);
+  };
 
   beforeAll(async () => {
     redis = require('redis');
@@ -75,11 +100,11 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       inspector.once('error', reject);
     });
     inspector.getKey = (suffix) => `${prefix}:${suffix}`;
-    const sentinelSet = await setIfAbsent(sentinelKey, sentinelValue);
-    if (sentinelSet !== 'OK') {
-      throw new Error(`Could not claim isolated Redis sentinel key: ${sentinelKey}`);
+    const foreignCollisionSet = await setIfAbsent(sentinelKey, collisionValue);
+    if (foreignCollisionSet !== 'OK') {
+      throw new Error(`Could not prepopulate isolated Redis collision sentinel: ${sentinelKey}`);
     }
-    sentinelCreated = true;
+    collisionClaimResult = await setIfAbsent(sentinelKey, sentinelValue);
     queue = kue.createQueue({ prefix, redis: testRedisUrl });
   });
 
@@ -89,9 +114,10 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
     }
     const cleanupErrors = [];
     if (queue) {
-      const removals = await Promise.all([...createdJobs].map(async (job) => {
+      const cleanupRecords = [...attemptedJobs.values()];
+      const removals = await Promise.all(cleanupRecords.map(async (record) => {
         try {
-          await removeJob(job);
+          await cleanupAttemptedJob(record);
           return null;
         } catch (err) {
           return err;
@@ -105,19 +131,34 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       } catch (err) {
         cleanupErrors.push(err);
       }
+      for (const record of cleanupRecords) {
+        for (const key of record.ownedKeys) {
+          try {
+            if (await exists(key)) {
+              cleanupErrors.push(new Error(`Owned Kue job key remains after cleanup: ${key}`));
+            }
+          } catch (err) {
+            cleanupErrors.push(err);
+          }
+        }
+      }
     }
     if (inspector) {
       try {
-        if (sentinelCreated) {
-          const sentinel = await new Promise((resolve, reject) => {
-            inspector.get(sentinelKey, (err, value) => (err ? reject(err) : resolve(value)));
+        const collisionSentinel = await new Promise((resolve, reject) => {
+          inspector.get(sentinelKey, (err, value) => (err ? reject(err) : resolve(value)));
+        });
+        if (collisionSentinel !== collisionValue) {
+          throw new Error(`Foreign Redis collision sentinel changed: ${sentinelKey}`);
+        }
+        if (runPrefixForeignCreated) {
+          const runPrefixSentinel = await new Promise((resolve, reject) => {
+            inspector.get(runPrefixForeignKey, (err, value) => (
+              err ? reject(err) : resolve(value)
+            ));
           });
-          if (sentinel !== sentinelValue) {
-            throw new Error(`Isolated Redis sentinel ownership changed: ${sentinelKey}`);
-          }
-          const sentinelDeleted = await deleteIfValueMatches(sentinelKey, sentinelValue);
-          if (sentinelDeleted !== 1) {
-            throw new Error(`Could not safely remove isolated Redis sentinel: ${sentinelKey}`);
+          if (runPrefixSentinel !== runPrefixForeignValue) {
+            throw new Error(`Foreign Redis run-prefix sentinel changed: ${runPrefixForeignKey}`);
           }
         }
       } catch (err) {
@@ -149,6 +190,10 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
     inspector.hset(key, field, value, (err, res) => (err ? reject(err) : resolve(res)));
   });
 
+  const hdel = (key, field) => new Promise((resolve, reject) => {
+    inspector.hdel(key, field, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+
   const exists = (key) => new Promise((resolve, reject) => {
     inspector.exists(key, (err, value) => (err ? reject(err) : resolve(value)));
   });
@@ -168,7 +213,10 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
     client.quit(() => resolve());
   });
 
-  const createCanaryKueJob = (deviceId = 'dev-stage2-redis-1') => new Promise((resolve, reject) => {
+  const createCanaryKueJob = (
+    deviceId = 'dev-stage2-redis-1',
+    { failAfterPartialSave = false, onAttempt } = {}
+  ) => new Promise((resolve, reject) => {
     const org = '507f1f77bcf86cd799439011';
     const job = queue
       .create(deviceId, {
@@ -185,24 +233,63 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
           method: 'tunnelEndpointReprovision',
           data: { tunnelId: '507f1f77bcf86cd799439022', org, machineId: deviceId }
         },
-        metadata: { target: deviceId, org, username: 'admin' }
+        metadata: { target: deviceId, org, username: 'admin', cleanupOwner: runId }
       })
       .attempts(1);
-    job.save((err) => {
+    const record = { job, jobId: null, jobKey: null, ownedKeys: [] };
+    attemptedJobs.set(job, record);
+    captureJobIdentity(record);
+    if (onAttempt) onAttempt(record);
+    job.save(async (err) => {
+      captureJobIdentity(record);
       if (err) return reject(err);
-      createdJobs.add(job);
+      if (failAfterPartialSave) {
+        try {
+          const removed = await hdel(record.jobKey, 'priority');
+          if (removed !== 1) {
+            throw new Error(`Could not inject partial Kue save failure for ${record.jobKey}`);
+          }
+          return reject(new Error('Injected Kue save failure after partial persistence'));
+        } catch (saveError) {
+          return reject(saveError);
+        }
+      }
       return resolve(job);
     });
   });
 
-  test('does not overwrite a pre-existing sentinel key', async () => {
-    const claimResult = await setIfAbsent(sentinelKey, 'other-run');
-    expect(claimResult).toBeNull();
-    const sentinel = await new Promise((resolve, reject) => {
+  test('does not claim or clean up a pre-existing collision sentinel', async () => {
+    expect(collisionClaimResult).toBeNull();
+    const collisionSentinel = await new Promise((resolve, reject) => {
       inspector.get(sentinelKey, (err, value) => (err ? reject(err) : resolve(value)));
     });
-    expect(sentinel).toBe(sentinelValue);
+    expect(collisionSentinel).toBe(collisionValue);
   });
+
+  test(
+    'cleans an attempted partial Kue save without deleting foreign run-prefix keys',
+    async () => {
+      const foreignSet = await setIfAbsent(runPrefixForeignKey, runPrefixForeignValue);
+      expect(foreignSet).toBe('OK');
+      runPrefixForeignCreated = true;
+
+      let failedRecord;
+      await expect(createCanaryKueJob('dev-stage2-redis-partial-save', {
+        failAfterPartialSave: true,
+        onAttempt: (record) => { failedRecord = record; }
+      })).rejects.toThrow('Injected Kue save failure after partial persistence');
+
+      expect(failedRecord.jobId).toBeTruthy();
+      expect(failedRecord.ownedKeys).toEqual([`${prefix}:job:${failedRecord.jobId}`]);
+      expect(await hget(failedRecord.jobKey, 'data')).toContain(runId);
+      expect(await hget(failedRecord.jobKey, 'priority')).toBeNull();
+
+      const foreignValue = await new Promise((resolve, reject) => {
+        inspector.get(runPrefixForeignKey, (err, value) => (err ? reject(err) : resolve(value)));
+      });
+      expect(foreignValue).toBe(runPrefixForeignValue);
+    }
+  );
 
   test(
     'enforces max 3 pre-send retries across real Kue Job.get reloads without rewriting job.data',

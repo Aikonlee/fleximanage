@@ -28,31 +28,38 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
   const sentinelKey = `stage2_presend_unrelated_sentinel_${runId}`;
   const sentinelValue = `preserve_${randomUUID()}`;
   const collisionValue = `foreign_${randomUUID()}`;
+  const foreignLogKey = `${prefix}:job:foreign-log-sentinel:log`;
+  const foreignLogValue = `foreign_${randomUUID()}`;
   const runPrefixForeignKey = `${prefix}:job:foreign-sentinel`;
   const runPrefixForeignValue = `foreign_${randomUUID()}`;
   const deploymentNamespace = 'testing:stage2-presend';
   let redis;
   let kue;
   let inspector;
+  let fixtureClient;
   let queue;
   let legacyReplayJournal;
   let collisionClaimResult;
+  let foreignLogCreated = false;
   let runPrefixForeignCreated = false;
   const attemptedJobs = new Map();
 
-  const setIfAbsent = (key, value) => new Promise((resolve, reject) => {
-    inspector.set(key, value, 'NX', (err, result) => (
+  const setIfAbsent = (client, key, value) => new Promise((resolve, reject) => {
+    client.set(key, value, 'NX', (err, result) => (
       err ? reject(err) : resolve(result)
     ));
   });
 
-  const removeJob = (job) => new Promise((resolve, reject) => {
-    job.remove((err) => {
-      if (err) return reject(err);
-      attemptedJobs.delete(job);
-      return resolve();
+  const removeJob = async (job) => {
+    const logKey = `${prefix}:job:${job.id}:log`;
+    if (await exists(logKey)) {
+      throw new Error(`Refusing to remove Kue job with an existing log key: ${logKey}`);
+    }
+    await new Promise((resolve, reject) => {
+      job.remove((err) => (err ? reject(err) : resolve()));
     });
-  });
+    attemptedJobs.delete(job);
+  };
 
   const captureJobIdentity = (record) => {
     if (record.job.id === undefined || record.job.id === null) return;
@@ -100,11 +107,20 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       inspector.once('error', reject);
     });
     inspector.getKey = (suffix) => `${prefix}:${suffix}`;
-    const foreignCollisionSet = await setIfAbsent(sentinelKey, collisionValue);
+    fixtureClient = redis.createClient({ url: testRedisUrl });
+    await new Promise((resolve, reject) => {
+      fixtureClient.once('ready', resolve);
+      fixtureClient.once('error', reject);
+    });
+    const foreignCollisionSet = await setIfAbsent(fixtureClient, sentinelKey, collisionValue);
     if (foreignCollisionSet !== 'OK') {
       throw new Error(`Could not prepopulate isolated Redis collision sentinel: ${sentinelKey}`);
     }
-    collisionClaimResult = await setIfAbsent(sentinelKey, sentinelValue);
+    await new Promise((resolve, reject) => {
+      fixtureClient.quit((err) => (err ? reject(err) : resolve()));
+    });
+    fixtureClient = null;
+    collisionClaimResult = await setIfAbsent(inspector, sentinelKey, sentinelValue);
     queue = kue.createQueue({ prefix, redis: testRedisUrl });
   });
 
@@ -143,6 +159,15 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
         }
       }
     }
+    if (fixtureClient) {
+      try {
+        await new Promise((resolve, reject) => {
+          fixtureClient.quit((err) => (err ? reject(err) : resolve()));
+        });
+      } catch (err) {
+        cleanupErrors.push(err);
+      }
+    }
     if (inspector) {
       try {
         const collisionSentinel = await new Promise((resolve, reject) => {
@@ -150,6 +175,16 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
         });
         if (collisionSentinel !== collisionValue) {
           throw new Error(`Foreign Redis collision sentinel changed: ${sentinelKey}`);
+        }
+        if (foreignLogCreated) {
+          const foreignLog = await new Promise((resolve, reject) => {
+            inspector.get(foreignLogKey, (err, value) => (
+              err ? reject(err) : resolve(value)
+            ));
+          });
+          if (foreignLog !== foreignLogValue) {
+            throw new Error(`Foreign Kue log key changed: ${foreignLogKey}`);
+          }
         }
         if (runPrefixForeignCreated) {
           const runPrefixSentinel = await new Promise((resolve, reject) => {
@@ -266,10 +301,26 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
     expect(collisionSentinel).toBe(collisionValue);
   });
 
+  test('refuses to remove a Kue job when its foreign log key already exists', async () => {
+    const foreignSet = await setIfAbsent(inspector, foreignLogKey, foreignLogValue);
+    expect(foreignSet).toBe('OK');
+    foreignLogCreated = true;
+    const remove = jest.fn((callback) => callback());
+
+    await expect(removeJob({ id: 'foreign-log-sentinel', remove })).rejects.toThrow(
+      `Refusing to remove Kue job with an existing log key: ${foreignLogKey}`
+    );
+    expect(remove).not.toHaveBeenCalled();
+    const foreignLog = await new Promise((resolve, reject) => {
+      inspector.get(foreignLogKey, (err, value) => (err ? reject(err) : resolve(value)));
+    });
+    expect(foreignLog).toBe(foreignLogValue);
+  });
+
   test(
     'cleans an attempted partial Kue save without deleting foreign run-prefix keys',
     async () => {
-      const foreignSet = await setIfAbsent(runPrefixForeignKey, runPrefixForeignValue);
+      const foreignSet = await setIfAbsent(inspector, runPrefixForeignKey, runPrefixForeignValue);
       expect(foreignSet).toBe('OK');
       runPrefixForeignCreated = true;
 

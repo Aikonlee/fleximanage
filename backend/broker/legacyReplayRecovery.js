@@ -496,6 +496,39 @@ async function armLegacyReplayRecovery ({
   });
 }
 
+async function readLegacyReplayRecovery ({ recoveryStore = null, identity } = {}) {
+  const normalized = normalizeIdentity(identity);
+  const store = recoveryStore || getLegacyReplayRecoveryModel();
+  if (!store || typeof store.findOne !== 'function') {
+    throw new LegacyReplayRecoveryError('Recovery store is unavailable', {
+      code: 'RECOVERY_STORE_UNAVAILABLE'
+    });
+  }
+  const document = await store.findOne(identityQuery(normalized))
+    .select('status version disposition cleanupProgress schemaVersion updatedAt')
+    .lean();
+  if (!document) {
+    return Object.freeze({
+      found: false,
+      status: null,
+      version: null,
+      disposition: null,
+      cleanupProgress: null,
+      sendAllowed: false,
+      integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+    });
+  }
+  return Object.freeze({
+    found: true,
+    status: document.status,
+    version: document.version,
+    disposition: document.disposition,
+    cleanupProgress: document.cleanupProgress,
+    sendAllowed: false,
+    integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+  });
+}
+
 async function retireLegacyReplayRecovery ({
   recoveryStore = null,
   identity,
@@ -566,6 +599,7 @@ module.exports = {
   IDENTITY_FIELDS,
   LegacyReplayRecoveryError,
   ensureLegacyReplayRecoveryIndex,
+  readLegacyReplayRecovery,
   reserveLegacyReplayRecovery,
   armLegacyReplayRecovery,
   retireLegacyReplayRecovery,

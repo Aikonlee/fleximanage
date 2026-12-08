@@ -19,6 +19,7 @@ let Recovery;
 let Journal;
 let armLegacyReplayRecovery;
 let ensureLegacyReplayRecoveryIndex;
+let readLegacyReplayRecovery;
 let reserveLegacyReplayRecovery;
 let retireLegacyReplayRecovery;
 
@@ -34,6 +35,7 @@ if (testUrl) {
   ({
     armLegacyReplayRecovery,
     ensureLegacyReplayRecoveryIndex,
+    readLegacyReplayRecovery,
     reserveLegacyReplayRecovery,
     retireLegacyReplayRecovery
   } = require('../broker/legacyReplayRecovery'));
@@ -131,6 +133,37 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
         kueJobId: identity.kueJobId
       }).lean()).toMatchObject({ status: 'armed', version: 1 });
     });
+
+  test('reads the persisted recovery projection without a send permission', async () => {
+    const identity = makeIdentity(92003);
+    await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+
+    const beforeArm = await readLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    expect(beforeArm).toMatchObject({
+      found: true,
+      status: 'reserved',
+      version: 0,
+      sendAllowed: false,
+      integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+    });
+
+    await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+
+    const afterArm = await readLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    expect(afterArm).toMatchObject({
+      found: true,
+      status: 'armed',
+      version: 1,
+      sendAllowed: false,
+      integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+    });
+  });
 
   test('serializes concurrent retirement and claim without a partial tombstone', async () => {
     const identity = makeIdentity(92002);

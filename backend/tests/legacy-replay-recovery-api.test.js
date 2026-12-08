@@ -19,6 +19,7 @@ const {
 const {
   armLegacyReplayRecovery,
   ensureLegacyReplayRecoveryIndex,
+  readLegacyReplayRecovery,
   reserveLegacyReplayRecovery,
   retireLegacyReplayRecovery
 } = require('../broker/legacyReplayRecovery');
@@ -326,6 +327,55 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
         wired: false
       });
     }
+  });
+
+  test('reads only the recovery projection and never authorizes a send', async () => {
+    const query = {
+      select: jest.fn(() => query),
+      lean: jest.fn(async () => ({
+        status: 'reserved',
+        version: 0,
+        disposition: 'unresolved',
+        cleanupProgress: 'not_started',
+        schemaVersion: 1,
+        updatedAt: new Date(0)
+      }))
+    };
+    const findOne = jest.fn(() => query);
+
+    const result = await readLegacyReplayRecovery({ recoveryStore: { findOne }, identity });
+
+    expect(findOne).toHaveBeenCalledWith(identity);
+    expect(query.select).toHaveBeenCalledWith(
+      'status version disposition cleanupProgress schemaVersion updatedAt'
+    );
+    expect(result).toEqual({
+      found: true,
+      status: 'reserved',
+      version: 0,
+      disposition: 'unresolved',
+      cleanupProgress: 'not_started',
+      sendAllowed: false,
+      integrationGate: 'STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED'
+    });
+  });
+
+  test('returns an explicit not-found projection without a send permission', async () => {
+    const query = {
+      select: jest.fn(() => query),
+      lean: jest.fn(async () => null)
+    };
+    const findOne = jest.fn(() => query);
+
+    const result = await readLegacyReplayRecovery({ recoveryStore: { findOne }, identity });
+
+    expect(result.found).toBe(false);
+    expect(result.status).toBeNull();
+    expect(result.version).toBeNull();
+    expect(result.disposition).toBeNull();
+    expect(result.cleanupProgress).toBeNull();
+    expect(result.sendAllowed).toBe(false);
+    expect(result.integrationGate).toBe('STAGE2_RECOVERY_PERMIT_INTEGRATION_REQUIRED');
   });
 
   test('ensures the recovery unique index with explicit majority+j and verifies it', async () => {

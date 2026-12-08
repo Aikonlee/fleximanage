@@ -35,6 +35,22 @@ const DEFAULT_QUEUE_DRAIN_TIMEOUT_MS = 10000;
 let brokerDraining = false;
 const activeBrokerJobs = new Set();
 
+/**
+ * Returns true ONLY when Connections.js:1611-1616 rejected before socket.send
+ * (!isSocketAlive(info?.socket) && jobid !== '') on the first task (no prior task sent).
+ * Any other error after sendAttempted=true (including Send Timeout, non-OK device ACK,
+ * validation failure, or any task-2+ error) may have crossed the socket boundary.
+ */
+const isProvenPreSocketFailure = (err, { sendAttempted, sentTaskCount }) => {
+  const errMsg = err && typeof err.message === 'string' ? err.message : '';
+  return (
+    sendAttempted === true &&
+    sentTaskCount === 0 &&
+    errMsg === 'Socket Connection Error' &&
+    !(err && err.type === 'timeout')
+  );
+};
+
 exports.markAcceptingJobs = () => {
   brokerDraining = false;
 };
@@ -231,6 +247,25 @@ const executeDeviceJob = async (job) => {
     });
   }
 
+  if (
+    job &&
+    job.data &&
+    job.data.metadata &&
+    (job.data.metadata.requiresSyncBarrier === true || job.data.metadata.ambiguous === true)
+  ) {
+    const replayErr = new Error(
+      `Refusing to replay ambiguous job ${job.id} without sync barrier`
+    );
+    replayErr.ambiguous = true;
+    replayErr.requiresSyncBarrier = true;
+    replayErr.retrySafe = false;
+    replayErr.replayBlocked = true;
+    if (typeof job.attempts === 'function') job.attempts(1);
+    if (typeof job.error === 'function') job.error(replayErr.message);
+    if (typeof job.failed === 'function') job.failed();
+    throw replayErr;
+  }
+
   const isScopedLegacy = cutoverGuard.isScopedLegacyReprovisionJob(job);
   let preDispatchEpoch = null;
   if (isScopedLegacy) {
@@ -275,6 +310,7 @@ const executeDeviceJob = async (job) => {
   const tasksLength = tasks.length;
   let curTask = 0;
   let sentTaskCount = 0;
+  let sendAttempted = false;
   // Build operations from tasks
   const operations = [];
   const mId = job.data.metadata.target;
@@ -292,10 +328,11 @@ const executeDeviceJob = async (job) => {
       return null;
     } catch (healthErr) {
       healthErr.healthGateBlocked = true;
+      healthErr.sendAttempted = sendAttempted;
       healthErr.sentTaskCount = sentTaskCount;
       healthErr.totalTaskCount = tasksLength;
       healthErr.taskIndex = taskIndex;
-      if (sentTaskCount > 0) {
+      if (sentTaskCount > 0 || sendAttempted) {
         healthErr.ambiguous = true;
         healthErr.requiresSyncBarrier = true;
         healthErr.retrySafe = false;
@@ -308,6 +345,39 @@ const executeDeviceJob = async (job) => {
         healthErr.retrySafe = true;
       }
       return healthErr;
+    }
+  };
+
+  const dispatchTask = (task, taskIndex, inp, done) => {
+    sendAttempted = true;
+    const handleSendError = (err) => {
+      const sendErr = err instanceof Error ? err : new Error(String(err));
+      sendErr.sendAttempted = true;
+      sendErr.sentTaskCount = sentTaskCount;
+      sendErr.totalTaskCount = tasksLength;
+      sendErr.taskIndex = taskIndex;
+      if (isProvenPreSocketFailure(sendErr, { sendAttempted, sentTaskCount })) {
+        sendErr.ambiguous = false;
+        sendErr.requiresSyncBarrier = false;
+        sendErr.retrySafe = true;
+      } else {
+        sendErr.ambiguous = true;
+        sendErr.requiresSyncBarrier = true;
+        sendErr.retrySafe = false;
+      }
+      return done(sendErr, false);
+    };
+    try {
+      const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
+      step(inp, (err, res) => {
+        if (!err) {
+          sentTaskCount += 1;
+          return done(null, res);
+        }
+        return handleSendError(err);
+      });
+    } catch (syncErr) {
+      return handleSendError(syncErr);
     }
   };
 
@@ -334,15 +404,28 @@ const executeDeviceJob = async (job) => {
               if (preSendHealthErr) {
                 return done(preSendHealthErr, false);
               }
-              const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
-              step(inp, (err, res) => {
-                if (!err) sentTaskCount += 1;
-                done(err, res);
-              });
+              dispatchTask(task, taskIndex, inp, done);
             })
             .catch((cutoverErr) => {
               cutoverErr.cutoverBlocked = true;
+              cutoverErr.sendAttempted = sendAttempted;
               cutoverErr.sentTaskCount = sentTaskCount;
+              cutoverErr.totalTaskCount = tasksLength;
+              cutoverErr.taskIndex = taskIndex;
+              if (sentTaskCount > 0 || sendAttempted) {
+                cutoverErr.ambiguous = true;
+                cutoverErr.requiresSyncBarrier = true;
+                cutoverErr.retrySafe = false;
+                if (!/ambiguous|sync barrier/i.test(cutoverErr.message || '')) {
+                  cutoverErr.message =
+                    `${cutoverErr.message} (ambiguous partial dispatch after ` +
+                    `${sentTaskCount}/${tasksLength} tasks; sync barrier required)`;
+                }
+              } else {
+                cutoverErr.ambiguous = false;
+                cutoverErr.requiresSyncBarrier = false;
+                cutoverErr.retrySafe = false;
+              }
               done(cutoverErr, false);
             });
         });
@@ -352,11 +435,7 @@ const executeDeviceJob = async (job) => {
           if (preSendHealthErr) {
             return done(preSendHealthErr, false);
           }
-          const step = devUtils.sendMsg(org, mId, task, job, taskIndex, tasksLength);
-          step(inp, (err, res) => {
-            if (!err) sentTaskCount += 1;
-            done(err, res);
-          });
+          dispatchTask(task, taskIndex, inp, done);
         });
       }
     });
@@ -367,7 +446,11 @@ const executeDeviceJob = async (job) => {
     async.waterfall(operations, async (error, results) => {
       if (error) {
         logger.error('Job error', { params: { job: job, err: error.message }, job: job });
-        if (error.healthGateBlocked === true && error.sentTaskCount === 0) {
+        if (
+          error.healthGateBlocked === true &&
+          error.sentTaskCount === 0 &&
+          error.sendAttempted !== true
+        ) {
           // Pre-send non-delivery before any task crossed the socket boundary:
           // keep retry-safe without marking device out-of-sync or failing the job permanently.
           return reject(error);
@@ -377,25 +460,66 @@ const executeDeviceJob = async (job) => {
         // since this code runs before the number of attempts is decreased.
         const { remaining } = job.toJSON().attempts;
         const sendAttempts = job.data.metadata.sendAttempts ?? 0;
-        if (error.healthGateBlocked === true && error.sentTaskCount > 0) {
+        const resolvedSentCount = typeof error.sentTaskCount === 'number'
+          ? error.sentTaskCount
+          : sentTaskCount;
+        const resolvedSendAttempted = Boolean(
+          error.sendAttempted || sendAttempted || resolvedSentCount > 0
+        );
+        const provenPreSocket = isProvenPreSocketFailure(error, {
+          sendAttempted: resolvedSendAttempted,
+          sentTaskCount: resolvedSentCount
+        });
+        const isAmbiguous =
+          error.ambiguous === true ||
+          error.requiresSyncBarrier === true ||
+          (error.healthGateBlocked === true && resolvedSentCount > 0) ||
+          (error.cutoverBlocked === true && resolvedSentCount > 0) ||
+          (resolvedSendAttempted && !provenPreSocket);
+
+        if (isAmbiguous) {
+          const resolvedTotalCount = typeof error.totalTaskCount === 'number'
+            ? error.totalTaskCount
+            : tasksLength;
+          const resolvedTaskIndex = typeof error.taskIndex === 'number'
+            ? error.taskIndex
+            : Math.min(resolvedSentCount + 1, resolvedTotalCount || 1);
+          error.ambiguous = true;
+          error.requiresSyncBarrier = true;
+          error.retrySafe = false;
+          error.sendAttempted = resolvedSendAttempted;
+          error.sentTaskCount = resolvedSentCount;
+          error.totalTaskCount = resolvedTotalCount;
+          const ambiguityDetail = resolvedSentCount > 0
+            ? `ambiguous partial dispatch after ${resolvedSentCount}/${resolvedTotalCount} tasks`
+            : `post-send or unknown ACK outcome on task ${resolvedTaskIndex}/${resolvedTotalCount}`;
+          const callbackErrorMessage = /ambiguous|sync barrier/i.test(error.message || '')
+            ? error.message
+            : `${error.message} (${ambiguityDetail}; sync barrier required)`;
           try {
             const resp = job && job.data && job.data.response ? job.data.response : {};
             await dispatcher.error(job.id, {
               ...resp,
               data: {
                 ...(resp.data && typeof resp.data === 'object' ? resp.data : {}),
-                error: error.message,
+                error: callbackErrorMessage,
                 ambiguous: true,
                 requiresSyncBarrier: true,
-                sentTaskCount: error.sentTaskCount,
-                totalTaskCount: error.totalTaskCount
+                sendAttempted: resolvedSendAttempted,
+                sentTaskCount: resolvedSentCount,
+                totalTaskCount: resolvedTotalCount
               }
             });
           } catch (cbErr) {
-            logger.error('Dispatcher error callback failed after mid-job health gate rejection', {
+            logger.error('Dispatcher error callback failed after ambiguous dispatch failure', {
               params: { jobId: job.id, err: cbErr.message }
             });
           }
+          if (job && job.data && job.data.metadata && typeof job.data.metadata === 'object') {
+            job.data.metadata.ambiguous = true;
+            job.data.metadata.requiresSyncBarrier = true;
+          }
+          if (typeof job.attempts === 'function') job.attempts(1);
           if (typeof job.error === 'function') job.error(error.message);
           if (typeof job.failed === 'function') job.failed();
         } else if (error.cutoverBlocked === true) {
@@ -409,11 +533,14 @@ const executeDeviceJob = async (job) => {
               }
             });
           } catch (cbErr) {
-            logger.error('Dispatcher error callback failed after mid-job cutover rejection', {
+            logger.error('Dispatcher error callback failed after pre-send cutover rejection', {
               params: { jobId: job.id, err: cbErr.message }
             });
           }
-        } else if (error.message === 'Socket Connection Error' && sendAttempts < 3) {
+          if (typeof job.attempts === 'function') job.attempts(1);
+          if (typeof job.error === 'function') job.error(error.message);
+          if (typeof job.failed === 'function') job.failed();
+        } else if (provenPreSocket && sendAttempts < 3) {
           // the device message is not sent, set the job state as pending
           // it will be processed on the next connection
           job.data.metadata.sendAttempts = sendAttempts + 1;
@@ -431,12 +558,12 @@ const executeDeviceJob = async (job) => {
             });
           }
         }
-        if (error.message === 'Send Timeout') {
+        if (!isAmbiguous && error.message === 'Send Timeout') {
           // If the device paused, reject doesn't mark the job as failed
           // In that case we make sure to explicitly mark it this way
           // If reject executed correctly, it overrides this failure
-          job.error(error.message);
-          job.failed();
+          if (typeof job.error === 'function') job.error(error.message);
+          if (typeof job.failed === 'function') job.failed();
         }
         try {
           const { socket, deviceObj } = connections.getDeviceInfo(mId) ?? {};
@@ -454,7 +581,10 @@ const executeDeviceJob = async (job) => {
           });
         }
         reject(
-          error.cutoverBlocked === true || error.healthGateBlocked === true
+          error.cutoverBlocked === true ||
+          error.healthGateBlocked === true ||
+          error.ambiguous === true ||
+          error.sendAttempted === true
             ? error
             : error.message
         );

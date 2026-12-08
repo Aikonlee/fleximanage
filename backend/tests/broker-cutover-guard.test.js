@@ -2,6 +2,7 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { TypedError, ErrorTypes } = require('../utils/errors');
 
 // Mutable runtime config stub so tests can simulate default-OFF, enabled, and flag reversal
 const mockConfigState = {
@@ -621,6 +622,11 @@ function makeLegacyJob ({
         made: maxAttempts - remainingAttempts,
         remaining: remainingAttempts
       }
+    }),
+    attempts: jest.fn((n) => {
+      maxAttempts = n;
+      remainingAttempts = Math.min(remainingAttempts, n);
+      return job;
     }),
     progress: jest.fn((cur, total) => progressCalls.push({ cur, total })),
     state: jest.fn((st) => stateCalls.push(st)),
@@ -3555,6 +3561,460 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         expect(markerStore._docs).toHaveLength(0);
         expect(workerStore._docs).toHaveLength(1);
         expect(workerStore._docs[0].workerId).toBe('worker-old-stopped');
+      }
+    );
+  });
+
+  describe('Copilot findings A & B: sendAttempted ambiguity & mid-job cutover barrier', () => {
+    test(
+      'Finding A: first-task Send Timeout marks ambiguous + requiresSyncBarrier, notifies ' +
+      'dispatcher.error immediately, prevents replay without sync, and keeps Send Timeout label',
+      async () => {
+        // Default flags OFF with explicitly initialized legacy baseline
+        expect(mockConfigState.brokerCutoverGuardEnabled).toBe(false);
+        expect(mockConfigState.brokerPreDispatchFenceEnabled).toBe(false);
+        expect(mockConfigState.brokerOutboxRelayEnabled).toBe(false);
+
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        // Connections.js:1586 rejects with TypedError(ErrorTypes.TIMEOUT, 'Send Timeout')
+        mockDeviceSendMessage.mockRejectedValueOnce(
+          new TypedError(ErrorTypes.TIMEOUT, 'Send Timeout')
+        );
+
+        const job = makeLegacyJob({
+          id: 'finding-a-timeout-1',
+          method: 'modify',
+          tasks: [
+            { entity: 'agent', message: 'step-1' },
+            { entity: 'agent', message: 'step-2' }
+          ],
+          remainingAttempts: 2,
+          maxAttempts: 3
+        });
+
+        await expect(processor(job)).rejects.toMatchObject({
+          message: 'Send Timeout',
+          type: 'timeout',
+          sendAttempted: true,
+          sentTaskCount: 0,
+          totalTaskCount: 2,
+          taskIndex: 1,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherError).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherError).toHaveBeenCalledWith(
+          'finding-a-timeout-1',
+          expect.objectContaining({
+            method: 'modify',
+            data: expect.objectContaining({
+              error: expect.stringMatching(/Send Timeout.*sync barrier/i),
+              ambiguous: true,
+              requiresSyncBarrier: true,
+              sendAttempted: true,
+              sentTaskCount: 0,
+              totalTaskCount: 2
+            })
+          })
+        );
+        expect(job.state).not.toHaveBeenCalledWith('inactive');
+        expect(job.save).not.toHaveBeenCalled();
+        expect(job.attempts).toHaveBeenCalledWith(1);
+        expect(job.error).toHaveBeenCalledWith('Send Timeout');
+        expect(job.failed).toHaveBeenCalled();
+        expect(job.data.metadata.ambiguous).toBe(true);
+        expect(job.data.metadata.requiresSyncBarrier).toBe(true);
+        expect(mockUpdateSyncStatusBasedOnJobResult).toHaveBeenCalledWith(
+          '507f1f77bcf86cd799439011',
+          expect.anything(),
+          'dev-a-machine',
+          false
+        );
+
+        // Replaying the ambiguous job without sync must fail closed with zero new socket sends
+        await expect(processor(job)).rejects.toMatchObject({
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          replayBlocked: true
+        });
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    test(
+      'Finding A: first-task generic ACK error (non-OK device reply and validation error) ' +
+      'marks ambiguous + requiresSyncBarrier even when retries remain',
+      async () => {
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        // 1) Non-OK ACK from device -> broker/utils.js:42 produces Error(JSON.stringify(message))
+        mockDeviceSendMessage.mockResolvedValueOnce({
+          ok: 0,
+          message: { reason: 'vpp partial apply error' }
+        });
+
+        const nonOkJob = makeLegacyJob({
+          id: 'finding-a-nonok-1',
+          method: 'modify',
+          tasks: [
+            { entity: 'agent', message: 'apply-step-1' },
+            { entity: 'agent', message: 'apply-step-2' }
+          ],
+          remainingAttempts: 2,
+          maxAttempts: 3
+        });
+
+        await expect(processor(nonOkJob)).rejects.toMatchObject({
+          sendAttempted: true,
+          sentTaskCount: 0,
+          totalTaskCount: 2,
+          taskIndex: 1,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherError).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherError).toHaveBeenCalledWith(
+          'finding-a-nonok-1',
+          expect.objectContaining({
+            method: 'modify',
+            data: expect.objectContaining({
+              error: expect.stringMatching(/vpp partial apply error.*sync barrier/i),
+              ambiguous: true,
+              requiresSyncBarrier: true,
+              sendAttempted: true,
+              sentTaskCount: 0,
+              totalTaskCount: 2
+            })
+          })
+        );
+        expect(nonOkJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(nonOkJob.attempts).toHaveBeenCalledWith(1);
+        expect(nonOkJob.failed).toHaveBeenCalled();
+        expect(mockUpdateSyncStatusBasedOnJobResult).toHaveBeenCalledTimes(1);
+
+        // Replay blocked without sync
+        await expect(processor(nonOkJob)).rejects.toMatchObject({
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          replayBlocked: true
+        });
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+        // 2) Connections.js:365 response validation failure after socket.send
+        mockDispatcherError.mockClear();
+        mockUpdateSyncStatusBasedOnJobResult.mockClear();
+        mockDeviceSendMessage.mockRejectedValueOnce(
+          new Error('message validation failed: bad schema')
+        );
+
+        const validationErrJob = makeLegacyJob({
+          id: 'finding-a-valerr-1',
+          method: 'modify',
+          tasks: [{ entity: 'agent', message: 'apply-step-1' }],
+          remainingAttempts: 3,
+          maxAttempts: 3
+        });
+
+        await expect(processor(validationErrJob)).rejects.toMatchObject({
+          message: 'message validation failed: bad schema',
+          sendAttempted: true,
+          sentTaskCount: 0,
+          totalTaskCount: 1,
+          taskIndex: 1,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+        expect(mockDispatcherError).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherError).toHaveBeenCalledWith(
+          'finding-a-valerr-1',
+          expect.objectContaining({
+            data: expect.objectContaining({
+              ambiguous: true,
+              requiresSyncBarrier: true,
+              sendAttempted: true,
+              sentTaskCount: 0,
+              totalTaskCount: 1
+            })
+          })
+        );
+        expect(validationErrJob.attempts).toHaveBeenCalledWith(1);
+        expect(validationErrJob.failed).toHaveBeenCalled();
+      }
+    );
+
+    test(
+      'Finding A: proven pre-socket Socket Connection Error on Task 1 preserves retry safety, ' +
+      'while Task-2 Socket Connection Error after Task 1 sent is marked ambiguous',
+      async () => {
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        // 1) Task 1 hits Connections.js:1616 Socket Connection Error before socket.send
+        mockDeviceSendMessage
+          .mockRejectedValueOnce(new Error('Socket Connection Error'))
+          .mockResolvedValueOnce({ ok: 1, message: 'step-1-ok', 'router-cfg-hash': 'h1' })
+          .mockResolvedValueOnce({ ok: 1, message: 'step-2-ok', 'router-cfg-hash': 'h2' });
+
+        const preSocketJob = makeLegacyJob({
+          id: 'finding-a-presocket-1',
+          method: 'modify',
+          tasks: [
+            { entity: 'agent', message: 'step-1' },
+            { entity: 'agent', message: 'step-2' }
+          ],
+          sendAttempts: 0,
+          remainingAttempts: 2,
+          maxAttempts: 3
+        });
+
+        const firstRes = await processor(preSocketJob);
+        expect(firstRes).toBe(false);
+        expect(preSocketJob.data.metadata.sendAttempts).toBe(1);
+        expect(preSocketJob.data.metadata.ambiguous).not.toBe(true);
+        expect(preSocketJob.data.metadata.requiresSyncBarrier).not.toBe(true);
+        expect(preSocketJob.state).toHaveBeenCalledWith('inactive');
+        expect(preSocketJob.save).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherError).not.toHaveBeenCalled();
+        expect(preSocketJob.failed).not.toHaveBeenCalled();
+        expect(mockUpdateSyncStatusBasedOnJobResult).not.toHaveBeenCalled();
+
+        // Retry on reconnect succeeds cleanly
+        const retryRes = await processor(preSocketJob);
+        expect(retryRes).toBe(true);
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(3);
+        expect(mockDispatcherComplete).toHaveBeenCalledTimes(1);
+
+        // 2) Proven pre-socket Socket Connection Error with exhausted sendAttempts (=== 3)
+        // fails without marking ambiguous / sync barrier
+        mockDispatcherError.mockClear();
+        mockDeviceSendMessage.mockRejectedValueOnce(new Error('Socket Connection Error'));
+        const exhaustedPreSocketJob = makeLegacyJob({
+          id: 'finding-a-presocket-exhausted',
+          method: 'modify',
+          tasks: [{ entity: 'agent', message: 'step-1' }],
+          sendAttempts: 3,
+          remainingAttempts: 1,
+          maxAttempts: 1
+        });
+
+        await expect(processor(exhaustedPreSocketJob)).rejects.toMatchObject({
+          message: 'Socket Connection Error',
+          sendAttempted: true,
+          sentTaskCount: 0,
+          totalTaskCount: 1,
+          ambiguous: false,
+          requiresSyncBarrier: false,
+          retrySafe: true
+        });
+        expect(exhaustedPreSocketJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(exhaustedPreSocketJob.data.metadata.ambiguous).not.toBe(true);
+        expect(exhaustedPreSocketJob.data.metadata.requiresSyncBarrier).not.toBe(true);
+        expect(mockDispatcherError).toHaveBeenCalledWith(
+          'finding-a-presocket-exhausted',
+          exhaustedPreSocketJob.data.response
+        );
+
+        // 3) Task 2 hits Socket Connection Error AFTER Task 1 already succeeded ->
+        // NOT proven pre-socket! Must NOT bounce to inactive; must mark ambiguous + barrier.
+        mockDispatcherError.mockClear();
+        mockUpdateSyncStatusBasedOnJobResult.mockClear();
+        mockDeviceSendMessage
+          .mockResolvedValueOnce({ ok: 1, message: 'step-1-sent', 'router-cfg-hash': 'h3' })
+          .mockRejectedValueOnce(new Error('Socket Connection Error'));
+
+        const task2SocketErrJob = makeLegacyJob({
+          id: 'finding-a-task2-socket-err',
+          method: 'modify',
+          tasks: [
+            { entity: 'agent', message: 'step-1' },
+            { entity: 'agent', message: 'step-2' }
+          ],
+          sendAttempts: 0,
+          remainingAttempts: 2,
+          maxAttempts: 3
+        });
+
+        await expect(processor(task2SocketErrJob)).rejects.toMatchObject({
+          message: 'Socket Connection Error',
+          sendAttempted: true,
+          sentTaskCount: 1,
+          totalTaskCount: 2,
+          taskIndex: 2,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false
+        });
+        expect(task2SocketErrJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(task2SocketErrJob.save).not.toHaveBeenCalled();
+        expect(task2SocketErrJob.attempts).toHaveBeenCalledWith(1);
+        expect(task2SocketErrJob.failed).toHaveBeenCalled();
+        expect(mockDispatcherError).toHaveBeenCalledWith(
+          'finding-a-task2-socket-err',
+          expect.objectContaining({
+            data: expect.objectContaining({
+              ambiguous: true,
+              requiresSyncBarrier: true,
+              sendAttempted: true,
+              sentTaskCount: 1,
+              totalTaskCount: 2
+            })
+          })
+        );
+      }
+    );
+
+    test(
+      'Finding B: task-2 scoped legacy cutover rejection after Task 1 sent marks ambiguous + ' +
+      'requiresSyncBarrier, propagates barrier metadata to dispatcher.error, and blocks replay',
+      async () => {
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        await cutoverGuard.initializeCutoverState({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          updatedBy: 'ops',
+          reason: 'init'
+        });
+
+        await broker.deviceConnectionOpened('dev-a-machine');
+        const processor = queueProcessors['dev-a-machine'];
+
+        const twoTaskJob = makeLegacyJob({
+          id: 'finding-b-task2-cutover',
+          tasks: [
+            { entity: 'agent', message: 'remove-tunnel', params: { num: 1 } },
+            { entity: 'agent', message: 'add-tunnel', params: { num: 1 } }
+          ],
+          remainingAttempts: 2,
+          maxAttempts: 3,
+          responseData: {
+            tunnelId: '507f1f77bcf86cd799439022',
+            org: '507f1f77bcf86cd799439011',
+            num: 1,
+            operationId: 'op-cutover-task2-1',
+            tunnelGeneration: 1,
+            action: 'reprovision',
+            side: 'deviceA',
+            deviceId: '507f1f77bcf86cd799439033',
+            machineId: 'dev-a-machine'
+          }
+        });
+
+        let resolveTask1;
+        mockDeviceSendMessage.mockImplementationOnce(() => new Promise((resolve) => {
+          resolveTask1 = resolve;
+        }));
+
+        const processingPromise = processor(twoTaskJob);
+
+        // Wait until Task 1 is sent over WebSocket
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+
+        // Transition legacy -> draining before Task 2 runs
+        await cutoverGuard.transitionToDraining({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          expectedEpoch: 0,
+          updatedBy: 'ops',
+          reason: 'Cutover draining started between task 1 and task 2'
+        });
+
+        resolveTask1({ ok: 1, message: 'removed', 'router-cfg-hash': 'h1' });
+
+        await expect(processingPromise).rejects.toMatchObject({
+          code: 'CUTOVER_LEGACY_CONSUMER_BLOCKED',
+          cutoverBlocked: true,
+          sendAttempted: true,
+          sentTaskCount: 1,
+          totalTaskCount: 2,
+          taskIndex: 2,
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          message: expect.stringMatching(/ambiguous|sync barrier/i)
+        });
+
+        // Task 2 MUST NEVER be sent
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherComplete).not.toHaveBeenCalled();
+        expect(mockDispatcherError).toHaveBeenCalledTimes(1);
+        expect(mockDispatcherError).toHaveBeenCalledWith(
+          'finding-b-task2-cutover',
+          expect.objectContaining({
+            method: 'tunnelEndpointReprovision',
+            data: expect.objectContaining({
+              operationId: 'op-cutover-task2-1',
+              error: expect.stringMatching(/ambiguous|sync barrier/i),
+              ambiguous: true,
+              requiresSyncBarrier: true,
+              sendAttempted: true,
+              sentTaskCount: 1,
+              totalTaskCount: 2
+            })
+          })
+        );
+        expect(twoTaskJob.state).not.toHaveBeenCalledWith('inactive');
+        expect(twoTaskJob.save).not.toHaveBeenCalled();
+        expect(twoTaskJob.attempts).toHaveBeenCalledWith(1);
+        expect(twoTaskJob.error).toHaveBeenCalledWith(
+          expect.stringMatching(/ambiguous|sync barrier/i)
+        );
+        expect(twoTaskJob.failed).toHaveBeenCalled();
+        expect(twoTaskJob.data.metadata.ambiguous).toBe(true);
+        expect(twoTaskJob.data.metadata.requiresSyncBarrier).toBe(true);
+        expect(mockUpdateSyncStatusBasedOnJobResult).toHaveBeenCalledWith(
+          '507f1f77bcf86cd799439011',
+          expect.anything(),
+          'dev-a-machine',
+          false
+        );
+
+        // Later replay attempt of this job without sync MUST be refused with zero socket sends
+        await expect(processor(twoTaskJob)).rejects.toMatchObject({
+          ambiguous: true,
+          requiresSyncBarrier: true,
+          retrySafe: false,
+          replayBlocked: true
+        });
+        expect(mockDeviceSendMessage).toHaveBeenCalledTimes(1);
       }
     );
   });

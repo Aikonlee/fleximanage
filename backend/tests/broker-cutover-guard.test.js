@@ -2062,8 +2062,8 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     }
 
     test(
-      'simulated fresh-process OFF restart after fenced_only blocks broker connection, ' +
-      'direct job dispatch, and legacy producer with zero socket sends or enqueues',
+      'simulated fresh-process OFF restart after fenced_only starts the queue without a cutover ' +
+      'baseline while direct job dispatch and legacy producer still fail closed',
       async () => {
         // First initialize explicit legacy baseline and capture a processor reference
         await cutoverGuard.initializeCutoverState({
@@ -2094,12 +2094,13 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
         expect(cutoverGuard.getObservedHighWater()).toBeNull();
 
-        // 1. broker.deviceConnectionOpened MUST refuse to start queue and disconnect device
+        // 1. With all flags OFF, deviceConnectionOpened starts the queue WITHOUT requiring a
+        // cutover baseline (flags-OFF deploy stays bootable); per-job dispatch still fails closed.
         mockStartQueue.mockClear();
         mockDeviceDisconnect.mockClear();
         await broker.deviceConnectionOpened('dev-fresh-off');
-        expect(mockStartQueue).not.toHaveBeenCalled();
-        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-fresh-off');
+        expect(mockStartQueue).toHaveBeenCalledWith('dev-fresh-off', expect.any(Function));
+        expect(mockDeviceDisconnect).not.toHaveBeenCalledWith('dev-fresh-off');
 
         // Reset again so high-water mark is completely empty before direct processor check
         cutoverGuard.resetRuntime();
@@ -2143,7 +2144,8 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     );
 
     test(
-      'simulated fresh-process OFF restart fails closed when durable cutover DB is unavailable',
+      'simulated fresh-process OFF restart does not read cutover DB at startup/connection but ' +
+      'direct job dispatch and legacy producer still fail closed when the DB is unavailable',
       async () => {
         // Capture processor from an initialized legacy baseline before simulating DB outage
         await cutoverGuard.initializeCutoverState({
@@ -2173,16 +2175,21 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           configs: mockConfigs
         });
 
-        // 1. Startup compatibility fails closed on DB unavailability even with flag OFF
-        await expect(broker.validateStartupCompatibility())
-          .rejects.toThrow(/Failed to read durable cutover state|Mongo/i);
+        // 1. With all flags OFF, startup compatibility returns the fast all-off result without
+        // reading the (unavailable) cutover DB.
+        await expect(broker.validateStartupCompatibility()).resolves.toEqual({
+          skipped: true,
+          guardEnabled: false,
+          reason: 'all_broker_flags_off'
+        });
+        expect(failingStore.findOne).not.toHaveBeenCalled();
 
-        // 2. deviceConnectionOpened fails closed without starting queue
+        // 2. deviceConnectionOpened starts the queue without touching the cutover DB
         mockStartQueue.mockClear();
         mockDeviceDisconnect.mockClear();
         await broker.deviceConnectionOpened('dev-db-down');
-        expect(mockStartQueue).not.toHaveBeenCalled();
-        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-db-down');
+        expect(mockStartQueue).toHaveBeenCalledWith('dev-db-down', expect.any(Function));
+        expect(mockDeviceDisconnect).not.toHaveBeenCalledWith('dev-db-down');
 
         // 3. Direct deviceProcessor fails closed with zero socket sends
         mockDeviceSendMessage.mockClear();
@@ -2208,8 +2215,8 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
 
   describe('Safe Pre-Cutover Baseline Protocol & Durable Monotonic Marker', () => {
     test(
-      'fresh flag-OFF process fails closed (never guesses pristine legacy or caches absence) ' +
-      'when DispatchCutoverState is missing/uninitialized',
+      'fresh flag-OFF process fails closed on the direct cutover check when DispatchCutoverState ' +
+      'is missing/uninitialized, while deviceConnectionOpened still starts the queue',
       async () => {
         // Brand-new empty stores (cannot distinguish pristine legacy from dropped collections)
         expect(cutoverStore._docs).toHaveLength(0);
@@ -2223,11 +2230,13 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         })).rejects.toThrow(/uninitialized|baseline|initializeCutoverState/i);
         expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
 
+        // With all broker flags OFF, deviceConnectionOpened does not require a baseline and
+        // starts the queue; per-job dispatch below still fails closed.
         mockStartQueue.mockClear();
         mockDeviceDisconnect.mockClear();
         await broker.deviceConnectionOpened('dev-uninit');
-        expect(mockStartQueue).not.toHaveBeenCalled();
-        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-uninit');
+        expect(mockStartQueue).toHaveBeenCalledWith('dev-uninit', expect.any(Function));
+        expect(mockDeviceDisconnect).not.toHaveBeenCalledWith('dev-uninit');
 
         const { orgId, tunnelId, tunnel, target } = makeTunnelFixture();
         mockTunnelFindOne.mockImplementation(() => makeQueryChain(tunnel));
@@ -2240,6 +2249,39 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           user: { username: 'admin' }
         })).rejects.toThrow(/uninitialized|baseline|initializeCutoverState/i);
         expect(mockQueueAddJob).not.toHaveBeenCalled();
+      }
+    );
+
+    test(
+      'broker.deviceConnectionOpened starts the queue with all flags OFF and no ' +
+      'cutover baseline, but still fails closed when a broker flag is ON',
+      async () => {
+        // No baseline seeded in any store.
+        expect(cutoverStore._docs).toHaveLength(0);
+        expect(markerStore._docs).toHaveLength(0);
+
+        // All flags OFF -> connection succeeds without requiring a cutover baseline.
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-all-off');
+        expect(mockStartQueue).toHaveBeenCalledWith('dev-all-off', expect.any(Function));
+        expect(mockDeviceDisconnect).not.toHaveBeenCalledWith('dev-all-off');
+
+        // A single broker flag ON restores fail-closed startup validation on an uninitialized DB.
+        mockConfigState.brokerCutoverGuardEnabled = true;
+        cutoverGuard.resetRuntime();
+        cutoverGuard.configureRuntime({
+          cutoverStore,
+          markerStore,
+          workerStore,
+          configs: mockConfigs
+        });
+
+        mockStartQueue.mockClear();
+        mockDeviceDisconnect.mockClear();
+        await broker.deviceConnectionOpened('dev-guard-on');
+        expect(mockStartQueue).not.toHaveBeenCalled();
+        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-guard-on');
       }
     );
 
@@ -2415,14 +2457,16 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
           reason: 'init'
         });
 
-        // Start cleanly on initialized legacy baseline with local flag OFF
+        // Start cleanly on initialized legacy baseline with local flag OFF. The all-off
+        // connection path does not validate a baseline up front.
         await broker.deviceConnectionOpened('dev-a-machine');
         const processor = queueProcessors['dev-a-machine'];
-        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(true);
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
 
-        // First non-scoped job passes while baseline is intact
+        // First non-scoped job passes while baseline is intact and validates compatibility.
         const nonScopedJob = makeLegacyJob({ id: 'non-scoped-1', method: 'modify' });
         await expect(processor(nonScopedJob)).resolves.toBe(true);
+        expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(true);
         expect(mockDeviceSendMessage).toHaveBeenCalledTimes(2);
 
         // Now DispatchCutoverState is deleted out-of-band (e.g. accidental drop/restore)
@@ -2494,8 +2538,12 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         mockStartQueue.mockClear();
         mockDeviceDisconnect.mockClear();
         await broker.deviceConnectionOpened('dev-missing-marker-draining');
-        expect(mockStartQueue).not.toHaveBeenCalled();
-        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-missing-marker-draining');
+        // All broker flags OFF: connection skips the cutover read and starts the queue.
+        expect(mockStartQueue).toHaveBeenCalledWith(
+          'dev-missing-marker-draining',
+          expect.any(Function)
+        );
+        expect(mockDeviceDisconnect).not.toHaveBeenCalledWith('dev-missing-marker-draining');
 
         // --- Case 2: advanced fenced_only (epoch 2) with missing marker ---
         // Restore marker cleanly in test fixture so we can legitimately transition to fenced_only
@@ -2830,8 +2878,12 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
         mockStartQueue.mockClear();
         mockDeviceDisconnect.mockClear();
         await broker.deviceConnectionOpened('dev-partial-init-blocked');
-        expect(mockStartQueue).not.toHaveBeenCalled();
-        expect(mockDeviceDisconnect).toHaveBeenCalledWith('dev-partial-init-blocked');
+        // All broker flags OFF: connection skips the cutover read and starts the queue.
+        expect(mockStartQueue).toHaveBeenCalledWith(
+          'dev-partial-init-blocked',
+          expect.any(Function)
+        );
+        expect(mockDeviceDisconnect).not.toHaveBeenCalledWith('dev-partial-init-blocked');
 
         // Concurrent duplicate-key race (E11000) when another writer left state without marker
         // MUST abort txn and fail closed without self-healing the marker

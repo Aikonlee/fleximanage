@@ -173,6 +173,7 @@ jest.mock('../routes/interfaces-routing', () => mockNoopRouter());
 jest.mock('../routes/componentCandidates', () => () => mockNoopRouter());
 jest.mock('../utils/roleSelector', () => () => mockRoleSelector);
 
+const broker = require('../broker/broker');
 const cutoverGuard = require('../broker/cutoverGuard');
 const ExpressServer = require('../expressserver');
 
@@ -380,9 +381,13 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
   });
 
   test(
-    'real ExpressServer constructor on OFF restart after durable fenced_only fails closed with ' +
-    'zero periodic jobs, zero roleSelector init, and zero listeners',
+    'real ExpressServer constructor on flag-ON restart after durable fenced_only fails closed ' +
+    'with zero periodic jobs, zero roleSelector init, and zero listeners',
     async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
+      mockConfigState.brokerPreDispatchFenceEnabled = true;
+      mockConfigState.brokerOutboxRelayEnabled = true;
+
       const cutoverStore = createInMemoryCutoverStore([makeFencedOnlyDoc()]);
       const markerStore = createInMemoryMarkerStore([
         makeMarkerDoc({ highestMode: 'fenced_only', highestEpoch: 2, highestRank: 2 })
@@ -411,9 +416,10 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
   );
 
   test(
-    'real ExpressServer constructor on OFF restart fails closed with zero periodic jobs and ' +
+    'real ExpressServer constructor on flag-ON restart fails closed with zero periodic jobs and ' +
     'zero listeners when durable cutover DB read fails',
     async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
       const failingCutoverStore = {
         findOne: jest.fn(async () => {
           throw new Error('MongoNetworkError: primary unreachable');
@@ -443,9 +449,10 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
   );
 
   test(
-    'real ExpressServer constructor on fresh OFF process fails closed with zero periodic jobs ' +
-    'and zero listeners when DispatchCutoverState is missing/uninitialized',
+    'real ExpressServer constructor on fresh flag-ON process fails closed with zero periodic ' +
+    'jobs and zero listeners when DispatchCutoverState is missing/uninitialized',
     async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
       const cutoverStore = createInMemoryCutoverStore([]);
       const markerStore = createInMemoryMarkerStore([]);
       const workerStore = createInMemoryWorkerStore([]);
@@ -472,9 +479,10 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
   );
 
   test(
-    'real ExpressServer constructor on fresh OFF process fails closed when DispatchCutoverState ' +
-    'is deleted after advance while durable monotonic marker remains at fenced_only',
+    'real ExpressServer constructor on fresh flag-ON process fails closed when ' +
+    'DispatchCutoverState is deleted after advance while marker stays fenced_only',
     async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
       const cutoverStore = createInMemoryCutoverStore([]);
       const markerStore = createInMemoryMarkerStore([
         makeMarkerDoc({ highestMode: 'fenced_only', highestEpoch: 2, highestRank: 2 })
@@ -503,9 +511,10 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
   );
 
   test(
-    'real ExpressServer constructor on fresh OFF process fails closed when DispatchCutoverState ' +
-    'is restored to legacy (epoch 0) below durable monotonic marker (fenced_only epoch 2)',
+    'real ExpressServer constructor on fresh flag-ON process fails closed when ' +
+    'DispatchCutoverState is restored to legacy below the fenced_only marker',
     async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
       const cutoverStore = createInMemoryCutoverStore([makeLegacyBaselineDoc()]);
       const markerStore = createInMemoryMarkerStore([
         makeMarkerDoc({ highestMode: 'fenced_only', highestEpoch: 2, highestRank: 2 })
@@ -586,8 +595,8 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
   );
 
   test(
-    'explicitly initialized legacy baseline (legacy epoch 0 + matching durable marker) with ' +
-    'local flag OFF launches normally via real ExpressServer constructor AFTER compatibility check',
+    'all broker flags OFF launches normally via real ExpressServer constructor WITHOUT reading ' +
+    'cutover/marker stores (no cutover baseline required)',
     async () => {
       const eventOrder = [];
       const cutoverStore = {
@@ -627,8 +636,9 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
 
       await constructRealServerAndAwaitStartup(openApiPath);
 
-      expect(cutoverStore.findOne).toHaveBeenCalledTimes(1);
-      expect(markerStore.findOne).toHaveBeenCalledTimes(1);
+      // All-off fast path must NOT touch the cutover/marker/worker stores.
+      expect(cutoverStore.findOne).not.toHaveBeenCalled();
+      expect(markerStore.findOne).not.toHaveBeenCalled();
       for (const [, task] of Object.entries(mockPeriodicTasks)) {
         expect(task.start).toHaveBeenCalledTimes(1);
       }
@@ -651,19 +661,11 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
       expect(fakeHttpServer.listen).toHaveBeenCalledTimes(1);
       expect(fakeHttpsServer.listen).toHaveBeenCalledTimes(1);
 
-      // Compatibility checks MUST strictly precede any periodic task, roleSelector, or listen
-      const cutoverCheckIdx = eventOrder.indexOf('cutoverStore.findOne');
-      const markerCheckIdx = eventOrder.indexOf('markerStore.findOne');
-      const roleSelectorIdx = eventOrder.indexOf('roleSelector.initializeSelector');
-      const periodicIdx = eventOrder.indexOf('deviceStatus.start');
-      const listenIdx = eventOrder.indexOf('http.listen');
-      expect(cutoverCheckIdx).toBeGreaterThanOrEqual(0);
-      expect(markerCheckIdx).toBeGreaterThanOrEqual(0);
-      expect(roleSelectorIdx).toBeGreaterThan(cutoverCheckIdx);
-      expect(roleSelectorIdx).toBeGreaterThan(markerCheckIdx);
-      expect(periodicIdx).toBeGreaterThan(cutoverCheckIdx);
-      expect(periodicIdx).toBeGreaterThan(markerCheckIdx);
-      expect(listenIdx).toBeGreaterThan(cutoverCheckIdx);
+      expect(eventOrder).not.toContain('cutoverStore.findOne');
+      expect(eventOrder).not.toContain('markerStore.findOne');
+      expect(eventOrder.indexOf('roleSelector.initializeSelector')).toBeGreaterThanOrEqual(0);
+      expect(eventOrder.indexOf('deviceStatus.start')).toBeGreaterThanOrEqual(0);
+      expect(eventOrder.indexOf('http.listen')).toBeGreaterThanOrEqual(0);
     }
   );
 
@@ -693,6 +695,8 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
       })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING_AFTER_ADVANCE' });
       expect(emptyMarkerStore._docs).toHaveLength(0);
 
+      // Flag ON so startup actually performs the cutover validation and fails closed.
+      mockConfigState.brokerCutoverGuardEnabled = true;
       await expect(constructRealServerAndAwaitStartup(openApiPath))
         .rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
       expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
@@ -724,6 +728,7 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
       })).rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
       expect(partialMarkerStore._docs).toHaveLength(0);
 
+      mockConfigState.brokerCutoverGuardEnabled = true;
       await expect(constructRealServerAndAwaitStartup(openApiPath))
         .rejects.toMatchObject({ code: 'CUTOVER_MARKER_MISSING' });
       expect(cutoverGuard.isStartupCompatibilityValidated()).toBe(false);
@@ -733,6 +738,58 @@ describe('ExpressServer startup cutover compatibility & side-effect gating', () 
         fakeHttpServer,
         fakeHttpsServer
       });
+    }
+  );
+
+  test(
+    'all broker flags OFF resolves the fast all-off result without reading a throwing ' +
+    'cutover store',
+    async () => {
+      const throwingCutoverStore = {
+        findOne: jest.fn(async () => {
+          throw new Error('cutover store must not be read when all broker flags are off');
+        })
+      };
+      const markerStore = createInMemoryMarkerStore();
+      const workerStore = createInMemoryWorkerStore();
+
+      cutoverGuard.resetRuntime();
+      cutoverGuard.configureRuntime({
+        cutoverStore: throwingCutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await expect(broker.validateStartupCompatibility()).resolves.toEqual({
+        skipped: true,
+        guardEnabled: false,
+        reason: 'all_broker_flags_off'
+      });
+      expect(throwingCutoverStore.findOne).not.toHaveBeenCalled();
+    }
+  );
+
+  test(
+    'at least one broker flag ON still calls cutover validation and fails closed on an ' +
+    'uninitialized baseline',
+    async () => {
+      mockConfigState.brokerCutoverGuardEnabled = true;
+      const cutoverStore = createInMemoryCutoverStore([]);
+      const markerStore = createInMemoryMarkerStore([]);
+      const workerStore = createInMemoryWorkerStore([]);
+
+      cutoverGuard.resetRuntime();
+      cutoverGuard.configureRuntime({
+        cutoverStore,
+        markerStore,
+        workerStore,
+        configs: mockConfigs
+      });
+
+      await expect(broker.validateStartupCompatibility())
+        .rejects.toMatchObject({ code: 'CUTOVER_BASELINE_UNINITIALIZED', status: 503 });
+      expect(cutoverStore.findOne).toHaveBeenCalled();
     }
   );
 });

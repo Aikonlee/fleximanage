@@ -163,12 +163,40 @@ exports.drainQueues = async ({ drainTimeoutMs = DEFAULT_QUEUE_DRAIN_TIMEOUT_MS }
  * brokerLegacyReplayJournalEnabled is true, verifies the required MongoDB unique index
  * (autoIndex is false; fails closed when unverified).
  * Refuses fenced_only unless all non-stopped workers support the cutover guard.
+ * When every broker feature flag is OFF, returns a fast all-off result without reading any
+ * cutover/marker/worker store or verifying the journal index (flags-OFF deploy stays bootable).
  * @async
  * @param  {Object} [options] Optional store/config overrides
  * @return {Promise<Object>}  Compatibility check result
  */
+const BROKER_FEATURE_FLAG_KEYS = Object.freeze([
+  'brokerPreDispatchFenceEnabled',
+  'brokerOutboxRelayEnabled',
+  'brokerCutoverGuardEnabled',
+  'brokerLegacyReplayJournalEnabled',
+  'brokerLegacyReplayRecoveryEnabled'
+]);
+
+const isBrokerFeatureFlagEnabled = (effectiveConfigs, key) => {
+  if (!effectiveConfigs || typeof effectiveConfigs.get !== 'function') return false;
+  return effectiveConfigs.get(key, 'boolean') === true;
+};
+
 exports.validateStartupCompatibility = async (options = {}) => {
   const effectiveConfigs = options.configs || configs;
+  // With every broker feature flag OFF the broker runs pure legacy dispatch. It must not
+  // require a durable cutover baseline (or touch any cutover/marker/worker store or journal
+  // index), otherwise a flags-OFF deploy is unbootable on an existing database.
+  const anyBrokerFlagEnabled = BROKER_FEATURE_FLAG_KEYS.some((key) =>
+    isBrokerFeatureFlagEnabled(effectiveConfigs, key)
+  );
+  if (!anyBrokerFlagEnabled) {
+    return Object.freeze({
+      skipped: true,
+      guardEnabled: false,
+      reason: 'all_broker_flags_off'
+    });
+  }
   const cutoverResult = await cutoverGuard.validateStartupCompatibility({
     configs: effectiveConfigs,
     ...options

@@ -100,15 +100,68 @@ const defaultRedisHset = (key, field, val, cb) => {
   hash.set(field, String(val));
   if (typeof cb === 'function') cb(null, 1);
 };
+const defaultRedisEval = (script, numKeys, key, field, seedArg, maxArg, cb) => {
+  if (typeof script !== 'string' || !script.includes('HINCRBY') || Number(numKeys) !== 1) {
+    if (typeof cb === 'function') cb(new Error('ERR invalid mock EVAL invocation'));
+    return;
+  }
+  const seed = Number(seedArg);
+  const maxAttempts = Number(maxArg);
+  if (
+    field !== 'legacy_pre_send_attempts' ||
+    !Number.isSafeInteger(seed) ||
+    seed < 0 ||
+    !Number.isSafeInteger(maxAttempts) ||
+    maxAttempts < 1
+  ) {
+    if (typeof cb === 'function') cb(null, ['ERR_CONFIG', 0, 0]);
+    return;
+  }
+  let hash = mockRedisHashes.get(key);
+  const raw = hash && hash.has(field) ? hash.get(field) : null;
+  let persisted = 0;
+  if (raw !== null) {
+    if (typeof raw !== 'string' || raw.length > 16 || !/^\d+$/.test(raw)) {
+      if (typeof cb === 'function') cb(null, ['ERR_CORRUPT', 0, 0]);
+      return;
+    }
+    persisted = Number(raw);
+    if (!Number.isSafeInteger(persisted) || persisted < 0) {
+      if (typeof cb === 'function') cb(null, ['ERR_CORRUPT', 0, 0]);
+      return;
+    }
+  }
+  const effective = Math.max(persisted, seed);
+  if (effective >= maxAttempts) {
+    if (persisted < maxAttempts) {
+      if (!hash) {
+        hash = new Map();
+        mockRedisHashes.set(key, hash);
+      }
+      hash.set(field, String(maxAttempts));
+    }
+    if (typeof cb === 'function') cb(null, ['DENIED', effective, effective]);
+    return;
+  }
+  if (!hash) {
+    hash = new Map();
+    mockRedisHashes.set(key, hash);
+  }
+  const nextAttempts = effective + 1;
+  hash.set(field, String(nextAttempts));
+  if (typeof cb === 'function') cb(null, ['ALLOWED', effective, nextAttempts]);
+};
 const mockRedisHget = jest.fn(defaultRedisHget);
 const mockRedisHincrby = jest.fn(defaultRedisHincrby);
 const mockRedisHset = jest.fn(defaultRedisHset);
+const mockRedisEval = jest.fn(defaultRedisEval);
 const mockRedisClient = {
   setex: mockRedisSetex,
   publish: mockRedisPublish,
   hget: mockRedisHget,
   hincrby: mockRedisHincrby,
   hset: mockRedisHset,
+  eval: mockRedisEval,
   auth: jest.fn(),
   on: jest.fn(),
   duplicate: jest.fn(() => ({
@@ -596,6 +649,7 @@ describe(
       mockRedisHget.mockImplementation(defaultRedisHget);
       mockRedisHincrby.mockImplementation(defaultRedisHincrby);
       mockRedisHset.mockImplementation(defaultRedisHset);
+      mockRedisEval.mockImplementation(defaultRedisEval);
       broker.resetDrainState();
       cutoverGuard.resetRuntime();
       if (typeof legacyReplayJournal.resetRuntime === 'function') {
@@ -1787,9 +1841,23 @@ describe(
 
         const jobId = '42311';
         const jobHashKey = `testq:job:${jobId}`;
-        mockRedisHashes.set(jobHashKey, new Map([['legacy_pre_send_attempts', '2']]));
+        const initialRawData = JSON.stringify({
+          message: {
+            tasks: [{
+              entity: 'agent',
+              message: 'remove-tunnel',
+              params: { 'crypto-key': TEST_PSK_SECRET }
+            }]
+          },
+          metadata: { target: TEST_DEVICE_ID, org: TEST_ORG, sendAttempts: 0 }
+        });
+        mockRedisHashes.set(jobHashKey, new Map([
+          ['data', initialRawData],
+          ['legacy_pre_send_attempts', '2']
+        ]));
 
-        // Synchronize both workers on HGET so BOTH observe '2' before atomic HINCRBY.
+        // Synchronize both workers on HGET so any non-atomic HGET+HINCRBY implementation
+        // deterministically reads '2' twice before incrementing (reproducing 3 & 4 / cap exceeded).
         let readers = 0;
         let releaseReaders;
         const readBarrier = new Promise((resolve) => { releaseReaders = resolve; });
@@ -1797,6 +1865,15 @@ describe(
           readers += 1;
           if (readers === 2) releaseReaders();
           readBarrier.then(() => defaultRedisHget(key, field, cb));
+        });
+
+        // Wrap atomic EVAL with async callback delivery so both workers stay concurrently
+        // in-flight while the server-side Lua state transition executes atomically without
+        // interleaving, and keep the HGET barrier to prove no non-atomic HGET+HINCRBY runs.
+        mockRedisEval.mockImplementation((script, numKeys, key, field, seed, max, cb) => {
+          defaultRedisEval(script, numKeys, key, field, seed, max, (err, res) => {
+            setImmediate(() => cb(err, res));
+          });
         });
 
         const jobA = makeScopedLegacyJob({ id: jobId, sendAttempts: 0 });
@@ -1811,19 +1888,171 @@ describe(
         expect(rejected[0].reason).toMatchObject({
           message: 'Socket Connection Error',
           preSendRetryExhausted: true,
+          preSendAttempts: 3,
+          maxPreSendAttempts: 3,
           retrySafe: false,
           ambiguous: false,
           requiresSyncBarrier: false
         });
+        expect(mockRedisHashes.get(jobHashKey).get('legacy_pre_send_attempts')).toBe('3');
+        expect(mockRedisHashes.get(jobHashKey).get('data')).toBe(initialRawData);
+        expect(mockRedisEval).toHaveBeenCalledTimes(2);
+        expect(mockRedisHget).not.toHaveBeenCalled();
+        expect(mockRedisHincrby).not.toHaveBeenCalled();
+        expect(mockRedisHset).not.toHaveBeenCalled();
         expect(jobA.save).not.toHaveBeenCalled();
         expect(jobB.save).not.toHaveBeenCalled();
         expect(journalStore.recordedCreates).toHaveLength(0);
         expect(socketHarness.sentFrames).toHaveLength(0);
+
+        // Direct consumePreSendRetryAttempt race at count=2:
+        // exactly one allowed attempts=3, one denied attempts=3, persisted counter strictly '3'.
+        const directJobId = '42317';
+        const directKey = `testq:job:${directJobId}`;
+        mockRedisHashes.set(directKey, new Map([
+          ['data', initialRawData],
+          ['legacy_pre_send_attempts', '2']
+        ]));
+        let directReaders = 0;
+        let releaseDirectReaders;
+        const directBarrier = new Promise((resolve) => { releaseDirectReaders = resolve; });
+        mockRedisHget.mockImplementation((key, field, cb) => {
+          directReaders += 1;
+          if (directReaders === 2) releaseDirectReaders();
+          directBarrier.then(() => defaultRedisHget(key, field, cb));
+        });
+
+        const [d1, d2] = await Promise.all([
+          legacyReplayJournal.consumePreSendRetryAttempt({
+            configs: mockConfigs,
+            kueJobId: directJobId,
+            deploymentNamespace: 'testing:testq',
+            fallbackClients: [mockRedisClient],
+            legacyInMemoryAttempts: 0
+          }),
+          legacyReplayJournal.consumePreSendRetryAttempt({
+            configs: mockConfigs,
+            kueJobId: directJobId,
+            deploymentNamespace: 'testing:testq',
+            fallbackClients: [mockRedisClient],
+            legacyInMemoryAttempts: 0
+          })
+        ]);
+        const allowedDirect = [d1, d2].filter((d) => d.allowed === true);
+        const deniedDirect = [d1, d2].filter((d) => d.allowed === false);
+        expect(allowedDirect).toHaveLength(1);
+        expect(deniedDirect).toHaveLength(1);
+        expect(allowedDirect[0]).toMatchObject({
+          allowed: true,
+          exhausted: false,
+          previousAttempts: 2,
+          attempts: 3,
+          maxAttempts: 3
+        });
+        expect(deniedDirect[0]).toMatchObject({
+          allowed: false,
+          exhausted: true,
+          previousAttempts: 3,
+          attempts: 3,
+          maxAttempts: 3
+        });
+        expect(mockRedisHashes.get(directKey).get('legacy_pre_send_attempts')).toBe('3');
+        expect(mockRedisHashes.get(directKey).get('data')).toBe(initialRawData);
+
+        // Migrated legacy seed race: persisted absent, two workers concurrently supply
+        // legacyInMemoryAttempts=2 -> one allowed attempts=3, one denied attempts=3, persisted='3'.
+        const migratedRaceJobId = '42318';
+        const migratedRaceKey = `testq:job:${migratedRaceJobId}`;
+        mockRedisHashes.set(migratedRaceKey, new Map([['data', initialRawData]]));
+        let migratedReaders = 0;
+        let releaseMigratedReaders;
+        const migratedBarrier = new Promise((resolve) => { releaseMigratedReaders = resolve; });
+        mockRedisHget.mockImplementation((key, field, cb) => {
+          migratedReaders += 1;
+          if (migratedReaders === 2) releaseMigratedReaders();
+          migratedBarrier.then(() => defaultRedisHget(key, field, cb));
+        });
+
+        const [m1, m2] = await Promise.all([
+          legacyReplayJournal.consumePreSendRetryAttempt({
+            configs: mockConfigs,
+            kueJobId: migratedRaceJobId,
+            deploymentNamespace: 'testing:testq',
+            fallbackClients: [mockRedisClient],
+            legacyInMemoryAttempts: 2
+          }),
+          legacyReplayJournal.consumePreSendRetryAttempt({
+            configs: mockConfigs,
+            kueJobId: migratedRaceJobId,
+            deploymentNamespace: 'testing:testq',
+            fallbackClients: [mockRedisClient],
+            legacyInMemoryAttempts: 2
+          })
+        ]);
+        const allowedMigrated = [m1, m2].filter((d) => d.allowed === true);
+        const deniedMigrated = [m1, m2].filter((d) => d.allowed === false);
+        expect(allowedMigrated).toHaveLength(1);
+        expect(deniedMigrated).toHaveLength(1);
+        expect(allowedMigrated[0]).toMatchObject({
+          allowed: true,
+          exhausted: false,
+          previousAttempts: 2,
+          attempts: 3,
+          maxAttempts: 3
+        });
+        expect(deniedMigrated[0]).toMatchObject({
+          allowed: false,
+          exhausted: true,
+          previousAttempts: 3,
+          attempts: 3,
+          maxAttempts: 3
+        });
+        expect(mockRedisHashes.get(migratedRaceKey).get('legacy_pre_send_attempts')).toBe('3');
+        expect(mockRedisHashes.get(migratedRaceKey).get('data')).toBe(initialRawData);
+
+        // Migrated legacy seed already >= maxAttempts persists cap at 3 without incrementing past 3
+        const migratedCappedJobId = '42321';
+        const migratedCappedKey = `testq:job:${migratedCappedJobId}`;
+        mockRedisHashes.set(migratedCappedKey, new Map([['data', initialRawData]]));
+        const cappedFirst = await legacyReplayJournal.consumePreSendRetryAttempt({
+          configs: mockConfigs,
+          kueJobId: migratedCappedJobId,
+          deploymentNamespace: 'testing:testq',
+          fallbackClients: [mockRedisClient],
+          legacyInMemoryAttempts: 4
+        });
+        expect(cappedFirst).toMatchObject({
+          allowed: false,
+          exhausted: true,
+          previousAttempts: 4,
+          attempts: 4,
+          maxAttempts: 3
+        });
+        expect(mockRedisHashes.get(migratedCappedKey).get('legacy_pre_send_attempts')).toBe('3');
+        const cappedReload = await legacyReplayJournal.consumePreSendRetryAttempt({
+          configs: mockConfigs,
+          kueJobId: migratedCappedJobId,
+          deploymentNamespace: 'testing:testq',
+          fallbackClients: [mockRedisClient],
+          legacyInMemoryAttempts: 0
+        });
+        expect(cappedReload).toMatchObject({
+          allowed: false,
+          exhausted: true,
+          previousAttempts: 3,
+          attempts: 3,
+          maxAttempts: 3
+        });
+        expect(mockRedisHashes.get(migratedCappedKey).get('legacy_pre_send_attempts')).toBe('3');
+        expect(mockRedisHashes.get(migratedCappedKey).get('data')).toBe(initialRawData);
+        expect(mockRedisHget).not.toHaveBeenCalled();
+        expect(mockRedisHincrby).not.toHaveBeenCalled();
+        expect(mockRedisHset).not.toHaveBeenCalled();
       });
 
     test(
-      'Finding 1: counter read error, write error, corrupt counter, and unavailable store fail ' +
-      'closed without retry or job.save()',
+      'Finding 1: counter script/read error, corrupt counter, invalid ID/client, and unavailable ' +
+      'store fail closed without retry or job.save()',
       async () => {
         mockConfigState.brokerLegacyReplayJournalEnabled = true;
         const journalStore = createStage2JournalStore();
@@ -1838,13 +2067,16 @@ describe(
         const processor = queueProcessors[TEST_DEVICE_ID];
         socketHarness = attachLiveSocket({ readyState: 3 });
 
-        // 1) Read error (HGET fails) -> fail closed
-        mockRedisHget.mockImplementationOnce((key, field, cb) => {
-          cb(new Error('ECONNRESET: redis read failed'));
+        // 1) Read/transport error (EVAL fails with ECONNRESET) -> fail closed
+        mockRedisEval.mockImplementationOnce((script, numKeys, key, field, seed, max, cb) => {
+          const err = new Error('ECONNRESET: redis read failed');
+          err.code = 'ECONNRESET';
+          cb(err);
         });
         const jobReadErr = makeScopedLegacyJob({ id: '42312', sendAttempts: 0 });
         await expect(processor(jobReadErr)).rejects.toMatchObject({
-          code: 'PRE_SEND_RETRY_COUNTER_READ_FAILED',
+          code: 'PRE_SEND_RETRY_COUNTER_SCRIPT_FAILED',
+          causeCode: 'NETWORK_ERROR',
           preSendCounterError: true,
           retrySafe: false,
           ambiguous: false,
@@ -1857,13 +2089,13 @@ describe(
         expect(jobReadErr.failed).toHaveBeenCalled();
         expect(mockDispatcherError).not.toHaveBeenCalled();
 
-        // 2) Write error (HINCRBY fails) -> fail closed
-        mockRedisHincrby.mockImplementationOnce((key, field, inc, cb) => {
+        // 2) Script/write error (EVAL fails with READONLY) -> fail closed
+        mockRedisEval.mockImplementationOnce((script, numKeys, key, field, seed, max, cb) => {
           cb(new Error('READONLY You cannot write against a read only replica'));
         });
         const jobWriteErr = makeScopedLegacyJob({ id: '42313', sendAttempts: 0 });
         await expect(processor(jobWriteErr)).rejects.toMatchObject({
-          code: 'PRE_SEND_RETRY_COUNTER_WRITE_FAILED',
+          code: 'PRE_SEND_RETRY_COUNTER_SCRIPT_FAILED',
           preSendCounterError: true,
           retrySafe: false,
           ambiguous: false,
@@ -1891,10 +2123,43 @@ describe(
         expect(jobCorrupt.attempts).toHaveBeenCalledWith(1);
         expect(jobCorrupt.failed).toHaveBeenCalled();
 
-        // 4) Unavailable counter store (override with broken client) -> fail closed
+        // 4) Malformed or inconsistent EVAL response -> fail closed
+        mockRedisEval.mockImplementationOnce((script, numKeys, key, field, seed, max, cb) => {
+          cb(null, ['ALLOWED', 2, 4]);
+        });
+        await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+          configs: mockConfigs,
+          kueJobId: '42319',
+          deploymentNamespace: 'testing:testq',
+          fallbackClients: [mockRedisClient]
+        })).rejects.toMatchObject({
+          code: 'PRE_SEND_RETRY_COUNTER_CORRUPT'
+        });
+
+        // 5) ID validation fails closed BEFORE calling EVAL
+        mockRedisEval.mockClear();
+        await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+          configs: mockConfigs,
+          kueJobId: 'bad-id',
+          deploymentNamespace: 'testing:testq',
+          fallbackClients: [mockRedisClient]
+        })).rejects.toMatchObject({
+          code: 'INVALID_KUE_JOB_ID'
+        });
+        await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+          configs: mockConfigs,
+          kueJobId: '42320',
+          deploymentNamespace: TEST_PSK_SECRET,
+          fallbackClients: [mockRedisClient]
+        })).rejects.toMatchObject({
+          code: 'SECRET_LIKE_VALUE_REJECTED'
+        });
+        expect(mockRedisEval).not.toHaveBeenCalled();
+
+        // 6) Unavailable or non-EVAL counter store (even if hget/hincrby exist) -> fail closed
         legacyReplayJournal.configureRuntime({
           store: journalStore,
-          preSendAttemptStore: {},
+          preSendAttemptStore: { hget: mockRedisHget, hincrby: mockRedisHincrby },
           configs: mockConfigs,
           deploymentNamespace: 'testing:testq',
           ownerId: 'worker-counter-unavail'
@@ -1915,7 +2180,7 @@ describe(
         expect(socketHarness.sentFrames).toHaveLength(0);
         expect(mockRedisSetex).not.toHaveBeenCalled();
 
-        // 5) Migrated job that already had sendAttempts=2 in job.data before flag-ON:
+        // 7) Migrated job that already had sendAttempts=2 in job.data before flag-ON:
         // allows exactly 1 more pre-send retry (2 -> 3), then 2nd reload fails at max 3.
         legacyReplayJournal.configureRuntime({
           store: journalStore,

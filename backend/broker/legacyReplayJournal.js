@@ -50,6 +50,74 @@ const JOURNAL_OUTCOMES = Object.freeze({
 const MAX_PRE_SEND_ATTEMPTS = 3;
 const PRE_SEND_ATTEMPTS_HASH_FIELD = 'legacy_pre_send_attempts';
 
+// Single atomic Redis server-side Lua script for bounded pre-send retry counter:
+// reads ONLY `legacy_pre_send_attempts` on KEYS[1], applies optional migrated legacy seed,
+// and increments strictly up to max_attempts without ever exceeding the cap or touching
+// `data` / secret fields.
+const PRE_SEND_RETRY_COUNTER_LUA_SCRIPT = [
+  'local key = KEYS[1]',
+  'local field = ARGV[1]',
+  'local raw_seed = ARGV[2]',
+  'local raw_max = ARGV[3]',
+  'local max_safe = 9007199254740991',
+  'if type(key) ~= "string" or string.len(key) == 0 then',
+  '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'if field ~= "legacy_pre_send_attempts" then',
+  '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'if type(raw_seed) ~= "string" or string.len(raw_seed) > 16',
+  '  or not string.match(raw_seed, "^%d+$") then',
+  '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'if type(raw_max) ~= "string" or string.len(raw_max) > 16',
+  '  or not string.match(raw_max, "^%d+$") then',
+  '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'local seed = tonumber(raw_seed)',
+  'local max_attempts = tonumber(raw_max)',
+  'if not seed or seed < 0 or seed > max_safe or math.floor(seed) ~= seed then',
+  '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'if not max_attempts or max_attempts < 1 or max_attempts > max_safe',
+  '  or math.floor(max_attempts) ~= max_attempts then',
+  '  return { "ERR_CONFIG", 0, 0 }',
+  'end',
+  'local raw = redis.call("HGET", key, field)',
+  'local persisted = 0',
+  'if raw ~= false then',
+  '  if type(raw) ~= "string" or string.len(raw) > 16',
+  '    or not string.match(raw, "^%d+$") then',
+  '    return { "ERR_CORRUPT", 0, 0 }',
+  '  end',
+  '  persisted = tonumber(raw)',
+  '  if not persisted or persisted < 0 or persisted > max_safe',
+  '    or math.floor(persisted) ~= persisted then',
+  '    return { "ERR_CORRUPT", 0, 0 }',
+  '  end',
+  'end',
+  'local effective = persisted',
+  'if seed > effective then',
+  '  effective = seed',
+  'end',
+  'if effective >= max_attempts then',
+  '  if persisted < max_attempts then',
+  '    local capped = tonumber(redis.call("HINCRBY", key, field, max_attempts - persisted))',
+  '    if not capped or capped ~= max_attempts then',
+  '      return { "ERR_CORRUPT", 0, 0 }',
+  '    end',
+  '  end',
+  '  return { "DENIED", effective, effective }',
+  'end',
+  'local delta = (effective - persisted) + 1',
+  'local next_attempts = tonumber(redis.call("HINCRBY", key, field, delta))',
+  'if not next_attempts or next_attempts ~= (effective + 1)',
+  '  or next_attempts > max_attempts then',
+  '  return { "ERR_CORRUPT", 0, 0 }',
+  'end',
+  'return { "ALLOWED", effective, next_attempts }'
+].join('\n');
+
 const ALLOWED_ACQUIRE_OPTION_KEYS = Object.freeze([
   'store',
   'deploymentNamespace',
@@ -874,20 +942,19 @@ function execRedisHashCommand (client, methodName, args) {
   });
 }
 
-function hasRedisHashCounterApi (candidate) {
+function hasRedisAtomicCounterApi (candidate) {
   return Boolean(
     candidate &&
     typeof candidate === 'object' &&
-    typeof candidate.hget === 'function' &&
-    typeof candidate.hincrby === 'function'
+    typeof candidate.eval === 'function'
   );
 }
 
 function resolvePreSendAttemptClient ({ store, job, fallbackClients } = {}) {
   if (store !== undefined && store !== null) {
-    if (!hasRedisHashCounterApi(store)) {
+    if (!hasRedisAtomicCounterApi(store)) {
       throw new LegacyReplayJournalError(
-        'Configured pre-send retry counter store does not support atomic Redis hash commands',
+        'Configured pre-send retry counter store does not support atomic Redis Lua EVAL',
         {
           code: 'PRE_SEND_RETRY_COUNTER_UNAVAILABLE',
           status: 503,
@@ -898,10 +965,9 @@ function resolvePreSendAttemptClient ({ store, job, fallbackClients } = {}) {
     return store;
   }
   if (runtime.preSendAttemptStore !== null) {
-    if (!hasRedisHashCounterApi(runtime.preSendAttemptStore)) {
+    if (!hasRedisAtomicCounterApi(runtime.preSendAttemptStore)) {
       throw new LegacyReplayJournalError(
-        'Configured runtime pre-send retry counter store does not support atomic Redis hash ' +
-        'commands',
+        'Configured runtime pre-send retry counter store does not support atomic Redis Lua EVAL',
         {
           code: 'PRE_SEND_RETRY_COUNTER_UNAVAILABLE',
           status: 503,
@@ -916,13 +982,12 @@ function resolvePreSendAttemptClient ({ store, job, fallbackClients } = {}) {
     ...(Array.isArray(fallbackClients) ? fallbackClients : [])
   ];
   for (let i = 0; i < candidates.length; i += 1) {
-    if (hasRedisHashCounterApi(candidates[i])) {
+    if (hasRedisAtomicCounterApi(candidates[i])) {
       return candidates[i];
     }
   }
   throw new LegacyReplayJournalError(
-    'No Redis client with atomic hash commands available for pre-send retry counter; ' +
-    'failing closed',
+    'No Redis client with atomic Lua EVAL available for pre-send retry counter; failing closed',
     {
       code: 'PRE_SEND_RETRY_COUNTER_UNAVAILABLE',
       status: 503,
@@ -959,10 +1024,7 @@ function resolvePreSendAttemptKey (client, kueJobId, configsObj = null) {
   return `${safePrefix}:job:${safeJobId}`;
 }
 
-function parseStoredPreSendAttempts (rawValue) {
-  if (rawValue === null || rawValue === undefined) {
-    return 0;
-  }
+function parseLuaCounterInt (rawValue) {
   if (typeof rawValue === 'number') {
     if (Number.isSafeInteger(rawValue) && rawValue >= 0) {
       return rawValue;
@@ -984,16 +1046,17 @@ function parseStoredPreSendAttempts (rawValue) {
 }
 
 /**
- * Atomically reads and increments a bounded, secret-safe pre-send retry counter stored as a
- * single narrow integer field (`legacy_pre_send_attempts`) on the Kue job's Redis hash
- * (`<kuePrefix>:job:<kueJobId>`). NEVER writes `job.data` or calls `job.save()`.
+ * Atomically reads, applies any migrated legacy seed, and caps+increments a bounded, secret-safe
+ * pre-send retry counter stored as a single narrow integer field (`legacy_pre_send_attempts`) on
+ * the Kue job's Redis hash (`<kuePrefix>:job:<kueJobId>`) via ONE atomic Redis server-side Lua
+ * EVAL operation. NEVER writes `job.data` or calls `job.save()`.
  *
  * Fails closed (throws `LegacyReplayJournalError`) on missing Redis client, invalid key/ID,
- * read/write error, or corrupt counter value.
+ * Lua EVAL/read/write error, or corrupt counter value.
  *
  * @async
  * @param  {Object} options
- * @param  {Object} [options.store]                  Optional Redis hash client override
+ * @param  {Object} [options.store]                  Optional Redis client override supporting eval
  * @param  {Object} [options.job]                    Kue job object (used only for `job.client`)
  * @param  {string|number} options.kueJobId          Canonical positive integer Kue job ID
  * @param  {string} [options.deploymentNamespace]    Optional validated deployment namespace
@@ -1047,57 +1110,24 @@ async function consumePreSendRetryAttempt ({
   const client = resolvePreSendAttemptClient({ store, job, fallbackClients });
   const redisKey = resolvePreSendAttemptKey(client, safeJobId, configs);
 
-  let rawCurrent;
+  let rawResult;
   try {
-    rawCurrent = await execRedisHashCommand(client, 'hget', [
-      redisKey,
-      PRE_SEND_ATTEMPTS_HASH_FIELD
-    ]);
-  } catch (err) {
-    if (err instanceof LegacyReplayJournalError) {
-      throw err;
-    }
-    throw new LegacyReplayJournalError(
-      'Failed to read persisted pre-send retry counter; failing closed',
-      {
-        code: 'PRE_SEND_RETRY_COUNTER_READ_FAILED',
-        status: 503,
-        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN,
-        causeCode: classifyReadFailure(err)
-      }
-    );
-  }
-
-  const persistedBefore = parseStoredPreSendAttempts(rawCurrent);
-  const effectiveBefore = Math.max(persistedBefore, legacySeed);
-  if (effectiveBefore >= maxAttempts) {
-    return Object.freeze({
-      allowed: false,
-      exhausted: true,
-      previousAttempts: effectiveBefore,
-      attempts: effectiveBefore,
-      maxAttempts,
-      redisKey,
-      field: PRE_SEND_ATTEMPTS_HASH_FIELD
-    });
-  }
-
-  const delta = (effectiveBefore - persistedBefore) + 1;
-  let rawNext;
-  try {
-    rawNext = await execRedisHashCommand(client, 'hincrby', [
+    rawResult = await execRedisHashCommand(client, 'eval', [
+      PRE_SEND_RETRY_COUNTER_LUA_SCRIPT,
+      1,
       redisKey,
       PRE_SEND_ATTEMPTS_HASH_FIELD,
-      delta
+      String(legacySeed),
+      String(maxAttempts)
     ]);
   } catch (err) {
     if (err instanceof LegacyReplayJournalError) {
       throw err;
     }
     throw new LegacyReplayJournalError(
-      'Failed to atomically increment persisted pre-send retry counter; failing closed',
+      'Failed to atomically evaluate persisted pre-send retry counter; failing closed',
       {
-        code: 'PRE_SEND_RETRY_COUNTER_WRITE_FAILED',
+        code: 'PRE_SEND_RETRY_COUNTER_SCRIPT_FAILED',
         status: 503,
         outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN,
         causeCode: classifyWriteFailure(err)
@@ -1105,10 +1135,9 @@ async function consumePreSendRetryAttempt ({
     );
   }
 
-  const nextAttempts = parseStoredPreSendAttempts(rawNext);
-  if (nextAttempts < effectiveBefore + 1) {
+  if (!Array.isArray(rawResult) || rawResult.length !== 3) {
     throw new LegacyReplayJournalError(
-      'Persisted pre-send retry counter returned unexpected non-monotonic value; failing closed',
+      'Persisted pre-send retry counter script returned malformed response; failing closed',
       {
         code: 'PRE_SEND_RETRY_COUNTER_CORRUPT',
         status: 503,
@@ -1117,12 +1146,77 @@ async function consumePreSendRetryAttempt ({
     );
   }
 
-  const allowed = nextAttempts <= maxAttempts;
+  const [status, rawPrevious, rawAttempts] = rawResult;
+  if (status === 'ERR_CONFIG') {
+    throw new LegacyReplayJournalError(
+      'Invalid configuration passed to pre-send retry counter script; failing closed',
+      {
+        code: 'PRE_SEND_RETRY_COUNTER_INVALID_CONFIG',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+  if (status === 'ERR_CORRUPT' || (status !== 'ALLOWED' && status !== 'DENIED')) {
+    throw new LegacyReplayJournalError(
+      'Persisted pre-send retry counter is corrupt; failing closed',
+      {
+        code: 'PRE_SEND_RETRY_COUNTER_CORRUPT',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+
+  const previousAttempts = parseLuaCounterInt(rawPrevious);
+  const attempts = parseLuaCounterInt(rawAttempts);
+
+  if (status === 'ALLOWED') {
+    if (
+      previousAttempts < legacySeed ||
+      attempts !== previousAttempts + 1 ||
+      attempts > maxAttempts
+    ) {
+      throw new LegacyReplayJournalError(
+        'Persisted pre-send retry counter returned inconsistent allowed count; failing closed',
+        {
+          code: 'PRE_SEND_RETRY_COUNTER_CORRUPT',
+          status: 503,
+          outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+        }
+      );
+    }
+    return Object.freeze({
+      allowed: true,
+      exhausted: false,
+      previousAttempts,
+      attempts,
+      maxAttempts,
+      redisKey,
+      field: PRE_SEND_ATTEMPTS_HASH_FIELD
+    });
+  }
+
+  if (
+    attempts < maxAttempts ||
+    attempts < legacySeed ||
+    previousAttempts !== attempts
+  ) {
+    throw new LegacyReplayJournalError(
+      'Persisted pre-send retry counter returned inconsistent denied count; failing closed',
+      {
+        code: 'PRE_SEND_RETRY_COUNTER_CORRUPT',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+
   return Object.freeze({
-    allowed,
-    exhausted: !allowed,
-    previousAttempts: nextAttempts - delta,
-    attempts: nextAttempts,
+    allowed: false,
+    exhausted: true,
+    previousAttempts,
+    attempts,
     maxAttempts,
     redisKey,
     field: PRE_SEND_ATTEMPTS_HASH_FIELD
@@ -1136,6 +1230,7 @@ module.exports = {
   JOURNAL_OUTCOMES,
   MAX_PRE_SEND_ATTEMPTS,
   PRE_SEND_ATTEMPTS_HASH_FIELD,
+  PRE_SEND_RETRY_COUNTER_LUA_SCRIPT,
   ALLOWED_ACQUIRE_OPTION_KEYS,
   ALLOWED_READ_OPTION_KEYS,
   LegacyReplayJournalError,

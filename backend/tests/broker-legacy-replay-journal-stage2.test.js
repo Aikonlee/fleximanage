@@ -1196,23 +1196,32 @@ describe(
           outcome: 'granted',
           permit: { permitId: 'not-authentic' }
         });
+        const acquirePermitSpy = jest.spyOn(
+          legacyReplayJournal,
+          'acquireLegacyReplayPermit'
+        );
 
-        await broker.deviceConnectionOpened(TEST_DEVICE_ID);
-        const processor = queueProcessors[TEST_DEVICE_ID];
-        socketHarness = attachLiveSocket({
-          onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
-        });
-        const job = makeScopedLegacyJob({ id: '42403' });
+        try {
+          await broker.deviceConnectionOpened(TEST_DEVICE_ID);
+          const processor = queueProcessors[TEST_DEVICE_ID];
+          socketHarness = attachLiveSocket({
+            onSend: ({ parsed }) => setImmediate(() => socketHarness.ackFrame(parsed.seq))
+          });
+          const job = makeScopedLegacyJob({ id: '42403' });
 
-        await expect(processor(job)).rejects.toMatchObject({
-          code: 'LEGACY_REPLAY_UNKNOWN_CLAIM',
-          journalDenied: true,
-          retrySafe: false
-        });
+          await expect(processor(job)).rejects.toMatchObject({
+            code: 'LEGACY_REPLAY_UNKNOWN_CLAIM',
+            journalDenied: true,
+            retrySafe: false
+          });
 
-        expect(mockPrepareLegacyReplayRecoveryPermit).toHaveBeenCalledTimes(1);
-        expect(socketHarness.sentFrames).toHaveLength(0);
-        expect(mockRedisSetex).not.toHaveBeenCalled();
+          expect(mockPrepareLegacyReplayRecoveryPermit).toHaveBeenCalledTimes(1);
+          expect(acquirePermitSpy).not.toHaveBeenCalled();
+          expect(socketHarness.sentFrames).toHaveLength(0);
+          expect(mockRedisSetex).not.toHaveBeenCalled();
+        } finally {
+          acquirePermitSpy.mockRestore();
+        }
       });
 
     test(

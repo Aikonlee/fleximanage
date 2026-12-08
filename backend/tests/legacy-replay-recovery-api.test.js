@@ -215,6 +215,59 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
     });
   });
 
+  test('rejects journal and recovery stores on different connections before reading', async () => {
+    const journalStore = {
+      db: {},
+      findOne: jest.fn()
+    };
+    const recoveryStore = {
+      db: {},
+      findOneAndUpdate: jest.fn()
+    };
+
+    await expect(mintLegacyReplayPermitForCommittedClaim({
+      store: journalStore,
+      recoveryStore,
+      deploymentNamespace: 'test:deviceq',
+      kueJobId: '4012',
+      ownerId: 'worker:execution-9'
+    })).rejects.toMatchObject({
+      name: 'LegacyReplayJournalError',
+      message: 'Recovery and journal models must share the same mainDB transaction connection',
+      code: 'RECOVERY_CONNECTION_MISMATCH',
+      status: 503,
+      outcome: 'denied_unknown'
+    });
+
+    expect(journalStore.findOne).not.toHaveBeenCalled();
+    expect(recoveryStore.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  test('does not mint when the journal tombstone is missing', async () => {
+    const journalQuery = {
+      read: jest.fn(() => journalQuery),
+      readConcern: jest.fn(() => journalQuery),
+      lean: jest.fn(async () => null)
+    };
+    const journalStore = { findOne: jest.fn(() => journalQuery) };
+    const recoveryStore = { findOneAndUpdate: jest.fn() };
+
+    const result = await mintLegacyReplayPermitForCommittedClaim({
+      store: journalStore,
+      recoveryStore,
+      deploymentNamespace: 'test:deviceq',
+      kueJobId: '4012',
+      ownerId: 'worker:execution-9'
+    });
+
+    expect(result).toMatchObject({
+      granted: false,
+      reason: 'missing_journal_tombstone',
+      permit: null
+    });
+    expect(recoveryStore.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
   test('refuses to mint when the journal owner does not match', async () => {
     const tombstone = {
       deploymentNamespace: 'test:deviceq',

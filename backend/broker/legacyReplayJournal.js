@@ -952,6 +952,22 @@ async function mintLegacyReplayPermitForCommittedClaim (options) {
     );
   }
 
+  // Real Mongoose models must share the same mainDB transaction connection.
+  if (
+    resolvedStore.db !== undefined &&
+    recoveryStore.db !== undefined &&
+    resolvedStore.db !== recoveryStore.db
+  ) {
+    throw new LegacyReplayJournalError(
+      'Recovery and journal models must share the same mainDB transaction connection',
+      {
+        code: 'RECOVERY_CONNECTION_MISMATCH',
+        status: 503,
+        outcome: JOURNAL_OUTCOMES.DENIED_UNKNOWN
+      }
+    );
+  }
+
   const tombstoneResult = await readLegacyReplayTombstone({
     store: resolvedStore,
     deploymentNamespace: safeNamespace,

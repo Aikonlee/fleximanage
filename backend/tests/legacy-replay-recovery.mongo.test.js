@@ -70,6 +70,44 @@ function makeIdentity (jobId) {
   };
 }
 
+// Local-only simulated send gate: records a fake frame and increments a counter ONLY when a
+// granted decision carries an authentic caller-owned permit for the exact binding. It never
+// opens a socket or touches a device/Kue/Redis path.
+function makeSimulatedSendGate () {
+  const state = { sendCount: 0, frames: [] };
+  function attempt (decision, identity) {
+    const authentic = Boolean(
+      decision &&
+      decision.granted === true &&
+      decision.permit &&
+      isAuthenticLocalPermit(decision.permit, {
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        ownerId: identity.ownerExecutionToken
+      })
+    );
+    if (!(decision && decision.granted === true && authentic)) {
+      return false;
+    }
+    state.sendCount += 1;
+    state.frames.push(Object.freeze({
+      kind: 'simulated-frame',
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId,
+      permitId: decision.permit.permitId
+    }));
+    return true;
+  }
+  return { state, attempt };
+}
+
+function recoveryQuery (identity) {
+  return {
+    deploymentNamespace: identity.deploymentNamespace,
+    kueJobId: identity.kueJobId
+  };
+}
+
 suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration', () => {
   beforeAll(async () => {
     await connection.openUri(testUrl, { serverSelectionTimeoutMS: 5000 });
@@ -461,4 +499,226 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
       expect(createIndex.key.get('deploymentNamespace')).toBe(1);
       expect(createIndex.key.get('kueJobId')).toBe(1);
     });
+
+  test('full chain: reserve -> arm -> prepare mints once and sends exactly one simulated frame',
+    async () => {
+      const identity = makeIdentity(94001);
+
+      await expect(reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity }))
+        .resolves.toMatchObject({ status: 'reserved', version: 0 });
+      const armed = await armLegacyReplayRecovery({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity,
+        expectedVersion: 0
+      });
+      expect(armed).toMatchObject({ status: 'armed', armed: true, version: 1 });
+
+      const prepared = await prepareLegacyReplayRecoveryPermit({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity
+      });
+      expect(prepared).toMatchObject({
+        granted: true,
+        outcome: 'granted',
+        reason: 'committed_recovery_claim'
+      });
+      expect(isAuthenticLocalPermit(prepared.permit, {
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        ownerId: identity.ownerExecutionToken
+      })).toBe(true);
+
+      const persisted = await Recovery.findOne(recoveryQuery(identity)).lean();
+      expect(persisted).toMatchObject({ status: 'armed', version: 1 });
+      expect(persisted.permitMintedAt).toBeInstanceOf(Date);
+
+      const gate = makeSimulatedSendGate();
+      expect(gate.attempt(prepared, identity)).toBe(true);
+      expect(gate.state.sendCount).toBe(1);
+      expect(gate.state.frames).toHaveLength(1);
+      expect(gate.state.frames[0]).toMatchObject({
+        kind: 'simulated-frame',
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        permitId: prepared.permit.permitId
+      });
+
+      expect(await Journal.countDocuments(recoveryQuery(identity))).toBe(1);
+      expect(await Recovery.countDocuments(recoveryQuery(identity))).toBe(1);
+
+      const second = await prepareLegacyReplayRecoveryPermit({
+        recoveryStore: Recovery,
+        journalStore: Journal,
+        connection,
+        identity
+      });
+      expect(second).toMatchObject({
+        granted: false,
+        outcome: 'denied_duplicate',
+        reason: 'recovery_not_armed_or_already_minted',
+        permit: null
+      });
+      expect(gate.attempt(second, identity)).toBe(false);
+      expect(gate.state.sendCount).toBe(1);
+      expect(await Journal.countDocuments(recoveryQuery(identity))).toBe(1);
+    });
+
+  test('crash between arm and prepare still mints once later and sends exactly once', async () => {
+    const identity = makeIdentity(94002);
+
+    await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+
+    const observed = await readLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    expect(observed).toMatchObject({ found: true, status: 'armed', version: 1 });
+    const persistedBeforePrepare = await Recovery.findOne(recoveryQuery(identity)).lean();
+    expect(persistedBeforePrepare).toMatchObject({ status: 'armed', version: 1 });
+    expect(persistedBeforePrepare.permitMintedAt).toBeNull();
+
+    const tombstone = await Journal.findOne(recoveryQuery(identity)).lean();
+    expect(tombstone).toMatchObject({
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId,
+      ownerId: identity.ownerExecutionToken,
+      status: 'claimed',
+      schemaVersion: 1
+    });
+    expect(tombstone.createdAt).toBeInstanceOf(Date);
+    expect(await Journal.countDocuments(recoveryQuery(identity))).toBe(1);
+
+    const prepared = await prepareLegacyReplayRecoveryPermit({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity
+    });
+    expect(prepared).toMatchObject({
+      granted: true,
+      outcome: 'granted',
+      reason: 'committed_recovery_claim'
+    });
+    expect(isAuthenticLocalPermit(prepared.permit, {
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId,
+      ownerId: identity.ownerExecutionToken
+    })).toBe(true);
+
+    const persistedAfterPrepare = await Recovery.findOne(recoveryQuery(identity)).lean();
+    expect(persistedAfterPrepare).toMatchObject({ status: 'armed', version: 1 });
+    expect(persistedAfterPrepare.permitMintedAt).toBeInstanceOf(Date);
+
+    const gate = makeSimulatedSendGate();
+    expect(gate.attempt(prepared, identity)).toBe(true);
+    expect(gate.state.sendCount).toBe(1);
+    expect(await Journal.countDocuments(recoveryQuery(identity))).toBe(1);
+    expect(await Recovery.countDocuments(recoveryQuery(identity))).toBe(1);
+  });
+
+  test('hold before prepare denies the permit and sends nothing', async () => {
+    const identity = makeIdentity(94003);
+
+    await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    const armed = await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+    expect(armed).toMatchObject({ status: 'armed', version: 1 });
+
+    const held = await holdLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      identity,
+      expectedVersion: 1
+    });
+    expect(held).toMatchObject({ status: 'held', held: true, version: 2 });
+
+    const prepared = await prepareLegacyReplayRecoveryPermit({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity
+    });
+    expect(prepared).toMatchObject({
+      granted: false,
+      permit: null,
+      reason: 'recovery_not_armed',
+      status: 'held'
+    });
+
+    const persisted = await Recovery.findOne(recoveryQuery(identity)).lean();
+    expect(persisted).toMatchObject({ status: 'held', version: 2, permitMintedAt: null });
+
+    const gate = makeSimulatedSendGate();
+    expect(gate.attempt(prepared, identity)).toBe(false);
+    expect(gate.state.sendCount).toBe(0);
+    expect(gate.state.frames).toHaveLength(0);
+  });
+
+  test('mint then no send: a second prepare cannot yield a second permit or send', async () => {
+    const identity = makeIdentity(94004);
+
+    await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
+    await armLegacyReplayRecovery({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity,
+      expectedVersion: 0
+    });
+
+    const first = await prepareLegacyReplayRecoveryPermit({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity
+    });
+    expect(first).toMatchObject({
+      granted: true,
+      outcome: 'granted',
+      reason: 'committed_recovery_claim'
+    });
+    expect(isAuthenticLocalPermit(first.permit, {
+      deploymentNamespace: identity.deploymentNamespace,
+      kueJobId: identity.kueJobId,
+      ownerId: identity.ownerExecutionToken
+    })).toBe(true);
+
+    // Intentionally discard the permit WITHOUT sending: the at-most-once mint means no later
+    // prepare can re-issue a usable permit for this binding.
+    const gate = makeSimulatedSendGate();
+    expect(gate.state.sendCount).toBe(0);
+
+    const second = await prepareLegacyReplayRecoveryPermit({
+      recoveryStore: Recovery,
+      journalStore: Journal,
+      connection,
+      identity
+    });
+    expect(second).toMatchObject({
+      granted: false,
+      outcome: 'denied_duplicate',
+      reason: 'recovery_not_armed_or_already_minted',
+      permit: null
+    });
+    expect(gate.attempt(second, identity)).toBe(false);
+    expect(gate.state.sendCount).toBe(0);
+
+    const persisted = await Recovery.findOne(recoveryQuery(identity)).lean();
+    expect(persisted).toMatchObject({ status: 'armed', version: 1 });
+    expect(persisted.permitMintedAt).toBeInstanceOf(Date);
+    expect(await Journal.countDocuments(recoveryQuery(identity))).toBe(1);
+    expect(await Recovery.countDocuments(recoveryQuery(identity))).toBe(1);
+  });
 });

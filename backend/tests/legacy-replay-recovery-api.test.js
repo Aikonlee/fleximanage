@@ -407,4 +407,29 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
     );
     expect(result).toEqual({ indexName, verified: true });
   });
+
+  test('fails closed when recovery index creation or verification fails', async () => {
+    const indexName = 'uniq_deploymentNamespace_kueJobId';
+    const createIndex = jest.fn(async () => indexName);
+    const indexes = jest.fn(async () => [
+      {
+        name: indexName,
+        key: { deploymentNamespace: 1, kueJobId: 1 },
+        unique: true,
+        expireAfterSeconds: 3600
+      }
+    ]);
+
+    await expect(ensureLegacyReplayRecoveryIndex({
+      recoveryStore: { collection: { createIndex, indexes } }
+    })).rejects.toMatchObject({ code: 'RECOVERY_TTL_INDEX_FORBIDDEN' });
+    expect(createIndex).toHaveBeenCalledTimes(1);
+
+    const failingCreateIndex = jest.fn(async () => {
+      throw new Error('simulated index creation failure');
+    });
+    await expect(ensureLegacyReplayRecoveryIndex({
+      recoveryStore: { collection: { createIndex: failingCreateIndex, indexes } }
+    })).rejects.toMatchObject({ code: 'RECOVERY_INDEX_CREATE_FAILED' });
+  });
 });

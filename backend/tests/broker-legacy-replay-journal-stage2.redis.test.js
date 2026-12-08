@@ -1,6 +1,8 @@
 /** @jest-environment node */
 'use strict';
 
+const { randomUUID } = require('crypto');
+
 // Gated isolated loopback Redis + real Kue integration test for Stage 2 Finding 1:
 // - real Kue job persisted in scratch Redis with canary PSK in job.data
 // - freshly reloaded Kue Job instances (`kue.Job.get(id)`) across simulated fresh workers
@@ -21,14 +23,46 @@ const CANARY_PSK = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e
 const suite = testRedisUrl ? describe : describe.skip;
 
 suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry counter', () => {
-  const prefix = `stage2_presend_${process.pid}`;
-  const sentinelKey = `stage2_presend_unrelated_sentinel_${process.pid}`;
+  const runId = randomUUID();
+  const prefix = `stage2_presend_${runId}`;
+  const sentinelKey = `stage2_presend_unrelated_sentinel_${runId}`;
+  const sentinelValue = `preserve_${randomUUID()}`;
+  const deploymentNamespace = 'testing:stage2-presend';
   let redis;
   let kue;
   let inspector;
   let queue;
   let legacyReplayJournal;
   let sentinelCreated = false;
+  const createdJobs = new Set();
+
+  const setIfAbsent = (key, value) => new Promise((resolve, reject) => {
+    inspector.set(key, value, 'NX', (err, result) => (
+      err ? reject(err) : resolve(result)
+    ));
+  });
+
+  const deleteIfValueMatches = (key, value) => new Promise((resolve, reject) => {
+    inspector.eval(
+      'if redis.call("GET", KEYS[1]) == ARGV[1] then\n' +
+        '  return redis.call("DEL", KEYS[1])\n' +
+        'else\n' +
+        '  return 0\n' +
+        'end',
+      1,
+      key,
+      value,
+      (err, result) => (err ? reject(err) : resolve(result))
+    );
+  });
+
+  const removeJob = (job) => new Promise((resolve, reject) => {
+    job.remove((err) => {
+      if (err) return reject(err);
+      createdJobs.delete(job);
+      return resolve();
+    });
+  });
 
   beforeAll(async () => {
     redis = require('redis');
@@ -40,9 +74,11 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       inspector.once('ready', resolve);
       inspector.once('error', reject);
     });
-    await new Promise((resolve, reject) => {
-      inspector.set(sentinelKey, 'preserve', (err) => (err ? reject(err) : resolve()));
-    });
+    inspector.getKey = (suffix) => `${prefix}:${suffix}`;
+    const sentinelSet = await setIfAbsent(sentinelKey, sentinelValue);
+    if (sentinelSet !== 'OK') {
+      throw new Error(`Could not claim isolated Redis sentinel key: ${sentinelKey}`);
+    }
     sentinelCreated = true;
     queue = kue.createQueue({ prefix, redis: testRedisUrl });
   });
@@ -51,45 +87,53 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
     if (legacyReplayJournal) {
       legacyReplayJournal.resetRuntime();
     }
+    const cleanupErrors = [];
     if (queue) {
-      await new Promise((resolve) => queue.shutdown(1000, () => resolve()));
+      const removals = await Promise.all([...createdJobs].map(async (job) => {
+        try {
+          await removeJob(job);
+          return null;
+        } catch (err) {
+          return err;
+        }
+      }));
+      cleanupErrors.push(...removals.filter(Boolean));
+      try {
+        await new Promise((resolve, reject) => queue.shutdown(1000, (err) => (
+          err ? reject(err) : resolve()
+        )));
+      } catch (err) {
+        cleanupErrors.push(err);
+      }
     }
     if (inspector) {
       try {
-        let cursor = '0';
-        const ownedKeys = [];
-        do {
-          const result = await new Promise((resolve, reject) => {
-            inspector.scan(cursor, 'MATCH', `${prefix}:*`, 'COUNT', 100, (err, result) => (
-              err
-                ? reject(err)
-                : resolve({ next: result[0], keys: result[1] })
-            ));
-          });
-          cursor = result.next;
-          ownedKeys.push(...result.keys);
-        } while (cursor !== '0');
-
-        for (const key of ownedKeys) {
-          await new Promise((resolve, reject) => {
-            inspector.del(key, (err) => (err ? reject(err) : resolve()));
-          });
-        }
-
         if (sentinelCreated) {
           const sentinel = await new Promise((resolve, reject) => {
             inspector.get(sentinelKey, (err, value) => (err ? reject(err) : resolve(value)));
           });
-          expect(sentinel).toBe('preserve');
-          await new Promise((resolve, reject) => {
-            inspector.del(sentinelKey, (err) => (err ? reject(err) : resolve()));
-          });
+          if (sentinel !== sentinelValue) {
+            throw new Error(`Isolated Redis sentinel ownership changed: ${sentinelKey}`);
+          }
+          const sentinelDeleted = await deleteIfValueMatches(sentinelKey, sentinelValue);
+          if (sentinelDeleted !== 1) {
+            throw new Error(`Could not safely remove isolated Redis sentinel: ${sentinelKey}`);
+          }
         }
+      } catch (err) {
+        cleanupErrors.push(err);
       } finally {
-        await new Promise((resolve, reject) => {
-          inspector.quit((err) => (err ? reject(err) : resolve()));
-        });
+        try {
+          await new Promise((resolve, reject) => {
+            inspector.quit((err) => (err ? reject(err) : resolve()));
+          });
+        } catch (err) {
+          cleanupErrors.push(err);
+        }
       }
+    }
+    if (cleanupErrors.length) {
+      throw new AggregateError(cleanupErrors, 'Isolated Redis test cleanup failed');
     }
   });
 
@@ -144,7 +188,20 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
         metadata: { target: deviceId, org, username: 'admin' }
       })
       .attempts(1);
-    job.save((err) => (err ? reject(err) : resolve(job)));
+    job.save((err) => {
+      if (err) return reject(err);
+      createdJobs.add(job);
+      return resolve(job);
+    });
+  });
+
+  test('does not overwrite a pre-existing sentinel key', async () => {
+    const claimResult = await setIfAbsent(sentinelKey, 'other-run');
+    expect(claimResult).toBeNull();
+    const sentinel = await new Promise((resolve, reject) => {
+      inspector.get(sentinelKey, (err, value) => (err ? reject(err) : resolve(value)));
+    });
+    expect(sentinel).toBe(sentinelValue);
   });
 
   test(
@@ -164,9 +221,10 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
         expect(freshJob.data.metadata.sendAttempts).toBeUndefined();
 
         const decision = await legacyReplayJournal.consumePreSendRetryAttempt({
+          store: inspector,
           job: freshJob,
           kueJobId: freshJob.id,
-          deploymentNamespace: `testing:${prefix}`,
+          deploymentNamespace,
           legacyInMemoryAttempts: freshJob.data.metadata.sendAttempts
         });
         expect(decision.allowed).toBe(true);
@@ -185,9 +243,10 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       const fourthJob = await reloadKueJob(jobId);
       expect(fourthJob.data.metadata.sendAttempts).toBeUndefined();
       const fourthDecision = await legacyReplayJournal.consumePreSendRetryAttempt({
+        store: inspector,
         job: fourthJob,
         kueJobId: fourthJob.id,
-        deploymentNamespace: `testing:${prefix}`,
+        deploymentNamespace,
         legacyInMemoryAttempts: fourthJob.data.metadata.sendAttempts
       });
       expect(fourthDecision.allowed).toBe(false);
@@ -197,14 +256,13 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
       expect(await hget(jobKey, 'data')).toBe(originalRawData);
 
       // Removing the Kue job cleans up the narrow counter field automatically
-      await new Promise((resolve, reject) => {
-        fourthJob.remove((err) => (err ? reject(err) : resolve()));
-      });
+      await removeJob(fourthJob);
       expect(await hget(jobKey, legacyReplayJournal.PRE_SEND_ATTEMPTS_HASH_FIELD)).toBeNull();
       await expect(legacyReplayJournal.consumePreSendRetryAttempt({
+        store: inspector,
         job: fourthJob,
         kueJobId: jobId,
-        deploymentNamespace: `testing:${prefix}`,
+        deploymentNamespace,
         legacyInMemoryAttempts: 0
       })).rejects.toMatchObject({
         code: 'PRE_SEND_RETRY_COUNTER_JOB_MISSING'
@@ -239,13 +297,13 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
           legacyReplayJournal.consumePreSendRetryAttempt({
             store: workerClients[0],
             kueJobId: raceJobId,
-            deploymentNamespace: `testing:${prefix}`,
+            deploymentNamespace,
             legacyInMemoryAttempts: 0
           }),
           legacyReplayJournal.consumePreSendRetryAttempt({
             store: workerClients[1],
             kueJobId: raceJobId,
-            deploymentNamespace: `testing:${prefix}`,
+            deploymentNamespace,
             legacyInMemoryAttempts: 0
           })
         ]);
@@ -279,7 +337,7 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
           await expect(legacyReplayJournal.consumePreSendRetryAttempt({
             store: identityClient,
             kueJobId: String(Number(raceJobId) + 1),
-            deploymentNamespace: `testing:${prefix}`,
+            deploymentNamespace,
             legacyInMemoryAttempts: 0
           })).rejects.toMatchObject({
             code: 'PRE_SEND_RETRY_COUNTER_JOB_IDENTITY'
@@ -300,7 +358,7 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
           legacyReplayJournal.consumePreSendRetryAttempt({
             store: client,
             kueJobId: burstJobId,
-            deploymentNamespace: `testing:${prefix}`,
+            deploymentNamespace,
             legacyInMemoryAttempts: 0
           })
         )));
@@ -324,7 +382,7 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
           legacyReplayJournal.consumePreSendRetryAttempt({
             store: client,
             kueJobId: migratedJobId,
-            deploymentNamespace: `testing:${prefix}`,
+            deploymentNamespace,
             legacyInMemoryAttempts: 2
           })
         )));
@@ -355,7 +413,7 @@ suite('Stage 2 isolated scratch Redis: real Kue reload bounded pre-send retry co
         await expect(legacyReplayJournal.consumePreSendRetryAttempt({
           store: workerClients[0],
           kueJobId: corruptJobId,
-          deploymentNamespace: `testing:${prefix}`,
+          deploymentNamespace,
           legacyInMemoryAttempts: 0
         })).rejects.toMatchObject({
           code: 'PRE_SEND_RETRY_COUNTER_CORRUPT'

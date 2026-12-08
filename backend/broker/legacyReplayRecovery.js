@@ -108,6 +108,35 @@ function identityQuery (identity) {
   return Object.fromEntries(IDENTITY_FIELDS.map((field) => [field, identity[field]]));
 }
 
+function buildLegacyReplayRecoveryIdentity ({
+  job,
+  deploymentNamespace,
+  ownerExecutionToken
+} = {}) {
+  const response = job && job.data && job.data.response;
+  const payload = response && response.data && typeof response.data === 'object'
+    ? response.data
+    : response;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new LegacyReplayRecoveryError(
+      'Legacy job response does not contain a recovery operation binding',
+      { code: 'INVALID_RECOVERY_IDENTITY', status: 400 }
+    );
+  }
+  return normalizeIdentity({
+    deploymentNamespace,
+    kueJobId: job && job.id != null ? String(job.id) : null,
+    ownerExecutionToken,
+    organizationId: payload.org,
+    tunnelId: payload.tunnelId,
+    generation: payload.tunnelGeneration,
+    operationId: payload.operationId,
+    action: payload.action,
+    side: payload.side,
+    machineId: payload.machineId
+  });
+}
+
 function getDefaultStores () {
   const recoveryStore = getLegacyReplayRecoveryModel();
   return { recoveryStore, journalStore: getLegacyReplayJournalModel() };
@@ -598,6 +627,7 @@ async function retireLegacyReplayRecovery ({
 module.exports = {
   IDENTITY_FIELDS,
   LegacyReplayRecoveryError,
+  buildLegacyReplayRecoveryIdentity,
   ensureLegacyReplayRecoveryIndex,
   readLegacyReplayRecovery,
   reserveLegacyReplayRecovery,

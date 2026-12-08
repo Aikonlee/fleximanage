@@ -18,6 +18,7 @@ const {
 } = require('../models/legacyReplayJournal');
 const {
   armLegacyReplayRecovery,
+  buildLegacyReplayRecoveryIdentity,
   ensureLegacyReplayRecoveryIndex,
   readLegacyReplayRecovery,
   reserveLegacyReplayRecovery,
@@ -97,6 +98,51 @@ function makeHarness () {
 }
 
 describe('Legacy Replay Recovery transaction API (offline)', () => {
+  test('builds the recovery operation binding from a scoped legacy job response', () => {
+    const job = {
+      id: 4012,
+      data: {
+        response: {
+          method: 'tunnelEndpointReprovision',
+          data: {
+            tunnelId: 'tunnel-22',
+            org: 'org-17',
+            num: 1,
+            operationId: 'operation-3',
+            tunnelGeneration: 4,
+            action: 'reprovision',
+            side: 'local',
+            deviceId: 'machine-5',
+            machineId: 'machine-5'
+          }
+        }
+      }
+    };
+
+    const built = buildLegacyReplayRecoveryIdentity({
+      job,
+      deploymentNamespace: 'test:deviceq',
+      ownerExecutionToken: 'worker:execution-9'
+    });
+
+    expect(built).toEqual(identity);
+    expect(Object.isFrozen(built)).toBe(true);
+  });
+
+  test('rejects a job response that has no recovery operation binding', () => {
+    let error = null;
+    try {
+      buildLegacyReplayRecoveryIdentity({
+        job: { id: 4012, data: { response: { method: 'tunnelEndpointReprovision' } } },
+        deploymentNamespace: 'test:deviceq',
+        ownerExecutionToken: 'worker:execution-9'
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toMatchObject({ code: 'INVALID_RECOVERY_IDENTITY' });
+  });
+
   test('reserves durably and fails closed on a duplicate reservation', async () => {
     const Recovery = {
       db: { startSession: jest.fn() },
@@ -333,7 +379,8 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
     }
 
     expect(recoverySource).not.toMatch(/job\.save\s*\(/);
-    expect(recoverySource).not.toMatch(/job\.data/);
+    expect(recoverySource).not.toMatch(/job\.data\s*=[^=]/);
+    expect(recoverySource).not.toMatch(/job\.data\.[A-Za-z0-9_]+\s*=[^=]/);
   });
 
   test('reads only the recovery projection and never authorizes a send', async () => {

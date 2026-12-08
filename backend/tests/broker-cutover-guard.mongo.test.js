@@ -278,7 +278,18 @@ suite('Cutover Step 1 isolated MongoDB replica-set baseline initialization', () 
       expect(await DispatchCutoverMarker.countDocuments({})).toBe(1);
 
       // Case 2: Real replica-set commit never becomes visible while commitTransaction throws
-      // UnknownTransactionCommitResult -> NEVER aborts or claims rollback, throws COMMIT_UNKNOWN
+      // UnknownTransactionCommitResult -> production NEVER calls abortTransaction() or claims
+      // rollback, and classifies the unproven outcome as CUTOVER_BASELINE_COMMIT_UNKNOWN.
+      //
+      // Driver note: This test intercepts session.commitTransaction() and throws BEFORE invoking
+      // the real MongoDB Node driver commitTransaction(), so the driver's internal transaction
+      // state never transitions out of TRANSACTION_IN_PROGRESS (unlike a real commit attempt,
+      // whose finally block transitions the session to TRANSACTION_COMMITTED even on
+      // UnknownTransactionCommitResult). When production skips explicit safeAbortTransaction()
+      // (commitAttempted === true) and closes the session via safeEndSession(), the driver's
+      // ClientSession.endSession() sees session.inTransaction() === true and auto-aborts the
+      // still-active transaction during cleanup. Wrapping endSession() strictly distinguishes
+      // production-initiated aborts (must be 0) from that driver cleanup auto-abort.
       await Promise.all([
         DispatchCutoverState.deleteMany({}),
         DispatchCutoverMarker.deleteMany({})
@@ -286,18 +297,35 @@ suite('Cutover Step 1 isolated MongoDB replica-set baseline initialization', () 
       cutoverGuard.resetRuntime();
 
       let unknownCommitCalls = 0;
-      let unknownAbortCalls = 0;
+      let unknownProductionAbortCalls = 0;
+      let unknownDriverEndSessionAbortCalls = 0;
+      let unknownEndSessionCalls = 0;
+      let insideEndSession = false;
       const startSessionSpy2 = jest.spyOn(connection, 'startSession')
         .mockImplementationOnce(async (...args) => {
           const session = await origStartSession(...args);
           const origAbort = session.abortTransaction.bind(session);
+          const origEndSession = session.endSession.bind(session);
           session.commitTransaction = async () => {
             unknownCommitCalls += 1;
             throw makeUnknownCommitErr('Simulated lost commit request before primary ack');
           };
           session.abortTransaction = async (...aArgs) => {
-            unknownAbortCalls += 1;
+            if (insideEndSession) {
+              unknownDriverEndSessionAbortCalls += 1;
+            } else {
+              unknownProductionAbortCalls += 1;
+            }
             return origAbort(...aArgs);
+          };
+          session.endSession = async (...eArgs) => {
+            unknownEndSessionCalls += 1;
+            insideEndSession = true;
+            try {
+              return await origEndSession(...eArgs);
+            } finally {
+              insideEndSession = false;
+            }
           };
           return session;
         });
@@ -321,7 +349,9 @@ suite('Cutover Step 1 isolated MongoDB replica-set baseline initialization', () 
       expect(unknownErr.status).toBe(503);
       expect(unknownErr.message).not.toMatch(/Neither DispatchCutoverState nor/i);
       expect(unknownCommitCalls).toBe(5);
-      expect(unknownAbortCalls).toBe(0);
+      expect(unknownProductionAbortCalls).toBe(0);
+      expect(unknownEndSessionCalls).toBe(1);
+      expect(unknownDriverEndSessionAbortCalls).toBe(1);
       expect(await DispatchCutoverState.countDocuments({})).toBe(0);
       expect(await DispatchCutoverMarker.countDocuments({})).toBe(0);
     }

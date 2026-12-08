@@ -130,6 +130,7 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
     const identity = makeIdentity(92002);
     await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });
 
+    const updateSpy = jest.spyOn(Recovery, 'findOneAndUpdate');
     const outcomes = await Promise.allSettled([
       armLegacyReplayRecovery({
         recoveryStore: Recovery,
@@ -144,6 +145,12 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
         expectedVersion: 0
       })
     ]);
+    const retireCalls = updateSpy.mock.calls
+      .filter(([, , options]) => options && !options.session)
+      .map(([, , options]) => options);
+    updateSpy.mockRestore();
+    expect(retireCalls).toHaveLength(1);
+    expect(retireCalls[0].writeConcern).toEqual({ w: 'majority', j: true });
 
     const latest = await Recovery.findOne({
       deploymentNamespace: identity.deploymentNamespace,

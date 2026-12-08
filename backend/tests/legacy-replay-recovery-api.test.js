@@ -1,6 +1,8 @@
 /** @jest-environment node */
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const mongoose = require('mongoose');
 
 const mockMongoConnsFactory = jest.fn(() => {
@@ -297,5 +299,31 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
       identity,
       expectedVersion: 0
     })).rejects.toMatchObject({ code: 'RECOVERY_UNIQUE_INDEX_MISSING' });
+  });
+
+  test('keeps the recovery transaction API unwired from broker, transport, and sync paths', () => {
+    const files = [
+      'expressserver.js',
+      'broker/broker.js',
+      'broker/outboxRelay.js',
+      'websocket/Connections.js',
+      'deviceLogic/sync.js',
+      'deviceLogic/dispatcher.js'
+    ].map((relative) => path.join(__dirname, '..', relative));
+    const recoveryImportPatterns = [
+      /require\(\s*['"][^'"]*legacyReplayRecovery['"]\s*\)/,
+      /from\s*['"][^'"]*legacyReplayRecovery['"]/
+    ];
+
+    for (const file of files) {
+      const source = fs.readFileSync(file, 'utf8');
+      expect({
+        file: path.relative(path.join(__dirname, '..'), file),
+        wired: recoveryImportPatterns.some((pattern) => pattern.test(source))
+      }).toEqual({
+        file: path.relative(path.join(__dirname, '..'), file),
+        wired: false
+      });
+    }
   });
 });

@@ -309,6 +309,39 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
       });
     });
 
+  test('prepares a recovery permit using default model getters when stores are omitted',
+    async () => {
+      const identity = makeIdentity(95001);
+
+      const first = await prepareLegacyReplayRecoveryPermit({ identity });
+      expect(first).toMatchObject({
+        granted: true,
+        outcome: 'granted',
+        reason: 'committed_recovery_claim'
+      });
+      expect(isAuthenticLocalPermit(first.permit, {
+        deploymentNamespace: identity.deploymentNamespace,
+        kueJobId: identity.kueJobId,
+        ownerId: identity.ownerExecutionToken
+      })).toBe(true);
+
+      const persisted = await Recovery.findOne(recoveryQuery(identity)).lean();
+      expect(persisted).toMatchObject({ status: 'armed', version: 1 });
+      expect(persisted.permitMintedAt).toBeInstanceOf(Date);
+
+      expect(await Journal.countDocuments(recoveryQuery(identity))).toBe(1);
+
+      const second = await prepareLegacyReplayRecoveryPermit({ identity });
+      expect(second).toMatchObject({
+        granted: false,
+        outcome: 'denied_duplicate',
+        reason: 'recovery_not_armed_or_already_minted',
+        permit: null
+      });
+      expect(await Journal.countDocuments(recoveryQuery(identity))).toBe(1);
+      expect(await Recovery.countDocuments(recoveryQuery(identity))).toBe(1);
+    });
+
   test('holds an unminted armed recovery and prevents future permit preparation', async () => {
     const identity = makeIdentity(93001);
     await reserveLegacyReplayRecovery({ recoveryStore: Recovery, identity });

@@ -12,6 +12,12 @@ const {
 const {
   mintLegacyReplayPermitForCommittedClaim
 } = require('./legacyReplayJournal');
+const {
+  getLegacyReplayRecoveryModel
+} = require('../models/legacyReplayRecovery');
+const {
+  getLegacyReplayJournalModel
+} = require('../models/legacyReplayJournal');
 
 function denied (reason, extra = {}) {
   return Object.freeze({
@@ -36,16 +42,29 @@ async function prepareLegacyReplayRecoveryPermit ({
   identity,
   now = new Date()
 } = {}) {
-  let current = await readLegacyReplayRecovery({ recoveryStore, identity });
+  const resolvedRecoveryStore = recoveryStore || getLegacyReplayRecoveryModel();
+  const resolvedJournalStore = journalStore || getLegacyReplayJournalModel();
+
+  let current = await readLegacyReplayRecovery({
+    recoveryStore: resolvedRecoveryStore,
+    identity
+  });
   if (!current.found) {
-    const reserved = await reserveLegacyReplayRecovery({ recoveryStore, identity, now });
+    const reserved = await reserveLegacyReplayRecovery({
+      recoveryStore: resolvedRecoveryStore,
+      identity,
+      now
+    });
     if (reserved.status === 'unknown') {
       return denied('reservation_write_unknown', { ambiguous: true });
     }
     if (reserved.status !== 'reserved' && reserved.status !== 'duplicate') {
       return denied('reservation_denied', { status: reserved.status });
     }
-    current = await readLegacyReplayRecovery({ recoveryStore, identity });
+    current = await readLegacyReplayRecovery({
+      recoveryStore: resolvedRecoveryStore,
+      identity
+    });
     if (!current.found) {
       return denied('reservation_not_visible', { ambiguous: true });
     }
@@ -53,20 +72,26 @@ async function prepareLegacyReplayRecoveryPermit ({
 
   if (current.status === 'reserved') {
     const armed = await armLegacyReplayRecovery({
-      recoveryStore,
-      journalStore,
+      recoveryStore: resolvedRecoveryStore,
+      journalStore: resolvedJournalStore,
       connection,
       identity,
       expectedVersion: current.version
     });
     if (armed.status === 'unknown') {
-      const reread = await readLegacyReplayRecovery({ recoveryStore, identity });
+      const reread = await readLegacyReplayRecovery({
+        recoveryStore: resolvedRecoveryStore,
+        identity
+      });
       if (!reread.found || reread.status !== 'armed') {
         return denied('recovery_arm_unknown', { ambiguous: true });
       }
       current = reread;
     } else if (armed.status !== 'armed') {
-      const reread = await readLegacyReplayRecovery({ recoveryStore, identity });
+      const reread = await readLegacyReplayRecovery({
+        recoveryStore: resolvedRecoveryStore,
+        identity
+      });
       if (!reread.found || reread.status !== 'armed') {
         return denied('recovery_arm_denied', { status: armed.status });
       }
@@ -81,8 +106,8 @@ async function prepareLegacyReplayRecoveryPermit ({
   }
 
   return mintLegacyReplayPermitForCommittedClaim({
-    store: journalStore,
-    recoveryStore,
+    store: resolvedJournalStore,
+    recoveryStore: resolvedRecoveryStore,
     deploymentNamespace: identity.deploymentNamespace,
     kueJobId: identity.kueJobId,
     ownerId: identity.ownerExecutionToken,

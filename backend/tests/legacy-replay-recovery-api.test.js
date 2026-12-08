@@ -18,6 +18,7 @@ const {
 } = require('../models/legacyReplayJournal');
 const {
   armLegacyReplayRecovery,
+  ensureLegacyReplayRecoveryIndex,
   reserveLegacyReplayRecovery,
   retireLegacyReplayRecovery
 } = require('../broker/legacyReplayRecovery');
@@ -325,5 +326,35 @@ describe('Legacy Replay Recovery transaction API (offline)', () => {
         wired: false
       });
     }
+  });
+
+  test('ensures the recovery unique index with explicit majority+j and verifies it', async () => {
+    const indexName = 'uniq_deploymentNamespace_kueJobId';
+    const createIndex = jest.fn(async () => indexName);
+    const indexes = jest.fn(async () => [
+      { name: '_id_', key: { _id: 1 } },
+      {
+        name: indexName,
+        key: { deploymentNamespace: 1, kueJobId: 1 },
+        unique: true,
+        sparse: false
+      }
+    ]);
+    const result = await ensureLegacyReplayRecoveryIndex({
+      recoveryStore: {
+        collection: { createIndex, indexes }
+      }
+    });
+
+    expect(createIndex).toHaveBeenCalledWith(
+      { deploymentNamespace: 1, kueJobId: 1 },
+      expect.objectContaining({
+        name: indexName,
+        unique: true,
+        sparse: false,
+        writeConcern: { w: 'majority', j: true }
+      })
+    );
+    expect(result).toEqual({ indexName, verified: true });
   });
 });

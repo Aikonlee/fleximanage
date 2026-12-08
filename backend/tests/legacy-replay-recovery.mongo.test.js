@@ -5,6 +5,10 @@
 // non-default loopback replica-set URI. It never uses the application's default Mongo URI.
 const testUrl = process.env.MONGO_LEGACY_REPLAY_RECOVERY_TEST_URL;
 const { assertExplicitMongoTarget } = require('../broker/outboxRelay');
+const mongoose = require('mongoose');
+const {
+  createLegacyReplayRecoveryModel
+} = require('../models/legacyReplayRecovery');
 
 if (testUrl) {
   assertExplicitMongoTarget(testUrl, { requireIsolatedLoopback: true });
@@ -14,6 +18,7 @@ let connection;
 let Recovery;
 let Journal;
 let armLegacyReplayRecovery;
+let ensureLegacyReplayRecoveryIndex;
 let reserveLegacyReplayRecovery;
 let retireLegacyReplayRecovery;
 
@@ -28,6 +33,7 @@ if (testUrl) {
   Journal = require('../models/legacyReplayJournal').getLegacyReplayJournalModel();
   ({
     armLegacyReplayRecovery,
+    ensureLegacyReplayRecoveryIndex,
     reserveLegacyReplayRecovery,
     retireLegacyReplayRecovery
   } = require('../broker/legacyReplayRecovery'));
@@ -170,4 +176,55 @@ suite('Legacy Replay Recovery isolated loopback MongoDB transaction integration'
     }
     expect(outcomes).toHaveLength(2);
   });
+
+  test('provisions the unique recovery index explicitly with majority+j and verifies it',
+    async () => {
+      const indexConnection = await mongoose.createConnection(testUrl, {
+        monitorCommands: true,
+        serverSelectionTimeoutMS: 5000
+      });
+      const IndexRecovery = createLegacyReplayRecoveryModel(indexConnection);
+      const createIndexes = [];
+      const onCommandStarted = (event) => {
+        if (event.commandName === 'createIndexes') {
+          createIndexes.push(event.command);
+        }
+      };
+      indexConnection.client.on('commandStarted', onCommandStarted);
+      try {
+        await IndexRecovery.collection.drop();
+        const result = await ensureLegacyReplayRecoveryIndex({ recoveryStore: IndexRecovery });
+        expect(result).toEqual({
+          indexName: 'uniq_deploymentNamespace_kueJobId',
+          verified: true
+        });
+
+        const indexes = await IndexRecovery.collection.indexes();
+        const index = indexes.find((entry) =>
+          entry.name === 'uniq_deploymentNamespace_kueJobId'
+        );
+        expect(index).toMatchObject({
+          key: { deploymentNamespace: 1, kueJobId: 1 },
+          unique: true,
+          sparse: false
+        });
+        expect(index.partialFilterExpression).toBeUndefined();
+        expect(index.expireAfterSeconds).toBeUndefined();
+      } finally {
+        indexConnection.client.off('commandStarted', onCommandStarted);
+        await indexConnection.close();
+      }
+
+      expect(createIndexes).toHaveLength(1);
+      const createIndexesCommand = createIndexes[0];
+      expect(createIndexesCommand.writeConcern).toEqual({ w: 'majority', j: true });
+      expect(createIndexesCommand.indexes).toHaveLength(1);
+      const createIndex = createIndexesCommand.indexes[0];
+      expect(createIndex.name).toBe('uniq_deploymentNamespace_kueJobId');
+      expect(createIndex.unique).toBe(true);
+      expect(createIndex.sparse).toBe(false);
+      expect(createIndex.key).toBeInstanceOf(Map);
+      expect(createIndex.key.get('deploymentNamespace')).toBe(1);
+      expect(createIndex.key.get('kueJobId')).toBe(1);
+    });
 });

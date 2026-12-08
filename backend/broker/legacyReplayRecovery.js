@@ -216,6 +216,44 @@ function isUncertainWriteError (err) {
   ));
 }
 
+async function ensureLegacyReplayRecoveryIndex ({ recoveryStore = null } = {}) {
+  const store = recoveryStore || getLegacyReplayRecoveryModel();
+  if (!store || !store.collection || typeof store.collection.createIndex !== 'function') {
+    throw new LegacyReplayRecoveryError('Recovery store is unavailable', {
+      code: 'RECOVERY_STORE_UNAVAILABLE'
+    });
+  }
+  try {
+    await store.collection.createIndex(
+      { deploymentNamespace: 1, kueJobId: 1 },
+      {
+        name: LEGACY_REPLAY_RECOVERY_UNIQUE_INDEX_NAME,
+        unique: true,
+        sparse: false,
+        writeConcern: {
+          w: RECOVERY_WRITE_CONCERN.w,
+          j: RECOVERY_WRITE_CONCERN.j
+        }
+      }
+    );
+  } catch (err) {
+    throw new LegacyReplayRecoveryError('LegacyReplayRecovery index creation failed', {
+      code: 'RECOVERY_INDEX_CREATE_FAILED',
+      status: 503
+    });
+  }
+  await assertUniqueIndex(
+    store,
+    LEGACY_REPLAY_RECOVERY_UNIQUE_INDEX_NAME,
+    ['deploymentNamespace', 'kueJobId'],
+    'LegacyReplayRecovery'
+  );
+  return Object.freeze({
+    indexName: LEGACY_REPLAY_RECOVERY_UNIQUE_INDEX_NAME,
+    verified: true
+  });
+}
+
 async function reserveLegacyReplayRecovery ({
   recoveryStore = null,
   identity,
@@ -527,6 +565,7 @@ async function retireLegacyReplayRecovery ({
 module.exports = {
   IDENTITY_FIELDS,
   LegacyReplayRecoveryError,
+  ensureLegacyReplayRecoveryIndex,
   reserveLegacyReplayRecovery,
   armLegacyReplayRecovery,
   retireLegacyReplayRecovery,

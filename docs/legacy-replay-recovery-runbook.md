@@ -28,6 +28,8 @@ default OFF. This runbook does not authorize a production change.
    - `BROKER_LEGACY_REPLAY_JOURNAL_ENABLED`
    - `BROKER_LEGACY_REPLAY_RECOVERY_ENABLED`
 
+   The dispatch/outbox/cutover models now set `autoIndex: false` and `autoCreate: false` so the flag-OFF startup path cannot create collections or indexes. Before enabling any of those separate features, provision their declared indexes explicitly in a reviewed bootstrap step; do not rely on Mongoose auto-index.
+
 ## Old-worker quiescence evidence
 
 The recovery path must not be enabled while a pre-journal worker can still send. Collect

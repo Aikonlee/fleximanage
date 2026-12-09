@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 
 function resolveBuildRev() {
   try {
-    const sha = execSync('git rev-parse --short HEAD', {
+    const sha = execSync('git rev-parse --short=8 HEAD', {
       stdio: ['ignore', 'pipe', 'ignore']
     }).toString().trim();
     if (sha) return sha;

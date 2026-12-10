@@ -128,14 +128,16 @@ class SwVersionUpdateManager {
      * @param  {Object} newVersions     the validated repository release
      * @return {void}
      */
-  async updateSwLatestVersions (currentVersions, newVersions) {
+  async updateSwLatestVersions (currentVersions, newVersions, options = {}) {
     const { versions, deadline } = newVersions;
     const currentDeadline = currentVersions?.versionDeadline;
     const now = new Date();
-    const pendingDeadline = currentDeadline instanceof Date &&
-      currentDeadline >= now && currentDeadline <= deadline
-      ? currentDeadline
-      : deadline;
+    const pendingDeadline = options.componentOnly === true
+      ? deadline
+      : currentDeadline instanceof Date &&
+        currentDeadline >= now && currentDeadline <= deadline
+        ? currentDeadline
+        : deadline;
     const target = { versions, versionDeadline: pendingDeadline };
 
     try {
@@ -165,7 +167,7 @@ class SwVersionUpdateManager {
       logger.info('Device latest software version updated', {
         params: { version: versions.device, deadline: pendingDeadline }
       });
-      await this.notifyUsers(versions);
+      if (options.notify !== false) await this.notifyUsers(versions);
     } catch (err) {
       logger.error('Device software versions update failed');
     }
@@ -223,11 +225,19 @@ class SwVersionUpdateManager {
         if (isVersionGreaterEquals(installedTarget, deviceVersion)) {
           if (!isVersionGreaterEquals(deviceVersion, installedTarget)) {
             logger.info('Skipping repository device version downgrade');
-          } else if (!isDeepStrictEqual(
-            stored.versions, { ...versions, device: installedTarget }
-          )) {
-            logger.info('Repository component metadata changed without a device upgrade');
+            return;
           }
+
+          const componentOnlyVersions = { ...versions, device: installedTarget };
+          if (isDeepStrictEqual(stored.versions, componentOnlyVersions)) {
+            return;
+          }
+
+          await this.updateSwLatestVersions(
+            stored,
+            { versions: componentOnlyVersions, deadline },
+            { componentOnly: true, notify: false }
+          );
           return;
         }
       }

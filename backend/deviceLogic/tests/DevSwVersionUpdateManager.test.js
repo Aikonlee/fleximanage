@@ -90,16 +90,25 @@ describe('repository polling', () => {
     expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/downgrade/i));
   });
 
-  it('logs and ignores component-only changes', async () => {
+  it('updates component-only release without notifying a device upgrade', async () => {
     const body = release('6.5.19');
     body.components.agent.version = '6.6.2';
     fetchWithRetry.mockResolvedValue(body);
 
     await manager.pollDevSwRepo();
 
-    expect(globalVersion.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(globalVersion.findOneAndUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: current._id, 'versions.device': '6.5.19' }),
+      {
+        $set: {
+          versions: { ...current.versions, agent: '6.6.2', device: '6.5.19' },
+          versionDeadline: deadline
+        }
+      },
+      expect.objectContaining({ upsert: false })
+    );
     expect(devices.aggregate).not.toHaveBeenCalled();
-    expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/component.*changed/i));
+    expect(sendNotifications).not.toHaveBeenCalled();
   });
 
   it.each([null, '', 'invalid deadline', false])('rejects deadline %p', async badDeadline => {

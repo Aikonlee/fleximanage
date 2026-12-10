@@ -3617,7 +3617,7 @@ describe('Cutover Protocol Step 1: Durable monotonic cutover guard & fail-closed
     );
   });
 
-  describe('Copilot findings A & B: sendAttempted ambiguity & mid-job cutover barrier', () => {
+  describe('Cutover guard findings A & B: sendAttempted ambiguity & mid-job cutover barrier', () => {
     test(
       'Finding A: first-task Send Timeout marks ambiguous + requiresSyncBarrier, notifies ' +
       'dispatcher.error immediately, prevents replay without sync, and keeps Send Timeout label',

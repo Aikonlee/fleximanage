@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-TMP_BASE="${TMPDIR:-${HERMES_SCRATCH_DIR:-/tmp}}"
+TMP_BASE="${TMPDIR:-/tmp}"
 TMP_BASE="${TMP_BASE%/}"
 [ -n "$TMP_BASE" ] || TMP_BASE="/tmp"
 mkdir -p "$TMP_BASE"
@@ -148,7 +148,7 @@ for p in \
   ".DS_Store" \
   ".vscode/settings.json" \
   ".idea/workspace.xml" \
-  "audits/codex-trusted-line-vs-deploy.md" \
+  "audits/report-trusted-line-vs-deploy.md" \
   "sbom/backend.cdx.json" \
   "security-fixes.patch"; do
   assert_ignored "$p"

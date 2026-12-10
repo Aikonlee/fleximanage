@@ -2,7 +2,7 @@
 
 const mongoose = require('mongoose');
 
-const testUri = 'mongodb://127.0.0.1:27982/hermes_component_poll_race?directConnection=true';
+const testUri = 'mongodb://127.0.0.1:27982/component_poll_race?directConnection=true';
 const collectionName = 'componentreleaseobservations';
 const optedIn = process.env.COMPONENT_POLL_MONGO_TEST === '1';
 

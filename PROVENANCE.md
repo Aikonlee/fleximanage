@@ -62,5 +62,5 @@
 
 以下归档报告记录了 2026-11-26 静态核查时的状态，仅供追溯该次核查。这两份内部核查归档报告（以及同期历史 `security-fixes.patch` 与 `sbom/` 产物）已从公开分支 tip 中取消跟踪，不再随公开工作树分发（`deploy/` 仍保持公开跟踪）；其完整历史快照仍保留在 Git 历史提交中，可供审计追溯：
 
-- Codex 核查报告（历史归档路径 `audits/codex-trusted-line-vs-deploy.md`，仅留存于 Git 历史与运维本地归档，不存在于公开 tip）
-- Antigravity 核查报告（历史归档路径 `audits/antigravity-trusted-line-vs-deploy.md`，仅留存于 Git 历史与运维本地归档，不存在于公开 tip）
+- 历史核查归档 1（历史路径已从公开 tip 移除，仅留存于 Git 历史与运维本地归档）
+- 历史核查归档 2（历史路径已从公开 tip 移除，仅留存于 Git 历史与运维本地归档）

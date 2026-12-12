@@ -137,6 +137,57 @@ describe('scheduled device upgrades', () => {
     );
   });
 
+  it('queues a due manual schedule with automatic upgrades disabled after the deadline', async () => {
+    configs.get.mockReturnValue(false);
+    const device = {
+      _id: 'manual-device',
+      versions: { device: '6.5.18' },
+      upgradeSchedule: { manual: true, time: now, jobQueued: false, latestTry: null }
+    };
+    devices.aggregate.mockResolvedValue([{ _id: 'org', devices: [device] }]);
+    devices.updateMany.mockResolvedValue({ nModified: 1 });
+    queueUpgradeJobs.mockResolvedValue([{ id: 1 }]);
+
+    await runTask();
+
+    expect(devices.aggregate).toHaveBeenCalledWith([
+      {
+        $match: {
+          $and: [
+            { 'versions.device': { $ne: target } },
+            { 'upgradeSchedule.jobQueued': { $ne: true } },
+            {
+              $or: [
+                { 'upgradeSchedule.latestTry': { $exists: false } },
+                { 'upgradeSchedule.latestTry': null },
+                { 'upgradeSchedule.latestTry': { $lte: new Date('2025-10-06T12:00:00Z') } }
+              ]
+            },
+            { 'upgradeSchedule.manual': true },
+            { 'upgradeSchedule.time': { $lte: now } }
+          ]
+        }
+      },
+      { $group: { _id: '$org', devices: { $push: '$$ROOT' } } }
+    ]);
+    expect(queueUpgradeJobs).toHaveBeenCalledTimes(1);
+    expect(queueUpgradeJobs).toHaveBeenCalledWith([device], 'system', 'org', target);
+    expect(devices.updateMany).toHaveBeenCalledWith(
+      { _id: { $in: [device._id] }, org: 'org' },
+      { $set: { 'upgradeSchedule.jobQueued': true, 'upgradeSchedule.latestTry': now } }
+    );
+  });
+
+  it.each([null, '6.6.bad'])(
+    'does not query manual schedules with an invalid target %p', async version => {
+      configs.get.mockReturnValue(false);
+      await runTask(expiredDeadline, version);
+
+      expect(devices.aggregate).not.toHaveBeenCalled();
+      expect(queueUpgradeJobs).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([null, { versions: {}, versionDeadline: expiredDeadline }])(
     'does not query devices without a valid global target %p', async document => {
       await runTask(expiredDeadline, target, document);

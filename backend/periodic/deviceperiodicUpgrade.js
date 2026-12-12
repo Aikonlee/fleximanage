@@ -67,7 +67,7 @@ class DeviceSwUpgrade {
      */
   periodicDeviceUpgrade () {
     ha.runIfActive(async () => {
-      if (configs.get('automaticDeviceUpgradeEnabled') !== true) return;
+      const automaticUpgradeEnabled = configs.get('automaticDeviceUpgradeEnabled') === true;
 
       try {
         if (!this.devSwUpd) this.devSwUpd = DevSwUpdater.getSwVerUpdaterInstance();
@@ -93,9 +93,7 @@ class DeviceSwUpgrade {
         // prevent sending an update task if was sent within the last 24 hours
         const skipBefore = new Date(now);
         skipBefore.setDate(skipBefore.getDate() - 1);
-        // If the software version deadline has passed, consider devices
-        // regardless of their scheduled time.
-        // Otherwise, upgrade only devices scheduled to this period.
+        // Only automatic upgrades can bypass the schedule after the deadline.
         // This is done only if there is no pending previous upgrade
         // jobs already in the devices' queue.
         const query = {
@@ -111,7 +109,10 @@ class DeviceSwUpgrade {
             }
           ]
         };
-        if (versionDeadline >= now) {
+        if (!automaticUpgradeEnabled) {
+          query.$and.push({ 'upgradeSchedule.manual': true });
+        }
+        if (!automaticUpgradeEnabled || versionDeadline >= now) {
           query.$and.push({ 'upgradeSchedule.time': { $lte: new Date(now) } });
         }
 

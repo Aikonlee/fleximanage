@@ -1059,6 +1059,7 @@ class DevicesService {
         $set: {
           upgradeSchedule: {
             time: devicesUpgradeRequest.date,
+            manual: true,
             latestTry: null,
             jobQueued: false
           }
@@ -1084,6 +1085,7 @@ class DevicesService {
         $set: {
           upgradeSchedule: {
             time: deviceUpgradeRequest.date,
+            manual: true,
             latestTry: null,
             jobQueued: false
           }

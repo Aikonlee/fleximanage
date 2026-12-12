@@ -49,7 +49,7 @@ describe('scheduled device upgrade safety gate', () => {
     ['default', undefined],
     ['explicit false', 'false'],
     ['explicit true without release verification', 'true']
-  ])('blocks %s before any upgrade work on the HA leader', async (_label, setting) => {
+  ])('restricts %s to due manual schedules on the HA leader', async (_label, setting) => {
     delete process.env.AUTOMATIC_DEVICE_UPGRADE_ENABLED;
     if (setting !== undefined) process.env.AUTOMATIC_DEVICE_UPGRADE_ENABLED = setting;
 
@@ -66,11 +66,17 @@ describe('scheduled device upgrade safety gate', () => {
       versionDeadline: new Date('2025-10-06T00:00:00Z')
     });
     updater.getSwVerUpdaterInstance.mockReturnValue({ getLatestSwVersions });
-    devices.aggregate.mockResolvedValue([
-      { _id: 'org', devices: [{ _id: 'device', versions: { device: '6.5.18' } }] }
-    ]);
-    queueUpgradeJobs.mockResolvedValue([{ id: 1 }]);
-    devices.updateMany.mockResolvedValue({ nModified: 1 });
+    const ordinarySchedule = {
+      _id: 'device',
+      versions: { device: '6.5.18' },
+      upgradeSchedule: { time: new Date('2025-10-05T00:00:00Z'), jobQueued: false }
+    };
+    devices.aggregate.mockImplementation(async ([{ $match }]) => {
+      const manualFilter = $match.$and.find(filter => 'upgradeSchedule.manual' in filter);
+      const matches = !manualFilter ||
+        ordinarySchedule.upgradeSchedule.manual === manualFilter['upgradeSchedule.manual'];
+      return matches ? [{ _id: 'org', devices: [ordinarySchedule] }] : [];
+    });
 
     task.start();
     const [, run] = periodic.registerTask.mock.lastCall;
@@ -79,9 +85,12 @@ describe('scheduled device upgrade safety gate', () => {
     const [runAsLeader] = ha.runIfActive.mock.lastCall;
     await runAsLeader();
 
-    expect(getLatestSwVersions).not.toHaveBeenCalled();
-    expect(updater.getSwVerUpdaterInstance).not.toHaveBeenCalled();
-    expect(devices.aggregate).not.toHaveBeenCalled();
+    expect(getLatestSwVersions).toHaveBeenCalledTimes(1);
+    expect(devices.aggregate).toHaveBeenCalledTimes(1);
+    expect(devices.aggregate.mock.lastCall[0][0].$match.$and).toEqual(expect.arrayContaining([
+      { 'upgradeSchedule.manual': true },
+      { 'upgradeSchedule.time': { $lte: expect.any(Date) } }
+    ]));
     expect(queueUpgradeJobs).not.toHaveBeenCalled();
     expect(devices.updateMany).not.toHaveBeenCalled();
     expect(configs.get('automaticDeviceUpgradeEnabled')).toBe(false);

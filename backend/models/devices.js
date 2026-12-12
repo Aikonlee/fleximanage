@@ -833,6 +833,10 @@ const QOSTrafficMapSchema = new Schema({
  * Version Upgrade Database Schema
  */
 const versionUpgradeSchema = new Schema({
+  manual: {
+    type: Boolean,
+    default: false
+  },
   // timestamp
   time: {
     type: Date,

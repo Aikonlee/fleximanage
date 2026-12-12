@@ -282,6 +282,14 @@ const configEnv = {
     gtmTag: '',
     // Config sent to client to save JWT token in SessionStorage (if true) or LocalStorage (if false)
     jwtInSessionStorage: false,
+    // Guarded tunnel self-healing controller. Disabled by default.
+    tunnelSelfHealing: false,
+    tunnelSelfHealingInterval: 60000,
+    tunnelSelfHealingFailureThreshold: 3,
+    tunnelSelfHealingCooldown: 300000,
+    tunnelSelfHealingMaxAttempts: 2,
+    tunnelSelfHealingAllowAgentRestart: false,
+    tunnelSelfHealingAllowlist: '',
     // Phase 1 broker pre-dispatch fence (Mongo authoritative opId/revision CAS + metadata-only Kue
     // payloads). Strictly OFF by default until subsequent phases complete acceptance gates.
     brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true',
@@ -524,6 +532,17 @@ class Configs {
       combinedConfig.webHookRegisterDeviceUrl;
     combinedConfig.webHookRegisterDeviceSecret = process.env.WEBHOOK_REGISTER_DEVICE_KEY ||
       combinedConfig.webHookRegisterDeviceSecret;
+
+    if (process.env.TUNNEL_SELF_HEALING !== undefined) {
+      combinedConfig.tunnelSelfHealing = process.env.TUNNEL_SELF_HEALING === 'true';
+    }
+    if (process.env.TUNNEL_SELF_HEALING_ALLOW_AGENT_RESTART !== undefined) {
+      combinedConfig.tunnelSelfHealingAllowAgentRestart =
+        process.env.TUNNEL_SELF_HEALING_ALLOW_AGENT_RESTART === 'true';
+    }
+    if (process.env.TUNNEL_SELF_HEALING_ALLOWLIST !== undefined) {
+      combinedConfig.tunnelSelfHealingAllowlist = process.env.TUNNEL_SELF_HEALING_ALLOWLIST;
+    }
 
     // Enabling automatic upgrades requires a separately reviewed release capability
     // that verifies the published APT repository signature and target package version.

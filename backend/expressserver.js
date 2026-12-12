@@ -70,6 +70,7 @@ const deviceSwVersion = require('./periodic/deviceSwVersion')();
 const deviceSwUpgrade = require('./periodic/deviceperiodicUpgrade')();
 const notifyUsers = require('./periodic/notifyUsers')();
 const releasePendingTunnels = require('./periodic/releasePendingTunnels')();
+const tunnelSelfHealing = require('./periodic/tunnelSelfHealing');
 const appRules = require('./periodic/appRules')();
 const applications = require('./periodic/applications')();
 const statusesInDb = require('./periodic/statusesInDb')();
@@ -601,6 +602,7 @@ class ExpressServer {
     applications.start();
     statusesInDb.start();
     releasePendingTunnels.start();
+    tunnelSelfHealing.start();
     componentReleasePoller.start();
   }
 

@@ -826,9 +826,11 @@ class NotificationsManager {
       logger.warn('Failed to get organization IDs with pending notifications', {
         params: { err: err.message }
       });
+      return;
     }
     // Notify users only if there are unread notifications
     for (const orgID of orgIDs) {
+      let notificationIds;
       try {
         const orgNotificationsConf = await notificationsConf.findOne({ org: orgID }).lean();
         if (!orgNotificationsConf) continue;
@@ -845,6 +847,9 @@ class NotificationsManager {
 
         // Filter out notifications where the device has been deleted
         const existingDevicesMessages = messages.filter(message => message.targets.deviceId);
+
+        if (!existingDevicesMessages.length) continue;
+        notificationIds = existingDevicesMessages.map(message => message._id);
 
         const uiServerUrl = configs.get('uiServerUrl', 'list');
         const { notificationsPageInfo, orgInfo, accountInfo } = await this.getInfoForEmail(
@@ -868,8 +873,7 @@ class NotificationsManager {
           ${notificationsPageInfo}
           ${accountInfo}
           ${orgInfo}
-          <p style="font-size:16px"> Further to this email,
-          all Notifications in your Account have been set to status Read.
+          <p style="font-size:16px"> Only the notifications listed above will be marked as read.
           <br>To view the notifications, please check the
           ${uiServerUrl.length > 1
             ? ' Notifications '
@@ -898,24 +902,25 @@ class NotificationsManager {
         );
 
         logger.info('A daily notifications summary email has been sent', {
-          params: { emailAddresses: emailAddresses }
+          params: { organization: orgID, recipientCount: emailAddresses.length }
         });
       } catch (err) {
         logger.warn('Failed to notify users about pending notifications', {
           params: { err: err.message, organization: orgID }
         });
+        continue;
       }
-    }
-    try {
-      // Set status 'read' to all notifications
-      await notificationsDb.updateMany(
-        { status: 'unread' },
-        { $set: { status: 'read' } }
-      );
-    } catch (err) {
-      logger.warn('Failed to set status read to all notifications', {
-        params: { err: err.message }
-      });
+
+      try {
+        await notificationsDb.updateMany(
+          { org: orgID, status: 'unread', _id: { $in: notificationIds } },
+          { $set: { status: 'read' } }
+        );
+      } catch (err) {
+        logger.warn('Failed to mark emailed notifications as read', {
+          params: { err: err.message, organization: orgID }
+        });
+      }
     }
   }
 

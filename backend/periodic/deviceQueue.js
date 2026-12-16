@@ -16,6 +16,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const configs = require('../configs')();
+const logger = require('../logging/logging')({ module: module.filename, type: 'periodic' });
 const periodic = require('./periodic')();
 const ha = require('../utils/highAvailability')(configs.get('redisUrl'));
 const deviceQueues = require('../utils/deviceQueue')(
@@ -68,14 +69,24 @@ class DeviceQueues {
      * @return {void}
      */
   periodicCheckJobs (isStart = false) {
-    ha.runIfActive(() => {
+    ha.runIfActive(async () => {
       // Delete days old jobs
       const { jobRetainTimeout, oldWaitingJobsTimeout } = this.taskInfo;
       // On start remove any active job, since it lost all data, it will never be resolved
-      deviceQueues.failedJobs('active', (isStart) ? 0 : oldWaitingJobsTimeout);
-      deviceQueues.removeJobs('complete', jobRetainTimeout);
-      deviceQueues.removeJobs('failed', jobRetainTimeout);
-      deviceQueues.removeJobs('inactive', jobRetainTimeout);
+      const states = ['active', 'complete', 'failed', 'inactive'];
+      const results = await Promise.allSettled(states.map(async state => {
+        if (state === 'active') {
+          return deviceQueues.failedJobs(state, isStart ? 0 : oldWaitingJobsTimeout);
+        }
+        return deviceQueues.removeJobs(state, jobRetainTimeout);
+      }));
+      results.forEach((result, index) => {
+        if (result.status === 'rejected') {
+          logger.error('Device queue cleanup failed', {
+            params: { state: states[index], err: result.reason?.message || String(result.reason) }
+          });
+        }
+      });
     });
   }
 }

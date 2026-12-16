@@ -46,7 +46,7 @@ class Mailer {
       const service = configs.get('mailerService');
       const user = configs.get('mailerUser');
       const pass = configs.get('mailerPassword');
-      const transportOptions = { logger: logger, debug: true };
+      const transportOptions = {};
       // A well-known service (e.g. 'gmail') supplies its own host/port/secure
       // settings, so mailerHost/mailerPort are only used without one.
       if (service) {
@@ -140,12 +140,26 @@ class Mailer {
       The request must be sent from the email of the account owner
       that opened the account on flexiWAN..</p>`;
 
+    const logFailure = (error) => {
+      // Provider messages and subjects can contain addresses or message content.
+      const code = error?.code;
+      const safeCode = typeof code === 'number' ||
+        (typeof code === 'string' && /^[A-Z0-9_-]{1,40}$/.test(code));
+      logger.error('Send mail error', {
+        params: {
+          provider: this.provider,
+          recipientCount: Array.isArray(to)
+            ? to.length
+            : String(to || '').split(',').filter(Boolean).length,
+          code: safeCode ? code : 'UNKNOWN'
+        }
+      });
+    };
+
     if (this.provider === 'wecom') {
       return this.sendMailWecom(to, subject, fullHtml)
         .catch((error) => {
-          logger.error('Send mail error', {
-            params: { provider: 'wecom', to: to, subject: subject, error: error.message }
-          });
+          logFailure(error);
           throw error;
         });
     }
@@ -172,7 +186,7 @@ class Mailer {
       this.smtpTransport.sendMail(mailOptions, (error, response) => {
         let success = true;
         if (error) {
-          logger.error('Send mail error', { params: { mailOptions: mailOptions, error: error } });
+          logFailure(error);
           success = false;
         }
         this.smtpTransport.close();

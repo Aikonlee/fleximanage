@@ -61,14 +61,18 @@ class HighAvailability {
   }
 
   runIfActive (func) {
-    this.leader.isLeader((err, isLeader) => {
+    this.leader.isLeader(async (err, isLeader) => {
       if (err) {
         logger.error('HighAvailability isLeader error', {
           params: { err: err.message }
         });
-      } else {
-        if (isLeader) {
-          func();
+      } else if (isLeader) {
+        try {
+          await func();
+        } catch (error) {
+          logger.error('HighAvailability active task failed', {
+            params: { err: error?.message || String(error) }
+          });
         }
       }
     });

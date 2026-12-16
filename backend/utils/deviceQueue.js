@@ -392,7 +392,7 @@ class DeviceQueues {
         } else {
           pause();
         };
-      });
+      }).catch(reject);
     });
   }
 
@@ -475,11 +475,7 @@ class DeviceQueues {
                 new Error('DeviceQueues: Iteration error, state=' + state + ', err=' + err)
               );
             }
-            for (const job of jobs) {
-              if (limit > 0 && done >= limit) break;
-              if (callback(job)) done += 1;
-            };
-            resolve();
+            resolve(jobs);
           };
           // if jobs are removed after single batch iteration
           // we need to start a new iteration shifted by the number of deleted jobs
@@ -515,19 +511,19 @@ class DeviceQueues {
             chunkFrom += loopDelta
           ) {
             if (limit > 0 && done >= limit) break;
-            await singleBatchIteration(
+            const jobs = await singleBatchIteration(
               Math.max(chunkFrom, from),
               Math.min(chunkFrom + CHUNK_SIZE - 1, to)
             );
+            for (const job of jobs) {
+              if (limit > 0 && done >= limit) break;
+              if (await callback(job)) done += 1;
+            }
             await this.setImmediatePromise();
           };
           resolve();
         })
-        .catch((err) => {
-          return reject(
-            new Error('DeviceQueues: Get count error, state=' + state + ', err=' + err)
-          );
-        });
+        .catch(reject);
     });
   }
 
@@ -586,7 +582,7 @@ class DeviceQueues {
         if (orgJob.data.metadata.org === org && (!filters || passFilters(jobObj, filters))) {
           if (skipped < skip) skipped += 1;
           else {
-            if (callback(orgJob)) return true; // job done
+            return callback(orgJob);
           }
         }
         return false;
@@ -607,15 +603,13 @@ class DeviceQueues {
    * @param  {integer}    id Job ID
    * @param  {Callback}   callback callback to be called per job
    */
-  getOneJob (id, callback) {
-    return new Promise((resolve, reject) => {
-      kue.Job.get(id, (err, job) => {
-        if (err) return reject(err);
-        const result = callback(job);
-        if (result.error) reject(new Error(result.message));
-        resolve(job);
-      });
+  async getOneJob (id, callback) {
+    const job = await new Promise((resolve, reject) => {
+      kue.Job.get(id, (err, job) => err ? reject(err) : resolve(job));
     });
+    const result = await callback(job);
+    if (result?.error) throw new Error(result.message);
+    return job;
   }
 
   /**
@@ -626,21 +620,18 @@ class DeviceQueues {
      * @return {void}
      */
   async iterateJobsIdsByOrg (org, jobIDs, callback) {
-    const promises = [];
-    jobIDs.forEach(async (id) => {
-      promises.push(this.getOneJob(id, (job) => {
-        if (!job) {
-          return { error: true, message: `Job ${id} not found` };
-        }
-        if (!(job.data.metadata.org === org)) {
-          return { error: true, message: 'Job not found in org' };
-        }
-        callback(job);
-        return { error: false, message: '' };
-      }));
+    return Promise.all(jobIDs.map(id => this.getOneJob(id, (job) => {
+      if (!job) throw new Error(`Job ${id} not found`);
+      if (job.data.metadata.org !== org) throw new Error('Job not found in org');
+      return callback(job);
+    })));
+  }
+
+  async removeJob (job) {
+    await new Promise((resolve, reject) => {
+      job.remove(err => err ? reject(err) : resolve());
     });
-    const results = await Promise.all(promises);
-    return results;
+    await this.callRemoveRegisteredCallback(job.data.response.method, job);
   }
 
   /**
@@ -651,11 +642,7 @@ class DeviceQueues {
      */
   async removeJobIdsByOrg (org, jobIDs) {
     try {
-      await this.iterateJobsIdsByOrg(org, jobIDs, async (job) => {
-        const removedJob = await job.remove(function (err) { if (err) throw err; });
-        const { method } = removedJob.data.response;
-        this.callRemoveRegisteredCallback(method, removedJob);
-      });
+      await this.iterateJobsIdsByOrg(org, jobIDs, job => this.removeJob(job));
     } catch (err) {
       logger.warn('Encountered an error while removing jobs', {
         params: { org: org, jobIDs: jobIDs, err: err.message }
@@ -675,9 +662,7 @@ class DeviceQueues {
     try {
       const isDelete = true;
       await this.iterateJobsByOrg(org, 'all', async (job) => {
-        const removedJob = await job.remove(err => { if (err) throw err; });
-        const { method } = removedJob.data.response;
-        this.callRemoveRegisteredCallback(method, removedJob);
+        await this.removeJob(job);
         return true;
       }, 0, -1, 'asc', 0, -1, filters, isDelete, devicesByMachineId);
     } catch (err) {
@@ -767,11 +752,10 @@ class DeviceQueues {
       const now = new Date().getTime();
       await this.iterateJobs(state, async (job) => {
         if (now - job.created_at > createdBefore) {
-          const removedJob = await job.remove(function (err) { if (err) throw err; });
-          const { method } = removedJob.data.response;
-          this.callRemoveRegisteredCallback(method, removedJob);
+          await this.removeJob(job);
+          return true;
         }
-      });
+      }, null, 0, -1, 'asc', -1, true);
     } catch (err) {
       logger.warn('Encountered an error while removing old jobs', {
         params: { state: state, createdBefore: createdBefore, err: err.message }
@@ -792,12 +776,14 @@ class DeviceQueues {
       const now = new Date().getTime();
       await this.iterateJobs(state, async (job) => {
         if (now - job.created_at > createdBefore) {
-          const failedJob = await job.failed(function (err) { if (err) throw err; });
-          await job.error('Error: Dangle Waiting');
-          const { method } = failedJob.data.response;
-          this.callErrorRegisteredCallback(method, failedJob);
+          await new Promise((resolve, reject) => {
+            job.failed(err => err ? reject(err) : resolve());
+          });
+          job.error('Error: Dangle Waiting');
+          await this.callErrorRegisteredCallback(job.data.response.method, job);
+          return true;
         }
-      });
+      }, null, 0, -1, 'asc', -1, true);
     } catch (err) {
       logger.warn('Encountered an error while setting failure for old jobs', {
         params: { state: state, createdBefore: createdBefore, err: err.message }

@@ -91,6 +91,81 @@ test('failed transition rejects cleanup without firing the error callback', asyn
   expect(queue.callErrorRegisteredCallback).not.toHaveBeenCalled();
 });
 
+const cleanupCases = [999, 1000, 1001, 1500].flatMap(count =>
+  ['all expired', 'mixed expiry'].flatMap(expiry =>
+    ['removeJobs', 'failedJobs'].map(cleanup => [cleanup, count, expiry])
+  )
+);
+
+test.each(cleanupCases)(
+  '%s processes every due job once (%i jobs, %s)',
+  async (cleanup, count, expiry) => {
+    const now = Date.now();
+    const jobs = Array.from({ length: count }, (_, id) => {
+      const due = expiry === 'all expired' || id % 2 === 0;
+      return {
+        id,
+        created_at: due ? now - 1000 : now,
+        data: { metadata: { org: 'org' }, response: { method: 'test' } },
+        remove: jest.fn(),
+        failed: jest.fn(),
+        error: jest.fn()
+      };
+    });
+    const activeJobs = jobs.slice();
+    jobs.forEach(job => {
+      job.remove.mockImplementation(callback => {
+        activeJobs.splice(activeJobs.indexOf(job), 1);
+        callback(null);
+      });
+      job.failed.mockImplementation(callback => {
+        activeJobs.splice(activeJobs.indexOf(job), 1);
+        callback(null);
+      });
+    });
+    queue.getCount = async () => activeJobs.length;
+    Job.rangeByState.mockImplementation((state, from, to, dir, callback) => {
+      expect(state).toBe('active');
+      const orderedJobs = dir === 'desc' ? activeJobs.slice().reverse() : activeJobs;
+      callback(null, orderedJobs.slice(from, to + 1));
+    });
+    queue.callRemoveRegisteredCallback = jest.fn();
+    queue.callErrorRegisteredCallback = jest.fn();
+
+    if (cleanup === 'removeJobs') {
+      await queue.removeJobs('active', 500);
+    } else {
+      await queue.failedJobs('active', 500);
+    }
+
+    const dueJobs = Array.from({ length: count }, (_, id) => id)
+      .filter(id => expiry === 'all expired' || id % 2 === 0);
+    const nonDueJobs = activeJobs.map(job => job.id);
+    expect(nonDueJobs).toEqual(
+      Array.from({ length: count }, (_, id) => id)
+        .filter(id => expiry === 'mixed expiry' && id % 2 !== 0)
+    );
+    for (const job of jobs) {
+      const due = expiry === 'all expired' || job.id % 2 === 0;
+      expect(job.remove).toHaveBeenCalledTimes(
+        cleanup === 'removeJobs' && due ? 1 : 0
+      );
+      expect(job.failed).toHaveBeenCalledTimes(
+        cleanup === 'failedJobs' && due ? 1 : 0
+      );
+      expect(job.error).toHaveBeenCalledTimes(
+        cleanup === 'failedJobs' && due ? 1 : 0
+      );
+    }
+    expect(queue.callRemoveRegisteredCallback).toHaveBeenCalledTimes(
+      cleanup === 'removeJobs' ? dueJobs.length : 0
+    );
+    expect(queue.callErrorRegisteredCallback).toHaveBeenCalledTimes(
+      cleanup === 'failedJobs' ? dueJobs.length : 0
+    );
+  }
+);
+
 test('partial bulk deletion reports failure and only calls back for removed jobs', async () => {
   const other = { ...job, id: 2, remove: jest.fn() };
   Job.get.mockImplementation((id, cb) => cb(null, id === 1 ? job : other));

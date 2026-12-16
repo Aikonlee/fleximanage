@@ -467,7 +467,7 @@ class DeviceQueues {
       let done = 0;
 
       // Define single batch Iteration
-      const singleBatchIteration = (batchFrom, batchTo) => {
+      const singleBatchIteration = (batchFrom, batchTo, adjustForDeletes = true) => {
         return new Promise((resolve, reject) => {
           const handleFunc = (err, jobs) => {
             if (err) {
@@ -481,7 +481,7 @@ class DeviceQueues {
           // we need to start a new iteration shifted by the number of deleted jobs
           let getJobsFrom = batchFrom;
           let getJobsTo = batchTo;
-          if (isDelete) {
+          if (isDelete && adjustForDeletes) {
             getJobsTo = getJobsTo - done;
             getJobsFrom = getJobsFrom - done;
           }
@@ -499,6 +499,29 @@ class DeviceQueues {
         .then(async (count) => {
           if (from < 0) from = (count > -from) ? (count + from) : 0;
           if (to < 0) to = (count > -to) ? (count + to) : 0;
+          if (isDelete && dir === 'asc') {
+            let nextFrom = from;
+            let remaining = Math.max(0, to - from + 1);
+            while (remaining > 0) {
+              if (limit > 0 && done >= limit) break;
+              const batchTo = nextFrom + Math.min(CHUNK_SIZE, remaining) - 1;
+              const jobs = await singleBatchIteration(nextFrom, batchTo, false);
+              if (jobs.length === 0) break;
+
+              const previousDone = done;
+              for (const job of jobs) {
+                if (limit > 0 && done >= limit) break;
+                if (await callback(job)) done += 1;
+              }
+
+              const deleted = done - previousDone;
+              remaining -= jobs.length;
+              nextFrom += jobs.length - deleted;
+              await this.setImmediatePromise();
+            }
+            return resolve();
+          }
+
           let loopFrom = from;
           let loopDelta = CHUNK_SIZE;
           if (dir === 'desc') {

@@ -377,6 +377,47 @@ test('devicesIdPUT allows explicitly rotating or clearing ospf.key without retur
   });
 });
 
+test.each([
+  ['policies', { firewall: { policy: '507f1f77bcf86cd799439099' } }],
+  ['applications', [{ app: '507f1f77bcf86cd799439099', status: 'installed' }]]
+])('devicesIdPUT rejects cross-tenant %s references', async (field, value) => {
+  const findOneSpy = jest.spyOn(devices, 'findOne');
+  const updateSpy = jest.spyOn(devices, 'findOneAndUpdate');
+
+  const result = await DevicesService.devicesIdPUT(
+    { id: deviceId, [field]: value },
+    { user, server: 'https://localhost:3443' },
+    { setHeader: jest.fn() }
+  );
+
+  expect(result.code).toBe(400);
+  expect(result.error).toMatch(/cannot be changed through device update/);
+  expect(getAccessTokenOrgList).not.toHaveBeenCalled();
+  expect(findOneSpy).not.toHaveBeenCalled();
+  expect(updateSpy).not.toHaveBeenCalled();
+});
+
+test('devicesIdPUT accepts a same-org edit without relationship fields', async () => {
+  const orig = makeStoredDevice();
+  jest.spyOn(devices, 'findOne').mockImplementation(() => chainQuery(orig));
+
+  let persistedUpdate;
+  jest.spyOn(devices, 'findOneAndUpdate').mockImplementation((filter, update) => {
+    expect(filter.org).toEqual({ $in: [orgId] });
+    persistedUpdate = update.$set;
+    return chainQuery({ ...orig, ...update.$set });
+  });
+
+  const result = await DevicesService.devicesIdPUT(
+    { id: deviceId, name: 'edge-updated' },
+    { user, server: 'https://localhost:3443' },
+    { setHeader: jest.fn() }
+  );
+
+  expect(result.code).toBe(200);
+  expect(persistedUpdate.name).toBe('edge-updated');
+});
+
 test('devicesIdRoutingOSPFPUT never echoes ospf.key, preserves stored key when omitted, and matches GET projection', async () => {
   const storedDevice = makeStoredDevice();
   storedDevice.ospf = {

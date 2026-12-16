@@ -33,6 +33,23 @@ const logger = require('../logging/logging')({ module: module.filename, type: 'r
 const getUserOrganizations = async (user, offset = 0, limit = 0, accountId = null) => {
   if ((!accountId && !user?.defaultAccount?._id) || !user._id) return [];
 
+  if (user.accessToken) {
+    try {
+      const orgIds = await getAccessTokenOrgList(user);
+      if (orgIds.length === 0) return {};
+      const resultSet = {};
+      const orgs = await organizations.find({
+        _id: { $in: orgIds },
+        account: user.defaultAccount._id
+      }).skip(offset).limit(limit);
+      orgs.forEach((entry) => { resultSet[entry._id] = entry; });
+      return resultSet;
+    } catch (err) {
+      logger.error('Error getting user organizations', { params: { reason: err.message } });
+      return [];
+    }
+  }
+
   /* Organizations permitted are:
        - If user has account permissions, get all account organizations
        - If user has group permissions, get all accounts for this group
@@ -274,8 +291,10 @@ const getAccessTokenOrgList = async (
       }
     } else {
       if (!orgId) {
-        // 5. No access token return user orgId if no orgId found
-        return user.defaultOrg ? [user.defaultOrg._id.toString()] : [];
+        // 5. For UI users, validate the default org for the requested access level.
+        if (!user.defaultOrg) return [];
+        return await validateOrgAccess(
+          user, 'organization', user.defaultOrg._id.toString(), isModify);
       } else {
         // 6. For UI token, orgId must not be specified when orgRequired
         throw new Error('Organization query parameter is only available in Access Key');
@@ -313,6 +332,17 @@ const getAccessTokenOrgList = async (
  */
 const getUserAccounts = async (user, offset = 0, limit = 0) => {
   if (!user._id) return [];
+
+  if (user.accessToken) {
+    if (user.tokenTo !== 'account' || !user.defaultAccount?._id) return [];
+    const account = user.defaultAccount;
+    const accounts = [{
+      _id: account._id.toString(),
+      name: account.name,
+      forceMfa: account.forceMfa
+    }];
+    return accounts.slice(offset, limit > 0 ? offset + limit : undefined);
+  }
 
   const resultSet = {};
   try {

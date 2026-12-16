@@ -532,7 +532,7 @@ router.route('/verify-account')
           return next(createError(500, 'Verification Error'));
         }
         if (existing && existing.state === 'verified') {
-          return res.status(200).json({ status: 'account already verified' });
+          return res.status(200).json({ status: 'account verified' });
         }
         return next(createError(500, 'Verification Error'));
       })

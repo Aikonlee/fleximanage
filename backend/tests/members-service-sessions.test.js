@@ -197,6 +197,15 @@ describe('membersIdPUT', () => {
     expect(membership.findOneAndUpdate).not.toHaveBeenCalled();
     expect(authSessions.revokeAll).not.toHaveBeenCalled();
   });
+
+  test('rejects API credentials before membership checks or writes', async () => {
+    const result = await MembersService.membersIdPUT(request(), {
+      user: { ...caller, accessToken: true, tokenTo: 'organization' }
+    });
+    expect(result.code).toBe(403);
+    expect(membership.findOne).not.toHaveBeenCalled();
+    expect(membership.findOneAndUpdate).not.toHaveBeenCalled();
+  });
 });
 
 describe('membersIdDELETE', () => {
@@ -254,6 +263,15 @@ describe('membersIdDELETE', () => {
     expect(membership.deleteOne).not.toHaveBeenCalled();
     expect(authSessions.revokeAll).not.toHaveBeenCalled();
   });
+
+  test('rejects API credentials before reading or deleting memberships', async () => {
+    const result = await MembersService.membersIdDELETE({ id: String(membershipId) }, {
+      user: { ...caller, accessToken: true, tokenTo: 'group' }
+    });
+    expect(result.code).toBe(403);
+    expect(membership.findOne).not.toHaveBeenCalled();
+    expect(membership.deleteOne).not.toHaveBeenCalled();
+  });
 });
 
 describe('membersPOST', () => {
@@ -310,6 +328,16 @@ describe('membersPOST', () => {
       { user: caller, restUiUrl: 'https://ui.invalid' });
     expect(result.code).toBe(201);
     expect(authSessions.revokeAll).not.toHaveBeenCalled();
+  });
+
+  test('rejects API credentials before member validation or creation', async () => {
+    const result = await MembersService.membersPOST(request('new@example.invalid'), {
+      user: { ...caller, accessToken: true, tokenTo: 'organization' },
+      restUiUrl: 'https://ui.invalid'
+    });
+    expect(result.code).toBe(403);
+    expect(membership.create).not.toHaveBeenCalled();
+    expect(dbSession.startTransaction).not.toHaveBeenCalled();
   });
 });
 

@@ -199,6 +199,40 @@ beforeEach(() => {
 });
 
 describe('open-registration hardening', () => {
+  test('verify-account returns the same success response for repeat clicks', async () => {
+    User.findOneAndUpdate
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ _id: 'verified-user' });
+    User.findById.mockResolvedValueOnce({
+      _id: 'verified-user',
+      state: 'verified',
+      emailTokens: { verify: '' }
+    });
+
+    const first = makeRes();
+    const firstNext = makeNext();
+    await handler('/verify-account', 'post')(
+      { body: { id: 'verified-user', token: 'verify-token' } },
+      first,
+      firstNext
+    );
+
+    const repeat = makeRes();
+    const repeatNext = makeNext();
+    await handler('/verify-account', 'post')(
+      { body: { id: 'verified-user', token: 'verify-token' } },
+      repeat,
+      repeatNext
+    );
+
+    expect(first.statusCode).toBe(200);
+    expect(repeat.statusCode).toBe(200);
+    expect(first.body).toEqual({ status: 'account verified' });
+    expect(repeat.body).toEqual(first.body);
+    expect(firstNext).not.toHaveBeenCalled();
+    expect(repeatNext).not.toHaveBeenCalled();
+  });
+
   test('duplicate email registration returns identical 200 response, aborts tx, and logs warn',
     async () => {
       // 1) Baseline successful registration

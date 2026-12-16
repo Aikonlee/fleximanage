@@ -529,7 +529,7 @@ describe('User Token Test', () => {
 
   });
 
-  it('Org required without orgId returns the user org (modify=true)', async () => {
+  it('Org required without orgId requires modify permission for the user org', async () => {
     let err, orgs;
     try {
       orgs = await membershipUtils.getAccessTokenOrgList(userParams,
@@ -537,7 +537,7 @@ describe('User Token Test', () => {
     } catch (e) {
       err = e;
     }
-    expect(orgs).toEqual(['5ef0b7a657344d1ad6187100']);
+    expect(orgs).toEqual([]);
     expect(err).toEqual(undefined);
 
   });

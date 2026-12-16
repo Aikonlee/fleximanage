@@ -2003,6 +2003,13 @@ class DevicesService {
     let errorData = null;
 
     try {
+      if ('policies' in rawDeviceRequest || 'applications' in rawDeviceRequest) {
+        return Service.rejectResponse(
+          'Policies and applications cannot be changed through device update',
+          400
+        );
+      }
+
       let orgList;
       let origDevice;
       let updDevice;

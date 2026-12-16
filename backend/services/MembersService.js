@@ -319,6 +319,10 @@ class MembersService {
    **/
   static async membersIdPUT ({ id, ...memberRequest }, { user }) {
     try {
+      if (user.accessToken) {
+        return Service.rejectResponse('API credentials cannot access this resource', 403);
+      }
+
       // Check that input parameters are OK
       const checkParams = MembersService.checkMemberParameters(memberRequest, user);
       if (checkParams.status === false) return Service.rejectResponse(checkParams.error, 400);
@@ -479,6 +483,10 @@ class MembersService {
    **/
   static async membersIdDELETE ({ id }, { user }) {
     try {
+      if (user.accessToken) {
+        return Service.rejectResponse('API credentials cannot access this resource', 403);
+      }
+
       // Find member id data (the member that we ask to delete)
       // Super admins can delete memberships from any account
       const query = { _id: id };
@@ -614,6 +622,10 @@ class MembersService {
   static async membersPOST (memberRequest, { user, restUiUrl }) {
     let session;
     try {
+      if (user.accessToken) {
+        return Service.rejectResponse('API credentials cannot access this resource', 403);
+      }
+
       // Check that input parameters are OK
       const checkParams = MembersService.checkMemberParameters(memberRequest, user);
       if (checkParams.status === false) return Service.rejectResponse(checkParams.error, 400);

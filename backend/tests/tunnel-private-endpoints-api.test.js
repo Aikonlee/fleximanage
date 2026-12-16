@@ -773,3 +773,15 @@ describe('Authorized POST /api/devices/apply targeted tunnel private-endpoint wo
     expect(x2MeshAdd.dstPort).toBe('4789');
   });
 });
+
+test('validates tunnels sort fields before querying', async () => {
+  const get = sortField => TunnelsService.tunnelsGET(
+    { sortField, sortOrder: 'asc' }, { user: {} }, {}
+  );
+  for (const field of ['unknown.path', 'tunnelKeys.key1', '$where']) {
+    expect(await get(field)).toMatchObject({ code: 400 });
+  }
+  const denied = Object.assign(new Error('access denied'), { status: 403 });
+  getAccessTokenOrgList.mockRejectedValueOnce(denied);
+  expect(await get('deviceA.name')).toMatchObject({ code: 403 });
+});

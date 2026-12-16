@@ -68,6 +68,8 @@ const {
   releasePublicAddrLimiterBlockage
 } = require('../deviceLogic/events');
 const publicAddrInfoLimiter = require('../deviceLogic/publicAddressLimiter');
+const { stripNestedApplicationSecrets } = require('../utils/applicationSecrets');
+const { redact } = require('../utils/redact');
 const applications = require('../models/applications');
 const Vrrp = require('../models/vrrp');
 const applicationStore = require('../models/applicationStore');
@@ -460,6 +462,9 @@ class DevicesService {
         'advancedRouting'
       ]);
 
+      if (retDevice.applications) {
+        retDevice.applications = stripNestedApplicationSecrets(retDevice.applications);
+      }
       retDevice.isConnected = connections.isConnected(retDevice.machineId);
       const deviceStatusObj = deviceStatus.getDeviceStatus(retDevice.machineId);
       retDevice.state = (deviceStatusObj && deviceStatusObj.state) || 'pending';
@@ -1252,7 +1257,7 @@ class DevicesService {
       // Skip items with empty params
       const configuration = !Array.isArray(deviceConf.message)
         ? []
-        : deviceConf.message.filter(item => item.params);
+        : redact(stripNestedApplicationSecrets(deviceConf.message.filter(item => item.params)));
 
       return Service.successResponse({
         error: null,

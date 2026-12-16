@@ -18,6 +18,11 @@
 const escapeRegExp = require('lodash/escapeRegExp');
 
 const SENSITIVE_FILTER_KEY_PATTERN = /(key|secret|token|password|tunnelKeys)/i;
+const FILTER_OPERATORS = new Set([
+  '==', '!=', 'contains', '!contains', '<', '>', '<=', '>=', 'in', 'in last days'
+]);
+const isScalar = value => value === null || typeof value === 'string' ||
+  typeof value === 'boolean' || Number.isFinite(value) || value instanceof Date;
 const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const invalidFilterError = (message) => {
@@ -83,6 +88,13 @@ const validateFilters = (filters, allowedKeys = null) => {
       throw invalidFilterError('Invalid filter entry');
     }
     validateFilterKey(filter.key, allowedKeys);
+    const { op, val } = filter;
+    if (!FILTER_OPERATORS.has(op)) throw invalidFilterError('Invalid filter operator');
+    if (op === 'in'
+      ? !(typeof val === 'string' || (Array.isArray(val) && val.every(isScalar)))
+      : !isScalar(val)) {
+      throw invalidFilterError('Invalid filter value');
+    }
   }
 };
 

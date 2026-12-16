@@ -33,8 +33,18 @@ function settings (webhookURL) {
   });
 }
 
+const reserved = [
+  '::', '::ffff:8.8.8.8', '0:0:0:0:0:ffff:808:808', '64:ff9b::808:808',
+  '64:ff9b:1::1', '2002:808:808::1', '2001:0:1234::1', '2001:db8::5', 'fec0::1',
+  'ff02::1', '198.18.0.1', '198.19.255.255', '192.0.0.8', '192.0.2.1',
+  '198.51.100.1', '203.0.113.10', '224.0.0.1', '239.255.255.255', '240.0.0.1',
+  '255.255.255.255'
+];
+
 describe('isBlockedWebhookTarget', () => {
   it.each([
+    ...reserved,
+    'https://[::ffff:808:808]/hook',
     '127.0.0.1',
     '127.255.255.254',
     '10.0.0.1',
@@ -73,10 +83,8 @@ describe('isBlockedWebhookTarget', () => {
     '11.0.0.1',
     '172.15.5.5',
     '172.32.0.1',
-    '203.0.113.10',
-    '2001:db8::5',
-    'fec0::1',
-    '::ffff:8.8.8.8',
+    '8.8.4.4',
+    '2606:4700:4700::1111',
     'example.com',
     'hooks.slack.com',
     PUBLIC_HTTPS,
@@ -136,7 +144,7 @@ describe('sendToWebHook target guard', () => {
   });
 
   it('throws before fetch for a literal blocked URL', async () => {
-    const lookup = mockLookup(['203.0.113.10']);
+    const lookup = mockLookup(['8.8.4.4']);
     await expect(hooks.sendToWebHook('https://169.254.169.254/latest/meta-data', { a: 1 }))
       .rejects.toThrow(/private network address/);
     expect(fetch).not.toHaveBeenCalled();
@@ -144,6 +152,7 @@ describe('sendToWebHook target guard', () => {
   });
 
   it.each([
+    ...reserved.map(address => [address, 'reserved.example']),
     ['10.1.2.3', 'metadata.example'],
     ['192.168.1.50', 'intranet.example'],
     ['172.31.0.4', 'vpn.example'],
@@ -159,14 +168,14 @@ describe('sendToWebHook target guard', () => {
   });
 
   it('throws when any resolved address is blocked', async () => {
-    mockLookup(['203.0.113.10', '10.9.8.7']);
+    mockLookup(['8.8.4.4', '10.9.8.7']);
     await expect(hooks.sendToWebHook('https://dual.example/hook', { a: 1 }))
       .rejects.toThrow(/resolves to 10\.9\.8\.7/);
     expect(fetch).not.toHaveBeenCalled();
   });
 
   it('sends a normal https webhook when DNS returns a public address', async () => {
-    const lookup = mockLookup(['203.0.113.10']);
+    const lookup = mockLookup(['8.8.4.4']);
     const sent = await hooks.sendToWebHook(
       PUBLIC_HTTPS,
       { title: 'hi' },
@@ -189,7 +198,7 @@ describe('sendToWebHook target guard', () => {
   });
 
   it('sends when every resolved address is public', async () => {
-    mockLookup(['2001:db8::5', '203.0.113.8']);
+    mockLookup(['2606:4700:4700::1111', '8.8.8.8']);
     await expect(hooks.sendToWebHook('https://example.com/hook', { ok: true }))
       .resolves.toBe(true);
     expect(fetch).toHaveBeenCalledTimes(1);

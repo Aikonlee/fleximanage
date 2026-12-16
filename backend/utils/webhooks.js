@@ -19,9 +19,27 @@ blockedWebhookTargets.addSubnet('100.64.0.0', 10, 'ipv4');
 blockedWebhookTargets.addSubnet('172.16.0.0', 12, 'ipv4');
 blockedWebhookTargets.addSubnet('192.168.0.0', 16, 'ipv4');
 blockedWebhookTargets.addSubnet('169.254.0.0', 16, 'ipv4');
-blockedWebhookTargets.addAddress('::1', 'ipv6');
-blockedWebhookTargets.addSubnet('fc00::', 7, 'ipv6');
-blockedWebhookTargets.addSubnet('fe80::', 10, 'ipv6');
+blockedWebhookTargets.addSubnet('192.0.0.0', 24, 'ipv4');
+blockedWebhookTargets.addSubnet('192.0.2.0', 24, 'ipv4');
+blockedWebhookTargets.addSubnet('198.18.0.0', 15, 'ipv4');
+blockedWebhookTargets.addSubnet('198.51.100.0', 24, 'ipv4');
+blockedWebhookTargets.addSubnet('203.0.113.0', 24, 'ipv4');
+blockedWebhookTargets.addSubnet('224.0.0.0', 4, 'ipv4');
+blockedWebhookTargets.addSubnet('240.0.0.0', 4, 'ipv4');
+
+// A mapped IPv6 rule also matches native IPv4 in Node's BlockList. Keep them separate.
+const blockedIPv6 = new net.BlockList();
+blockedIPv6.addSubnet('::', 96, 'ipv6');
+blockedIPv6.addSubnet('::ffff:0:0', 96, 'ipv6');
+blockedIPv6.addSubnet('64:ff9b::', 96, 'ipv6');
+blockedIPv6.addSubnet('64:ff9b:1::', 48, 'ipv6');
+blockedIPv6.addSubnet('2001::', 32, 'ipv6');
+blockedIPv6.addSubnet('2001:db8::', 32, 'ipv6');
+blockedIPv6.addSubnet('2002::', 16, 'ipv6');
+blockedIPv6.addSubnet('fc00::', 7, 'ipv6');
+blockedIPv6.addSubnet('fe80::', 10, 'ipv6');
+blockedIPv6.addSubnet('fec0::', 10, 'ipv6');
+blockedIPv6.addSubnet('ff00::', 8, 'ipv6');
 
 const WEBHOOK_TARGET_ERROR =
   'Webhook URL must not target a loopback, link-local, or private network address';
@@ -61,33 +79,13 @@ function webhookHost (value) {
  * @param {string} urlOrHostname webhook URL, hostname, or IP
  * @return {boolean} true when the destination must be rejected
  */
-/**
- * IPv4-mapped IPv6 literals (::ffff:a.b.c.d) are judged as IPv4.
- * @param {string} host normalized hostname or address
- * @return {{address: string, family: 'ipv4'|'ipv6'}|null}
- */
-function addressForBlockCheck (host) {
-  if (host.startsWith('::ffff:')) {
-    const mapped = host.slice('::ffff:'.length);
-    if (net.isIP(mapped) === 4) return { address: mapped, family: 'ipv4' };
-  }
-  const family = net.isIP(host);
-  if (family === 4) return { address: host, family: 'ipv4' };
-  if (family === 6) return { address: host, family: 'ipv6' };
-  return null;
-}
-
 function isBlockedWebhookTarget (urlOrHostname) {
   const host = webhookHost(urlOrHostname);
   if (!host) return false;
   if (host === 'localhost' || host.endsWith('.localhost')) return true;
-  const parsed = addressForBlockCheck(host);
-  if (!parsed) return false;
-  try {
-    return blockedWebhookTargets.check(parsed.address, parsed.family);
-  } catch (err) {
-    return false;
-  }
+  const family = net.isIP(host);
+  if (family === 6) return blockedIPv6.check(host, 'ipv6');
+  return family === 4 && blockedWebhookTargets.check(host, 'ipv4');
 }
 
 /**

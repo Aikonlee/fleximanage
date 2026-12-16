@@ -30,6 +30,7 @@ const cookieParser = require('cookie-parser');
 const bodyParser = require('body-parser');
 const OpenApiValidator = require('express-openapi-validator');
 const openapiRouter = require('./utils/openapiRouter');
+const redirectHttps = require('./utils/redirectHttps');
 const { redact, redactLoggedUrl } = require('./utils/redact');
 const WebSocket = require('ws');
 const connections = require('./websocket/Connections')();
@@ -251,17 +252,7 @@ class ExpressServer {
     }
 
     // Secure traffic only
-    this.app.all('*', (req, res, next) => {
-      // Allow Let's encrypt certbot to access its certificate dirctory
-      if (!configs.get('shouldRedirectHttps', 'boolean') ||
-          req.secure || req.url.startsWith('/.well-known/acme-challenge')) {
-        return next();
-      } else {
-        return res.redirect(
-          307, 'https://' + req.hostname + ':' + configs.get('redirectHttpsPort') + req.url
-        );
-      }
-    });
+    this.app.all('*', redirectHttps);
 
     // Global rate limiter to protect against DoS attacks
     // Windows size of 5 minutes
@@ -327,17 +318,7 @@ class ExpressServer {
     }));
 
     // Secure traffic only
-    this.app.all('*', (req, res, next) => {
-      // Allow Let's encrypt certbot to access its certificate dirctory
-      if (!configs.get('shouldRedirectHttps', 'boolean') ||
-          req.secure || req.url.startsWith('/.well-known/acme-challenge')) {
-        return next();
-      } else {
-        return res.redirect(
-          307, 'https://' + req.hostname + ':' + configs.get('redirectHttpsPort') + req.url
-        );
-      }
-    });
+    this.app.all('*', redirectHttps);
 
     // initialize passport and authentication
     this.app.use(passport.initialize());

@@ -33,7 +33,9 @@ jest.mock('../periodic/statusesInDb', () => () => ({
   isStatusesInDbEnabled: jest.fn(() => false),
   updateDevicesStatuses: jest.fn(async () => {})
 }));
+const mockSend = jest.fn();
 jest.mock('../websocket/Connections', () => () => ({
+  deviceSendMessage: mockSend,
   isConnected: jest.fn(() => true),
   deviceDisconnect: jest.fn(),
   devices: { updateDeviceInfo: jest.fn() }
@@ -114,9 +116,32 @@ function chainQuery (value) {
   return q;
 }
 
+function appConfig () {
+  return {
+    keys: { caKey: 'vpn-secret' },
+    port: 1194,
+    authentications: {
+      gsuite: { domains: [{ domain: 'example.com', privateKey: 'gsuite-secret' }] }
+    }
+  };
+}
+
+function checkApplications (device) {
+  const app = device.applications[0].app;
+  for (const entry of [app, app.appStoreApp]) {
+    expect(entry.configuration).toEqual({
+      port: 1194,
+      authentications: { gsuite: { domains: [{ domain: 'example.com' }] } }
+    });
+  }
+}
+
 function makeStoredDevice (ospf = { area: '0.0.0.1', keyId: '7', key: OSPF_SECRET, cost: 20 }) {
   return {
     _id: deviceId,
+    applications: [{
+      app: { configuration: appConfig(), appStoreApp: { configuration: appConfig() } }
+    }],
     name: 'edge-1',
     machineId: 'machine-1',
     org: { _id: orgId, vxlanPort: 4789 },
@@ -174,6 +199,8 @@ test('devicesIdGET and devicesGET omit interface ospf.key and return keyConfigur
 
   const singleRes = await DevicesService.devicesIdGET({ id: deviceId }, { user });
   expect(singleRes.code).toBe(200);
+  checkApplications(singleRes.payload[0]);
+  expect(stored.applications[0].app.configuration).toEqual(appConfig());
   const singleIface = singleRes.payload[0].interfaces[0];
   expect(singleIface.ospf).toEqual({
     area: '0.0.0.1',
@@ -186,6 +213,7 @@ test('devicesIdGET and devicesGET omit interface ospf.key and return keyConfigur
 
   const listRes = await DevicesService.devicesGET({}, { user }, { setHeader: jest.fn() });
   expect(listRes.code).toBe(200);
+  checkApplications(listRes.payload[0]);
   const listIface = listRes.payload[0].interfaces[0];
   expect(listIface.ospf).toEqual({
     area: '0.0.0.1',
@@ -260,6 +288,7 @@ test('devicesIdPUT preserves stored ospf.key when omitted and never exposes key 
   );
 
   expect(result.code).toBe(200);
+  checkApplications(result.payload);
   // Stored key must be preserved in the persisted DB update and keyConfigured stripped.
   expect(persistedUpdate.interfaces[0].ospf).toEqual({
     area: '0.0.0.2',
@@ -555,4 +584,19 @@ describe('F2 device filter and sort field allowlist', () => {
     expect(res.code).toBe(400);
     expect(findSpy).not.toHaveBeenCalled();
   });
+});
+
+test('device config proxy masks agent secrets and retains settings', async () => {
+  jest.spyOn(devices, 'find').mockResolvedValue([makeStoredDevice()]);
+  mockSend.mockResolvedValue({
+    ok: true,
+    message: [{ params: { 'crypto-key': 'tunnel-secret', configuration: appConfig() } }, {}]
+  });
+  const result = await DevicesService.devicesIdConfigurationGET({ id: deviceId }, { user });
+  expect(result.payload.configuration).toHaveLength(1);
+  const { params } = result.payload.configuration[0];
+  expect(params['crypto-key']).toBe('[REDACTED]');
+  expect(params.configuration).not.toHaveProperty('keys');
+  expect(params.configuration.port).toBe(1194);
+  expect(JSON.stringify(params)).not.toContain('-secret');
 });

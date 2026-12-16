@@ -23,10 +23,18 @@ const deviceQueues = require('../utils/deviceQueue')(
   configs.get('redisUrl')
 );
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
+const { redact } = require('../utils/redact');
 const pick = require('lodash/pick');
 const keyBy = require('lodash/keyBy');
 const logger = require('../logging/logging')({ module: module.filename, type: 'job' });
 const { devices: devicesModel } = require('../models/devices');
+
+function redactTasks (tasks) {
+  if (!Array.isArray(tasks)) return redact(tasks);
+  return tasks.map(task => task?.params
+    ? { ...task, params: redact(task.params) }
+    : redact(task));
+}
 
 class JobsService {
   /**
@@ -57,6 +65,18 @@ class JobsService {
       'priority', // type: integer
       'progress' // type: string
     ]);
+
+    // Handle both direct tasks and the queue message envelope.
+    if (retJob.data?.tasks || retJob.data?.message?.tasks) {
+      retJob.data = { ...retJob.data };
+      if (retJob.data.tasks) retJob.data.tasks = redactTasks(retJob.data.tasks);
+      if (retJob.data.message?.tasks) {
+        retJob.data.message = {
+          ...retJob.data.message,
+          tasks: redactTasks(retJob.data.message.tasks)
+        };
+      }
+    }
 
     if (!item?._error) {
       return retJob;

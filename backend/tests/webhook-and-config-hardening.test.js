@@ -54,11 +54,8 @@ describe('blocked webhook ranges', () => {
     '100.63.255.255',
     '100.128.0.1',
     '8.8.8.8',
-    '2001:db8::5',
-    'fec0::1',
-    '::ffff:8.8.8.8',
-    '::ffff:1.1.1.1',
-    'https://[2001:db8::5]/hook'
+    '2606:4700:4700::1111',
+    'https://[2606:4700:4700::1111]/hook'
   ])('allows %s', (target) => {
     expect(isBlockedWebhookTarget(target)).toBe(false);
   });
@@ -80,7 +77,7 @@ describe('pinned webhook lookup', () => {
   });
 
   it('passes a lookup pinned to the validated address and disables redirects', async () => {
-    mockLookup(['203.0.113.10', '203.0.113.11']);
+    mockLookup(['8.8.4.4', '1.1.1.1']);
     const sent = hooks.sendToWebHook('https://hooks.example/hook', { ok: true });
     await expect(sent).resolves.toBe(true);
     const options = fetch.mock.calls[0][1];
@@ -92,19 +89,19 @@ describe('pinned webhook lookup', () => {
         else resolve(addresses);
       });
     });
-    expect(pinned).toEqual([{ address: '203.0.113.10', family: 4 }]);
-    const direct = createWebHooks.lookupPinnedTo('2001:db8::5');
+    expect(pinned).toEqual([{ address: '8.8.4.4', family: 4 }]);
+    const direct = createWebHooks.lookupPinnedTo('2606:4700:4700::1111');
     const one = await new Promise((resolve, reject) => {
       direct('ignored.example', (err, address, family) => {
         if (err) reject(err);
         else resolve({ address, family });
       });
     });
-    expect(one).toEqual({ address: '2001:db8::5', family: 6 });
+    expect(one).toEqual({ address: '2606:4700:4700::1111', family: 6 });
   });
 
   it('fails instead of following a 302 redirect response', async () => {
-    mockLookup(['203.0.113.10']);
+    mockLookup(['8.8.4.4']);
     const jsonSpy = jest.fn(async () => ({ status: 'success' }));
     fetch.mockImplementation(async (_url, options) => {
       expect(options.redirect).toBe('error');
@@ -169,7 +166,7 @@ describe('pinned webhook lookup', () => {
   });
 
   it('passes AbortSignal timeout and 1MB response size cap to fetch', async () => {
-    mockLookup(['203.0.113.10']);
+    mockLookup(['8.8.4.4']);
     const sent = await hooks.sendToWebHook('https://hooks.example/hook', { ok: true });
     expect(sent).toBe(true);
     const options = fetch.mock.calls[0][1];
@@ -180,7 +177,7 @@ describe('pinned webhook lookup', () => {
   });
 
   it('aborts and returns false when webhook fetch times out', async () => {
-    mockLookup(['203.0.113.10']);
+    mockLookup(['8.8.4.4']);
     const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), {
       name: 'TimeoutError'
     });
@@ -213,7 +210,7 @@ describe('pinned webhook lookup', () => {
   });
 
   it('cancels response body and returns false when response exceeds size cap', async () => {
-    mockLookup(['203.0.113.10']);
+    mockLookup(['8.8.4.4']);
     const destroy = jest.fn();
     const jsonSpy = jest.fn(async () => ({ status: 'success' }));
     fetch.mockResolvedValueOnce({

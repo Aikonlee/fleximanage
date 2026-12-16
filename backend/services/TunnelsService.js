@@ -21,6 +21,7 @@ const mongoose = require('mongoose');
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
 const deviceStatus = require('../periodic/deviceStatus')();
 const statusesInDb = require('../periodic/statusesInDb')();
+const { validateSortField } = require('../utils/filterUtils');
 const { getTunnelsPipeline } = require('../utils/tunnelUtils');
 const notificationsConf = require('../models/notificationsConf');
 const configs = require('../configs')();
@@ -67,6 +68,14 @@ class CustomError extends Error {
     this.data = data;
   }
 }
+
+const SORT_FIELDS = new Set([
+  '_id', 'num', 'org', 'isActive', 'encryptionMethod', 'status', 'createdAt', 'updatedAt',
+  'deviceA.name', 'deviceB.name', 'interfaceADetails.name', 'interfaceBDetails.name',
+  'pathlabel', 'tunnelStatus', 'advancedOptions.mtu', 'advancedOptions.ospfCost',
+  'advancedOptions.routing', 'advancedOptions.usePrivateEndpoints'
+]);
+
 class TunnelsService {
   /**
    * Extends mongo results with tunnel status info
@@ -131,6 +140,7 @@ class TunnelsService {
   static async tunnelsGET (requestParams, { user }, response) {
     const { org, offset, limit, sortField, sortOrder, filters } = requestParams;
     try {
+      if (sortField) validateSortField(sortField, SORT_FIELDS);
       const orgList = await getAccessTokenOrgList(user, org, false);
       const updateStatusInDb = (filters && filters.includes('tunnelStatus')) ||
         sortField === 'tunnelStatus';

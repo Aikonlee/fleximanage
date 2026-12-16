@@ -24,7 +24,7 @@ const { getAccessTokenOrgList } = require('../utils/membershipUtils');
 const { getUserOrganizations } = require('../utils/membershipUtils');
 const mongoose = require('mongoose');
 const logger = require('../logging/logging')({ module: module.filename, type: 'req' });
-const { getMatchFilters } = require('../utils/filterUtils');
+const { getMatchFilters, validateSortField } = require('../utils/filterUtils');
 const notificationsConf = require('../models/notificationsConf');
 const { membership } = require('../models/membership');
 const Organizations = require('../models/organizations');
@@ -43,6 +43,11 @@ class CustomError extends Error {
     this.data = data;
   }
 }
+
+const SORT_FIELDS = new Set([
+  '_id', 'time', 'title', 'details', 'status', 'severity', 'count', 'emailSent',
+  'resolved', 'org', 'isInfo', 'lastResolvedStatusChange', 'targets.deviceId'
+]);
 
 class NotificationsService {
   // Helper function to handle device filters
@@ -83,6 +88,7 @@ class NotificationsService {
     let orgList;
 
     try {
+      if (sortField) validateSortField(sortField, SORT_FIELDS);
       orgList = await getAccessTokenOrgList(user, org, false);
       const query = { org: { $in: orgList.map(o => new mongoose.Types.ObjectId(o)) } };
 

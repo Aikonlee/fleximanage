@@ -97,3 +97,15 @@ test('notificationsDELETE constrains deleteMany to matched device IDs', async ()
   ]);
   expect(result.code).toBe(204);
 });
+
+test('validates notifications sort fields before querying', async () => {
+  const get = sortField => NotificationsService.notificationsGET(
+    { sortField, sortOrder: 'asc' }, { user: {} }, {}
+  );
+  for (const field of ['unknown.path', 'tunnelKeys.key1', '$where']) {
+    expect(await get(field)).toMatchObject({ code: 400 });
+  }
+  const denied = Object.assign(new Error('access denied'), { status: 403 });
+  getAccessTokenOrgList.mockRejectedValueOnce(denied);
+  expect(await get('time')).toMatchObject({ code: 403 });
+});

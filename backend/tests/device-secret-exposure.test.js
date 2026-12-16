@@ -217,3 +217,20 @@ test('appstore and purchased responses omit secret configuration paths', async (
   expect(listed.configuration.networkId).toBe('branch');
   expect(listed.configuration.authentications.gsuite.domains[0].groups).toBe('eng');
 });
+
+test('jobs mask nested task credentials without modifying the queue payload', () => {
+  const JobsService = require('../services/JobsService');
+  const keys = ['crypto-key', 'integr-key', 'serverKey', 'tlsKey', 'dhKey', 'privateKey'];
+  const params = { nested: keys.map(key => ({ [key]: 'secret', port: 1194 })) };
+  const tasks = [{ message: 'configure', params }];
+  const job = JobsService.selectJobsParams({
+    id: 42, _state: 'active', _progress: 50, data: { tasks, message: { title: 'update', tasks } }
+  });
+  expect(job).toMatchObject({ _id: 42, state: 'active', progress: 50 });
+  for (const source of [job.data, job.data.message]) {
+    expect(source.tasks[0].params.nested).toEqual(
+      keys.map(key => ({ [key]: '[REDACTED]', port: 1194 }))
+    );
+  }
+  expect(params.nested[0]['crypto-key']).toBe('secret');
+});

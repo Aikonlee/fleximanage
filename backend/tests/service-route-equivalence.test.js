@@ -38,7 +38,7 @@ jest.mock('../models/membership', () => ({
 jest.mock('../models/accounts', () => ({ findOneAndUpdate: jest.fn() }));
 jest.mock('../models/organizations', () => ({
   findOne: jest.fn(),
-  findOneAndRemove: jest.fn()
+  findOneAndDelete: jest.fn()
 }));
 jest.mock('../models/users', () => ({ findOneAndUpdate: jest.fn() }));
 jest.mock('../models/devices', () => ({
@@ -175,7 +175,7 @@ beforeEach(() => {
   validateOrgAccess.mockResolvedValue(['org-id']);
   Accounts.findOneAndUpdate.mockResolvedValue({ _id: 'acct-id' });
   Organizations.findOne.mockImplementation(async () => makeOrg());
-  Organizations.findOneAndRemove.mockResolvedValue({ _id: 'org-id' });
+  Organizations.findOneAndDelete.mockResolvedValue({ _id: 'org-id' });
   Devices.devices.find.mockImplementation(() => query([]));
   Devices.devices.countDocuments.mockImplementation(() => query(0));
   Devices.devices.deleteMany.mockResolvedValue({});

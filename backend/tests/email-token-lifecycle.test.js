@@ -146,7 +146,7 @@ test('change-password clears reset token material after sessions are revoked', a
     body: { oldPassword: 'old', newPassword: 'new' },
     user: {
       _id: 'user-id',
-      changePassword: (oldPassword, newPassword, callback) => callback(null)
+      changePassword: async () => {}
     }
   };
   const res = response();

@@ -126,10 +126,7 @@ async function down() {
 if (require.main === module) {
     const MONGODB_URL = process.env.MONGODB_URL || 'mongodb://localhost:27017/flexiwan';
 
-    mongoose.connect(MONGODB_URL, {
-        useNewUrlParser: true,
-        useUnifiedTopology: true
-    })
+    mongoose.connect(MONGODB_URL)
         .then(async () => {
             console.log('Connected to MongoDB');
 

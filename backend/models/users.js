@@ -18,7 +18,7 @@
 const validators = require('./validators');
 var mongoose = require('mongoose');
 var Schema = mongoose.Schema;
-var passportLocalMongoose = require('passport-local-mongoose');
+var passportLocalMongoose = require('passport-local-mongoose').default;
 const mongoConns = require('../mongoConns.js')();
 
 /**

@@ -66,12 +66,10 @@ const rulesSchema = new Schema({
 
 // This pre validation hook makes sure that at least ip or port are
 // present in the rule.
-rulesSchema.pre('validate', function (next) {
+rulesSchema.pre('validate', function () {
   if (!this.ip && !this.ports) {
     this.invalidate('ip|ports', 'Either ip or ports field must not be empty');
   }
-
-  next();
 });
 
 /**

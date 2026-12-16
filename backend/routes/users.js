@@ -551,36 +551,31 @@ router.route('/change-password')
         return next(createError(400, 'Missing fields'));
       }
 
-      // Use passport-local-mongoose's changePassword
-      req.user.changePassword(req.body.oldPassword, req.body.newPassword, async (err) => {
-        if (err) {
-          if (err.name === 'IncorrectPasswordError') {
-            return next(createError(403, 'Incorrect old password'));
-          }
-          return next(createError(500, err.message));
+      try {
+        await req.user.changePassword(req.body.oldPassword, req.body.newPassword);
+      } catch (err) {
+        if (err.name === 'IncorrectPasswordError') {
+          return next(createError(403, 'Incorrect old password'));
         }
-        try {
-          await authSessions.revokeAll(req.user._id);
-          clearAuthCookies(res);
-          // Route unit tests stub this model as a plain object; production always has updateOne.
-          if (typeof User.updateOne === 'function') {
-            await User.updateOne(
-              { _id: req.user._id },
-              {
-                $set: {
-                  'emailTokens.resetPassword': '',
-                  'emailTokens.resetPasswordIssuedAt': null
-                }
-              }
-            );
+        return next(createError(500, err.message));
+      }
+      await authSessions.revokeAll(req.user._id);
+      clearAuthCookies(res);
+      // Route unit tests stub this model as a plain object; production always has updateOne.
+      if (typeof User.updateOne === 'function') {
+        await User.updateOne(
+          { _id: req.user._id },
+          {
+            $set: {
+              'emailTokens.resetPassword': '',
+              'emailTokens.resetPasswordIssuedAt': null
+            }
           }
-          res.status(200).json({ status: 'password changed' });
-        } catch (error) {
-          next(error);
-        }
-      });
-    } catch (err) {
-      return next(createError(500, err.message));
+        );
+      }
+      res.status(200).json({ status: 'password changed' });
+    } catch (error) {
+      next(error);
     }
   });
 

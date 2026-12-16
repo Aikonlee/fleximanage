@@ -35,7 +35,7 @@ jest.mock('../models/membership', () => ({
 jest.mock('../models/accounts', () => ({ findOneAndUpdate: jest.fn() }));
 jest.mock('../models/organizations', () => ({
   findOne: jest.fn(),
-  findOneAndRemove: jest.fn()
+  findOneAndDelete: jest.fn()
 }));
 jest.mock('../models/users', () => ({}));
 jest.mock('../models/devices', () => ({
@@ -143,7 +143,7 @@ beforeEach(() => {
   orgUpdateFromNull.mockResolvedValue(undefined);
   getToken.mockResolvedValue('jwt');
   Accounts.findOneAndUpdate.mockResolvedValue({ _id: 'acct-id' });
-  Organizations.findOneAndRemove.mockResolvedValue({ _id: 'org-id' });
+  Organizations.findOneAndDelete.mockResolvedValue({ _id: 'org-id' });
   Organizations.findOne.mockResolvedValue(makeOrg());
   Devices.devices.find.mockImplementation(() => query([{ machineId: 'machine-1' }]));
   Devices.devices.countDocuments.mockImplementation(() => query(1));

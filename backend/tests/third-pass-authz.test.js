@@ -325,7 +325,7 @@ test('change-password clears auth cookies after sessions are revoked', async () 
     body: { oldPassword: 'old-password', newPassword: 'new-password-1' },
     user: {
       _id: 'caller',
-      changePassword: (oldPassword, newPassword, callback) => callback(null)
+      changePassword: async () => {}
     }
   }, res, error => complete(error));
   await done;

@@ -131,7 +131,7 @@ class AccessTokensService {
         case 'group': {
           // check that the group belongs to the account by checking that at least one of the
           // account organizations belong to the group entity
-          const groupCount = await Organizations.count({
+          const groupCount = await Organizations.countDocuments({
             _id: { $in: user.defaultAccount.organizations },
             group: entity
           });

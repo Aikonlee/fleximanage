@@ -53,7 +53,7 @@ describe('LegacyReplayRecovery model (offline)', () => {
     const [identityIndex] = legacyReplayRecoverySchema.indexes();
     expect(identityIndex).toEqual([
       { deploymentNamespace: 1, kueJobId: 1 },
-      { unique: true, name: LEGACY_REPLAY_RECOVERY_UNIQUE_INDEX_NAME, background: true }
+      { unique: true, name: LEGACY_REPLAY_RECOVERY_UNIQUE_INDEX_NAME }
     ]);
     expect(legacyReplayRecoverySchema.indexes().flatMap(([, options]) =>
       Object.keys(options)

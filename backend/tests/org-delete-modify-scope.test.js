@@ -58,7 +58,7 @@ const modelStub = () => ({
   find: jest.fn(() => resolved([])),
   findOne: jest.fn(() => resolved(null)),
   findOneAndUpdate: jest.fn(() => resolved({ _id: 'account' })),
-  findOneAndRemove: jest.fn(() => resolved({})),
+  findOneAndDelete: jest.fn(() => resolved({})),
   deleteMany: jest.fn(() => resolved({ deletedCount: 0 })),
   countDocuments: jest.fn(() => resolved(0)),
   updateOne: jest.fn(() => resolved({}))

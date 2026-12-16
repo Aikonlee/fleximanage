@@ -84,7 +84,7 @@ test('password change invalidates all old sessions after the password is saved',
   const req = {
     body: { oldPassword: 'old', newPassword: 'new' },
     user: {
-      _id: 'user-id', changePassword: (oldPassword, newPassword, callback) => callback(null)
+      _id: 'user-id', changePassword: async () => {}
     }
   };
   const res = response();
@@ -358,3 +358,19 @@ test('concurrent MFA enrollments allow one winner and leave stored MFA unchanged
       mfa: { secret: 'secret-a', enabled: true, unverifiedSecrets: [] }
     });
   });
+
+test('incorrect old password leaves sessions and reset tokens intact', async () => {
+  const error = Object.assign(new Error('incorrect password'), { name: 'IncorrectPasswordError' });
+  const req = {
+    body: { oldPassword: 'wrong', newPassword: 'new' },
+    user: { _id: 'user-id', changePassword: jest.fn().mockRejectedValue(error) }
+  };
+  const next = jest.fn();
+  const res = response();
+  Users.updateOne = jest.fn();
+  await handler('/change-password', 'post')(req, res, next);
+  expect(next).toHaveBeenCalledWith(expect.objectContaining({ status: 403 }));
+  expect(sessions.revokeAll).not.toHaveBeenCalled();
+  expect(Users.updateOne).not.toHaveBeenCalled();
+  expect(res.json).not.toHaveBeenCalled();
+});

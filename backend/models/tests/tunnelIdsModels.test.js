@@ -73,7 +73,7 @@ describe('TunnelIDs schema', () => {
 
     return tunnelIdsFullSchema.validate().then(() => null, error => error).then((err) => {
       expect(err.message).toBe('tunnelID validation failed: nextAvailID: Cast to Number failed ' +
-                               'for value "not a number" (type string) at path "nextAvailID"');
+                               'for value "not a number" (type string) at path "nextAvailID" for model "tunnelID"');
     });
   });
 });

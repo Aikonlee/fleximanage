@@ -265,7 +265,7 @@ class OrganizationsService {
         await orgUpdateFromNull({ user }, response);
 
         // Remove organization
-        await Organizations.findOneAndRemove(
+        await Organizations.findOneAndDelete(
           { _id: id, account: user.defaultAccount },
           { session: session });
 

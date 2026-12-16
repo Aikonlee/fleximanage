@@ -1,3 +1,4 @@
+import { devicePopup } from '../utils/devicePopup';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import L from 'leaflet';
@@ -71,7 +72,7 @@ const Home = () => {
             });
 
             L.marker([latitude, longitude], { icon })
-              .bindPopup(`<strong>${device.name}</strong><br/>${device.state === 'running' ? 'Running' : 'Stopped'}`)
+              .bindPopup(devicePopup(device))
               .addTo(map);
           }
         });

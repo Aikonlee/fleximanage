@@ -36,6 +36,9 @@ api.interceptors.request.use(async (config) => {
     } else if (refreshFlight && refreshFlight.token === token) await refreshFlight.promise;
   }
   const token = getSessionToken();
+  if (config.isTaskCurrent && !config.isTaskCurrent()) {
+    throw new axios.CanceledError('Session changed before request');
+  }
   config.sessionToken = token;
   config.sessionScope = scopeOf(validPayload(token));
   const payload = validPayload(token);

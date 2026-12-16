@@ -1,6 +1,6 @@
 import { useAuth } from '../../auth/AuthContext';
 import PermissionButton from '../../components/common/PermissionButton';
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Card, Button, Form, Alert, Badge } from 'react-bootstrap';
 import { FaUser, FaSearch, FaCheck, FaTrash, FaUserShield, FaUserMinus } from 'react-icons/fa';
 import api from '../../services/api';
@@ -10,6 +10,11 @@ import '../../styles/unified-table.css';
 // Simple Members listing page. Fetches /members and displays basic columns.
 // Reuses existing auth token + permissions guard applied at routing level.
 export default function AccountMembers () {
+  const { scope } = useAuth();
+  return <MembersList key={scope} />;
+}
+
+function MembersList () {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [rows, setRows] = useState([]);
@@ -22,8 +27,14 @@ export default function AccountMembers () {
   // Initialize with both states so the interface clearly shows "all states" instead of relying on empty array semantics
   const [stateFilters, setStateFilters] = useState(['unverified', 'verified']); // ['unverified','verified'] means show all
   const [sort, setSort] = useState([]); // array of { key, dir } where dir is 'asc'|'desc'
-  const [selectedIds, setSelectedIds] = useState([]); // user__id values
-  const allSelected = rows.length > 0 && selectedIds.length === rows.map(r => r.user__id).filter((v, i, a) => a.indexOf(v) === i).length;
+  const [selection, setSelection] = useState(new Set());
+  const [revision, setRevision] = useState(0);
+  const canSelect = !loading && !error && search.trim() === debouncedSearch;
+  const visibleIds = [...new Set(rows.map(row => row.user__id).filter(Boolean))];
+  const selectedIds = canSelect ? visibleIds.filter(id => selection.has(id)) : [];
+  const allSelected = canSelect && rows.length > 0 && rows.every(row => selection.has(row.user__id));
+
+  useEffect(() => { setSelection(new Set()); }, [search]);
 
   // Debounce search input
   useEffect(() => {
@@ -31,47 +42,51 @@ export default function AccountMembers () {
     return () => clearTimeout(h);
   }, [search]);
 
-  const load = useCallback(async ({ page: p, pageSize: ps, q, states, sort: sortState }) => {
-    setLoading(true); setError(null);
-    try {
-      const offset = p * ps;
-      const params = { offset, limit: ps };
-      if (q && q !== '') params.q = q;
-      if (states && states.length > 0) params.state = states.join(',');
-      if (sortState && sortState.length > 0) {
-        const sortParam = sortState.map(s => (s.dir === 'desc' ? '-' : '') + s.key).join(',');
-        if (sortParam) params.sort = sortParam;
-      }
-      const resp = await api.get('/members', { params });
-      const data = resp.data;
-      if (Array.isArray(data)) {
-        // Pagination metadata now sent via headers when backend returns an array
-        const totalHdr = resp.headers['x-total-count'];
-        const offHdr = resp.headers['x-offset'];
-        const limHdr = resp.headers['x-limit'];
-        setRows(data);
-        setServerMeta({
-          offset: offHdr ? parseInt(offHdr, 10) : offset,
-          limit: limHdr ? parseInt(limHdr, 10) : ps,
-            total: totalHdr ? parseInt(totalHdr, 10) : (offset + data.length)
-        });
-      } else {
-        // (Legacy/object mode)
-        setRows(data.items || []);
-        setServerMeta({ offset: data.offset || offset, limit: data.limit || ps, total: data.total ?? (offset + (data.items?.length || 0)) });
-      }
-    } catch (e) {
-      // Prefer API-provided error message when available to avoid showing
-      // generic axios messages like "Request failed with status code 400"
-      setError((e.response && e.response.data && e.response.data.error) || e.message || 'Failed to load members');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    load({ page, pageSize, q: debouncedSearch, states: stateFilters, sort });
-  }, [load, page, pageSize, debouncedSearch, stateFilters, sort]);
+    let active = true;
+    setSelection(new Set());
+    const load = async () => {
+      setLoading(true); setError(null);
+      try {
+        const offset = page * pageSize;
+        const params = { offset, limit: pageSize };
+        if (debouncedSearch) params.q = debouncedSearch;
+        if (stateFilters && stateFilters.length > 0) params.state = stateFilters.join(',');
+        if (sort && sort.length > 0) {
+          const sortParam = sort.map(s => (s.dir === 'desc' ? '-' : '') + s.key).join(',');
+          if (sortParam) params.sort = sortParam;
+        }
+        const resp = await api.get('/members', { params });
+        if (!active) return;
+        const data = resp.data;
+        if (Array.isArray(data)) {
+          // Pagination metadata now sent via headers when backend returns an array
+          const totalHdr = resp.headers['x-total-count'];
+          const offHdr = resp.headers['x-offset'];
+          const limHdr = resp.headers['x-limit'];
+          setRows(data);
+          setServerMeta({
+            offset: offHdr ? parseInt(offHdr, 10) : offset,
+            limit: limHdr ? parseInt(limHdr, 10) : pageSize,
+              total: totalHdr ? parseInt(totalHdr, 10) : (offset + data.length)
+          });
+        } else {
+          // (Legacy/object mode)
+          setRows(data.items || []);
+          setServerMeta({ offset: data.offset || offset, limit: data.limit || pageSize, total: data.total ?? (offset + (data.items?.length || 0)) });
+        }
+      } catch (e) {
+        // Prefer API-provided error message when available to avoid showing
+        // generic axios messages like "Request failed with status code 400"
+        if (!active) return;
+        setError((e.response && e.response.data && e.response.data.error) || e.message || 'Failed to load members');
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    load();
+    return () => { active = false; };
+  }, [revision, page, pageSize, debouncedSearch, stateFilters, sort]);
   const toggleSort = (key) => {
     setPage(0);
     setSort(prev => {
@@ -181,12 +196,9 @@ export default function AccountMembers () {
                       <th style={{ width: '40px' }} className="text-center">
                         <Form.Check
                           type="checkbox"
+                          disabled={!canSelect}
                           checked={allSelected}
-                          onChange={e => {
-                            if (e.target.checked) {
-                              setSelectedIds(rows.map(r => r.user__id));
-                            } else setSelectedIds([]);
-                          }}
+                          onChange={e => setSelection(new Set(e.target.checked ? visibleIds : []))}
                         />
                       </th>
                     )}
@@ -211,11 +223,13 @@ export default function AccountMembers () {
                           <td className="text-center">
                             <Form.Check
                               type="checkbox"
-                              checked={selectedIds.includes(r.user__id)}
+                              disabled={!canSelect || !r.user__id}
+                              checked={canSelect && selection.has(r.user__id)}
                               onChange={e => {
-                                setSelectedIds(prev => e.target.checked
-                                  ? [...prev, r.user__id]
-                                  : prev.filter(id => id !== r.user__id));
+                                const next = new Set(selection);
+                                if (e.target.checked) next.add(r.user__id);
+                                else next.delete(r.user__id);
+                                setSelection(next);
                               }}
                             />
                           </td>
@@ -282,6 +296,7 @@ export default function AccountMembers () {
                                   variant="outline-warning"
                                   size="sm"
                                   onClick={async () => {
+                                    if (!window.confirm('Promote this user to admin?')) return;
                                     try {
                                       await api.put(`/users/${r.user__id}/admin`);
                                       window.location.reload();
@@ -301,7 +316,7 @@ export default function AccountMembers () {
                                   if (!window.confirm(`Delete user ${r.user_name} (${r.user_email})?`)) return;
                                   try {
                                     await api.delete(`/members/${r._id}`);
-                                    load({ page, pageSize, q: debouncedSearch, states: stateFilters, sort });
+                                    setRevision(value => value + 1);
                                   } catch (e) {
                                     alert('Delete failed: ' + (e.response?.data?.error || e.message || 'error'));
                                   }
@@ -358,8 +373,8 @@ export default function AccountMembers () {
             onClick={async () => {
               try {
                 await api.post('/users/verify/batch', { ids: selectedIds });
-                setSelectedIds([]);
-                load({ page, pageSize, q: debouncedSearch, states: stateFilters, sort });
+                setSelection(new Set());
+                setRevision(value => value + 1);
               } catch (e) {
                 alert('Batch verify failed: ' + (e.message || 'error'));
               }
@@ -369,10 +384,11 @@ export default function AccountMembers () {
             variant="outline-warning"
             size="sm"
             onClick={async () => {
+              if (!window.confirm(`Promote ${selectedIds.length} selected user(s) to admin?`)) return;
               try {
                 await api.post('/users/admin/batch', { promote: selectedIds });
-                setSelectedIds([]);
-                load({ page, pageSize, q: debouncedSearch, states: stateFilters, sort });
+                setSelection(new Set());
+                setRevision(value => value + 1);
               } catch (e) {
                 alert('Batch promote failed: ' + (e.message || 'error'));
               }
@@ -385,8 +401,8 @@ export default function AccountMembers () {
               if (!window.confirm('Demote selected admins (non-admins ignored)?')) return;
               try {
                 await api.post('/users/admin/batch', { demote: selectedIds });
-                setSelectedIds([]);
-                load({ page, pageSize, q: debouncedSearch, states: stateFilters, sort });
+                setSelection(new Set());
+                setRevision(value => value + 1);
               } catch (e) {
                 alert('Batch demote failed: ' + (e.message || 'error'));
               }
@@ -395,7 +411,7 @@ export default function AccountMembers () {
           <Button
             variant="outline-secondary"
             size="sm"
-            onClick={() => setSelectedIds([])}
+            onClick={() => setSelection(new Set())}
           >Clear Selection</Button>
         </Alert>
       )}

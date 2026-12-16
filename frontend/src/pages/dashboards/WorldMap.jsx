@@ -1,3 +1,4 @@
+import { devicePopup } from '../../utils/devicePopup';
 import { useAuth } from '../../auth/AuthContext';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
@@ -94,7 +95,7 @@ const WorldMapDashboard = () => {
         else markersRef.current[device._id].dragging.disable();
       } else {
         const marker = L.marker(coords, { icon, draggable: canEdit })
-          .bindPopup(`<strong>${device.name || 'Unnamed device'}</strong><br/>${device.state === 'running' ? 'Running' : 'Stopped'} · ${device.isConnected ? 'Connected' : 'Not connected'}`)
+          .bindPopup(devicePopup(device, true))
           .addTo(map);
         marker.on('dragend', () => handleMarkerDragEnd(device, marker));
         markersRef.current[device._id] = marker;

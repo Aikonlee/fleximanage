@@ -143,3 +143,12 @@ test('devicetemplates writes enforce client-side devicetemplates permission doma
   await expect(api.post('/devicetemplates', { name: 't1', config: {} })).rejects.toMatchObject({ response: { status: 403 } });
   expect(adapter).not.toHaveBeenCalled();
 });
+
+test('a task invalidated before credential attachment never reaches the adapter', async () => {
+  setSessionToken(token('A'));
+  const request = api.get('/devices/id', { isTaskCurrent: () => getSessionToken() === original });
+  const original = getSessionToken();
+  setSessionToken(token('B'));
+  await expect(request).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+  expect(adapter).not.toHaveBeenCalled();
+});

@@ -1,3 +1,4 @@
+import useSessionTask from '../auth/useSessionTask';
 import PermissionButton from '../components/common/PermissionButton';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Form, OverlayTrigger, Tooltip, Modal, Button } from 'react-bootstrap';
@@ -11,6 +12,7 @@ import api from '../services/api';
 import './Devices.css';
 
 const Devices = () => {
+  const startTask = useSessionTask();
   const [devices, setDevices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -89,11 +91,13 @@ const Devices = () => {
 
     if (action === 'delete' && !window.confirm(`Delete ${targets.length} device(s)?`)) return;
 
+    const isTaskCurrent = startTask();
     const failures = [];
     for (const id of targets) {
+      if (!isTaskCurrent()) return;
       try {
         if (action === 'delete') {
-          await api.delete(`/devices/${id}`);
+          await api.delete(`/devices/${id}`, { isTaskCurrent });
         } else {
           // Map friendly action names to API methods if needed
           let method = action;
@@ -108,21 +112,24 @@ const Devices = () => {
             method: method,
             entity: 'agent',
             message: message
-          });
+          }, { isTaskCurrent });
         }
       } catch (err) {
+        if (!isTaskCurrent() || err.code === 'ERR_CANCELED') return;
         console.error(`Action ${action} failed for ${id}:`, err);
         const dev = devices.find(d => (d._id || d.id) === id);
         const reason = err.response?.data?.error || err.response?.data?.message || err.message;
         failures.push(`${dev?.name || id}: ${reason}`);
       }
     }
+    if (!isTaskCurrent()) return;
     setShowActionsMenu(false);
     if (failures.length > 0) {
       alert(`Action "${action}" failed for ${failures.length} of ${targets.length} device(s):\n\n${failures.join('\n')}`);
     }
     // Refresh after short delay
     setTimeout(() => {
+        if (!isTaskCurrent()) return;
         fetchDevices();
         if (action === 'delete') setSelectedDevices(new Set());
     }, 1000);

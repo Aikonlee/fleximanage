@@ -57,3 +57,4 @@ export function validPayload(token) {
     ? payload : null;
 }
 export const scopeOf = (payload) => JSON.stringify([payload?._id, payload?.account, payload?.org]);
+export const accountScopeOf = (payload) => JSON.stringify([payload?._id, payload?.account]);

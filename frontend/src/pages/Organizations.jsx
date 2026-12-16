@@ -1,5 +1,6 @@
+import { accountScopeOf } from '../auth/session';
+import useSessionTask from '../auth/useSessionTask';
 import PermissionButton from '../components/common/PermissionButton';
-import { decodeJwtPayload } from '../auth/permissions';
 import { useAuth } from '../auth/AuthContext';
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -11,6 +12,12 @@ import './Organizations.css';
 import '../styles/unified-table.css';
 
 const Organizations = () => {
+  const { payload } = useAuth();
+  return <OrganizationList key={accountScopeOf(payload)} />;
+};
+
+const OrganizationList = () => {
+  const startTask = useSessionTask(accountScopeOf);
   const [organizations, setOrganizations] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -19,44 +26,10 @@ const Organizations = () => {
   const [selectedOrg, setSelectedOrg] = useState(null);
   const [deleting, setDeleting] = useState(false);
   const [settingOrg, setSettingOrg] = useState(null);
-  const [currentOrgId, setCurrentOrgId] = useState(null);
+  const { orgId: currentOrgId } = useAuth();
   const navigate = useNavigate();
-  const { orgId } = useAuth();
-  useEffect(() => { setCurrentOrgId(orgId); }, [orgId]);
 
-  useEffect(() => {
-    // Get current org from JWT token
-    const loadCurrentOrg = () => {
-      try {
-        const token = localStorage.getItem('token');
-        if (token) {
-          const payload = decodeJwtPayload(token);
-          if (payload.org) {
-            setCurrentOrgId(payload.org);
-          }
-        }
-      } catch (error) {
-        console.error('Error reading org from token:', error);
-        // Fallback: fetch from API
-        fetchCurrentUser();
-      }
-    };
-
-    loadCurrentOrg();
-    fetchOrganizations();
-  }, []);
-
-  const fetchCurrentUser = async () => {
-    try {
-      const response = await api.get('/users/current');
-      const user = response.data;
-      if (user.defaultOrg) {
-        setCurrentOrgId(user.defaultOrg._id || user.defaultOrg);
-      }
-    } catch (error) {
-      console.error('Error fetching current user:', error);
-    }
-  };
+  useEffect(() => { fetchOrganizations(); }, []);
 
   const fetchOrganizations = async () => {
     try {
@@ -97,7 +70,8 @@ const Organizations = () => {
   };
 
   const confirmDelete = async () => {
-    if (!selectedOrg) return;
+    const isTaskCurrent = startTask();
+    if (!selectedOrg || !isTaskCurrent()) return;
     
     setDeleting(true);
     try {
@@ -108,36 +82,22 @@ const Organizations = () => {
       // Backend requires the organization to be selected before deletion
       // Temporarily set this organization as current if it's not already
       if (!isDeletingCurrentOrg) {
-        await api.post('/organizations/select', { org: orgIdToDelete });
+        await api.post('/organizations/select', { org: orgIdToDelete }, { isTaskCurrent });
       }
       
       // Now delete the organization
       // Backend will automatically select a new org and return new JWT via Refresh-JWT header
-      await api.delete(`/organizations/${orgIdToDelete}`);
+      if (!isTaskCurrent()) return;
+      await api.delete(`/organizations/${orgIdToDelete}`, { isTaskCurrent });
 
       // If we deleted a non-current org, restore the original current org
       if (!isDeletingCurrentOrg && originalOrgId) {
         // Restore the original organization selection
-        await api.post('/organizations/select', { org: originalOrgId });
-        setCurrentOrgId(originalOrgId);
-      } else {
-        // We deleted the current org, so read the new current org from the JWT token
-        try {
-          const token = localStorage.getItem('token');
-          if (token) {
-            const payload = decodeJwtPayload(token);
-            if (payload.org) {
-              setCurrentOrgId(payload.org);
-            } else {
-              setCurrentOrgId(null);
-            }
-          }
-        } catch (err) {
-          console.error('Error reading org from token:', err);
-          setCurrentOrgId(null);
-        }
+        if (!isTaskCurrent()) return;
+        await api.post('/organizations/select', { org: originalOrgId }, { isTaskCurrent });
       }
-      
+
+      if (!isTaskCurrent()) return;
       setShowDeleteModal(false);
       setSelectedOrg(null);
       

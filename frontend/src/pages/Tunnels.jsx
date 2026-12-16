@@ -1,5 +1,6 @@
+import useSessionTask from '../auth/useSessionTask';
 import PermissionButton from '../components/common/PermissionButton';
-import { clearSession } from '../auth/session';
+import { clearSession, getSessionToken } from '../auth/session';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Card, Table, Badge, Button, Alert, Form } from 'react-bootstrap';
 import { FaRoute, FaTrash, FaSync, FaNetworkWired, FaExclamationTriangle } from 'react-icons/fa';
@@ -11,6 +12,7 @@ import './Tunnels.css';
 import '../styles/unified-table.css';
 
 const Tunnels = () => {
+  const startTask = useSessionTask();
   const [tunnels, setTunnels] = useState([]);
   const [devices, setDevices] = useState({});
   const [loading, setLoading] = useState(true);
@@ -22,7 +24,7 @@ const Tunnels = () => {
 
   const fetchTunnelsAndDevices = useCallback(async () => {
     try {
-      const token = localStorage.getItem('token');
+      const token = getSessionToken();
       if (!token) {
         navigate('/login');
         return;
@@ -234,6 +236,7 @@ const Tunnels = () => {
       return;
     }
 
+    const isTaskCurrent = startTask();
     setBatchOspfLoading(true);
     const results = [];
     const errors = [];
@@ -256,8 +259,9 @@ const Tunnels = () => {
       });
 
       for (const deviceId of deviceIds) {
+        if (!isTaskCurrent()) return;
         try {
-          const deviceResponse = await api.get(`/devices/${deviceId}`);
+          const deviceResponse = await api.get(`/devices/${deviceId}`, { isTaskCurrent });
           let device = deviceResponse.data;
           if (Array.isArray(device) && device.length > 0) {
             device = device[0];
@@ -299,6 +303,7 @@ const Tunnels = () => {
             return iface;
           });
 
+          if (!isTaskCurrent()) return;
           await api.put(`/devices/${deviceId}`, {
             interfaces: updatedInterfaces,
             ospf: {
@@ -307,15 +312,17 @@ const Tunnels = () => {
               deadInterval: device.ospf?.deadInterval || 40,
               redistributeBgp: device.ospf?.redistributeBgp !== false
             }
-          });
+          }, { isTaskCurrent });
 
           results.push(`${device.name || deviceId}: Successfully configured ${lanInterfaces.length} LAN interface(s)`);
         } catch (err) {
+          if (!isTaskCurrent() || err.code === 'ERR_CANCELED') return;
           const errorMsg = err.response?.data?.message || err.message || 'Unknown error';
           errors.push(`${deviceId}: ${errorMsg}`);
         }
       }
 
+      if (!isTaskCurrent()) return;
       let message = 'Batch OSPF configuration completed:\n\n';
       if (results.length > 0) message += 'Successful:\n' + results.join('\n') + '\n\n';
       if (errors.length > 0) message += 'Failed:\n' + errors.join('\n');

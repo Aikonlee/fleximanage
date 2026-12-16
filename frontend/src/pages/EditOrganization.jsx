@@ -1,3 +1,6 @@
+import { useAuth } from '../auth/AuthContext';
+import { accountScopeOf } from '../auth/session';
+import useSessionTask from '../auth/useSessionTask';
 import PermissionButton from '../components/common/PermissionButton';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -7,8 +10,15 @@ import api from '../services/api';
 import './AddOrganization.css';
 
 const EditOrganization = () => {
-  const navigate = useNavigate();
+  const { payload } = useAuth();
   const { id } = useParams();
+  return <OrganizationForm key={JSON.stringify([accountScopeOf(payload), id])} id={id} />;
+};
+
+const OrganizationForm = ({ id }) => {
+  const navigate = useNavigate();
+  const startTask = useSessionTask(accountScopeOf);
+  const [loadedId, setLoadedId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
@@ -28,6 +38,8 @@ const EditOrganization = () => {
       setLoading(true);
       const response = await api.get(`/organizations/${id}`);
       const org = response.data;
+      if ((org._id || org.id) !== id) throw new Error('Organization does not match request');
+      setLoadedId(id);
       
       setFormData({
         name: org.name || '',
@@ -60,6 +72,8 @@ const EditOrganization = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    const isTaskCurrent = startTask();
+    if (!loadedId || loadedId !== id || !isTaskCurrent()) return;
     setSaving(true);
     setError(null);
     setSuccess(null);
@@ -93,14 +107,14 @@ const EditOrganization = () => {
         tunnelRange: tunnelRangeIP
       };
 
-      const response = await api.put(`/organizations/${id}`, payload);
+      const response = await api.put(`/organizations/${loadedId}`, payload, { isTaskCurrent });
       console.log('Organization updated:', response.data);
       
       setSuccess('Organization updated successfully!');
       
       // Redirect back to organizations list after a short delay
       setTimeout(() => {
-        navigate('/organizations');
+        if (isTaskCurrent()) navigate('/organizations');
       }, 2000);
 
     } catch (error) {
@@ -249,7 +263,7 @@ const EditOrganization = () => {
               <PermissionButton permKey="organizations" method={'put'}
                 type="submit" 
                 variant="primary" 
-                disabled={saving}
+                disabled={saving || !loadedId}
                 className="d-flex align-items-center"
               >
                 <FaSave className="me-2" />

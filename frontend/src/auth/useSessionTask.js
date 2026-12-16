@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useCallback, useLayoutEffect, useRef } from 'react';
 import { useAuth } from './AuthContext';
 import { getSessionToken, scopeOf, subscribeSession, validPayload } from './session';
 
@@ -7,20 +7,23 @@ export default function useSessionTask(identity = scopeOf) {
   const { payload } = useAuth();
   const scope = identity(payload);
   const version = useRef(0);
-  const matches = () => {
+  const bumpVersion = useCallback(() => {
+    version.current += 1;
+  }, []);
+  const matches = useCallback(() => {
     const current = validPayload(getSessionToken());
     return !!current && identity(current) === scope;
-  };
+  }, [identity, scope]);
 
   useLayoutEffect(() => {
     const unsubscribe = subscribeSession(() => {
-      if (!matches()) version.current++;
+      if (!matches()) bumpVersion();
     });
     return () => {
-      version.current++;
+      bumpVersion();
       unsubscribe();
     };
-  }, [identity, scope]);
+  }, [matches, bumpVersion]);
 
   return () => {
     const start = version.current;

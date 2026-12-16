@@ -1,7 +1,7 @@
 import config from '../config';
 import axios from 'axios';
 import { hasPermission, decodeJwtPayload } from '../auth/permissions';
-import { getSessionToken, getRefreshToken, setSessionTokens, setSessionToken, clearSession, validPayload, scopeOf } from '../auth/session';
+import { getSessionToken, getRefreshToken, getSessionGeneration, rotateSessionTokens, clearSessionIfCurrent, validPayload, scopeOf } from '../auth/session';
 
 export function inferBaseURL() {
   return (config.apiUrl).replace(/\/+$/, '');
@@ -11,20 +11,21 @@ let refreshFlight;
 export function refreshSession() {
   const token = getSessionToken();
   const refresh = getRefreshToken();
+  const generation = getSessionGeneration();
   if (!token) return Promise.reject(new Error('No refresh session available'));
-  if (refreshFlight && refreshFlight.token === token) return refreshFlight.promise;
+  if (refreshFlight && refreshFlight.token === token && refreshFlight.generation === generation) return refreshFlight.promise;
   const promise = api.get('/users/me', { sessionRefresh: true, withCredentials: true, headers: { Authorization: `Bearer ${token}`, ...(refresh ? { 'Refresh-Token': refresh } : {}) } }).then(response => {
-    if (getSessionToken() !== token || getRefreshToken() !== refresh) throw new axios.CanceledError('Session changed during refresh');
+    if (getSessionToken() !== token || getRefreshToken() !== refresh || getSessionGeneration() !== generation) throw new axios.CanceledError('Session changed during refresh');
     const next = response.headers['refresh-jwt'];
     const nextRefresh = response.headers['refresh-token'];
     if (!validPayload(next) || !nextRefresh) throw new Error('Incomplete refresh response');
-    setSessionTokens(next, nextRefresh);
+    rotateSessionTokens(next, nextRefresh);
     return next;
   }).catch(error => {
-    if (getSessionToken() === token && getRefreshToken() === refresh) clearSession();
+    clearSessionIfCurrent(token, generation);
     throw error;
   }).finally(() => { if (refreshFlight?.promise === promise) refreshFlight = null; });
-  refreshFlight = { token, promise };
+  refreshFlight = { token, generation, promise };
   return promise;
 }
 api.interceptors.request.use(async (config) => {
@@ -32,14 +33,15 @@ api.interceptors.request.use(async (config) => {
     const token = getSessionToken();
     const claims = decodeJwtPayload(token);
     if (token && claims?.type !== 'login' && !validPayload(token)) {
-      try { await refreshSession(); } catch (error) { clearSession(); throw error; }
-    } else if (refreshFlight && refreshFlight.token === token) await refreshFlight.promise;
+      await refreshSession();
+    } else if (refreshFlight && refreshFlight.token === token && refreshFlight.generation === getSessionGeneration()) await refreshFlight.promise;
   }
   const token = getSessionToken();
   if (config.isTaskCurrent && !config.isTaskCurrent()) {
     throw new axios.CanceledError('Session changed before request');
   }
   config.sessionToken = token;
+  config.sessionGeneration = getSessionGeneration();
   config.sessionScope = scopeOf(validPayload(token));
   const payload = validPayload(token);
   const resource = (config.url || '').replace(/^\/api\//, '/').split(/[/?]/).filter(Boolean)[0]?.toLowerCase();
@@ -63,6 +65,9 @@ api.interceptors.request.use(async (config) => {
 });
 api.interceptors.response.use((response) => {
   const current = getSessionToken();
+  if (response.config.sessionGeneration !== getSessionGeneration()) {
+    throw new axios.CanceledError('Session changed while request was in flight');
+  }
   // An old organization's slow response must neither replace its successor's JWT nor data.
   if (response.config.sessionToken && response.config.sessionToken !== current &&
       response.config.sessionScope !== scopeOf(validPayload(current))) {
@@ -74,18 +79,20 @@ api.interceptors.response.use((response) => {
   if (!response.config.authFlow && !response.config.sessionRefresh && token &&
       (response.config.sessionToken === current ||
       (current && response.config.sessionScope === scopeOf(validPayload(current))))) {
-    if (rotated) setSessionTokens(token, rotated);
-    else setSessionToken(token);
+    if (rotated) rotateSessionTokens(token, rotated);
+    else rotateSessionTokens(token);
   }
   return response;
 }, async (error) => {
   if (error.config?.sessionRefresh) return Promise.reject(error);
-  if (refreshFlight && error.config?.sessionToken === refreshFlight.token) {
+  if (refreshFlight && error.config?.sessionToken === refreshFlight.token &&
+      error.config?.sessionGeneration === refreshFlight.generation) {
     try { await refreshFlight.promise; } catch (_) { /* Refresh handler owns session cleanup. */ }
   }
   if (!error.config?.authFlow && error.response?.status === 401 && error.config?.sessionToken === getSessionToken() &&
+      error.config?.sessionGeneration === getSessionGeneration() &&
       !/^\/users\/(login|register|verify-account|reverify-account|reset-password)/.test(error.config?.url || '')) {
-    clearSession();
+    clearSessionIfCurrent(error.config.sessionToken, error.config.sessionGeneration);
   }
   return Promise.reject(error);
 });

@@ -46,7 +46,7 @@ const Tokens = () => {
       const mapped = list.map(r => ({
         id: r._id || r.id,
         name: r.name,
-        token: r.token,
+        tokenPrefix: r.token ? `${r.token.slice(0, 8)}…` : (r.tokenPrefix || ''),
         createdAt: r.createdAt,
         server: r.server // may be undefined if not stored; fine
       }));
@@ -131,7 +131,7 @@ const Tokens = () => {
         setTokens(prev => [{
           id: rec._id || rec.id,
           name: rec.name,
-          token: rec.token,
+          tokenPrefix: rec.token ? `${rec.token.slice(0, 8)}…` : '',
           createdAt: rec.createdAt,
           server: rec.server || ''
         }, ...prev]);
@@ -290,8 +290,8 @@ const Tokens = () => {
                   <tr key={t.id}>
                     <td className="text-break fw-bold text-primary" style={{ maxWidth: 130, textAlign: 'center' }}>{t.name || '-'}</td>
                     <td className="font-monospace text-muted" style={{ wordBreak: 'break-all', maxWidth: 400, fontSize: '0.85rem' }}>
-                      {t.token ? (
-                        <span data-token-id={t.id}>{t.token}</span>
+                      {t.tokenPrefix ? (
+                        <span data-token-id={t.id}>{t.tokenPrefix}</span>
                       ) : (
                         <span className="text-muted fst-italic">(hidden)</span>
                       )}
@@ -303,8 +303,7 @@ const Tokens = () => {
                         <button
                           type="button"
                           className={`btn btn-sm ${copiedToken === t.id ? 'btn-success' : 'btn-outline-secondary'}`}
-                          disabled={!t.token}
-                          onClick={() => copyToClipboard(t.token, t.id)}
+                          disabled
                           title="Copy Token"
                         >
                           {copiedToken === t.id ? 'Copied' : <FaCopy />}

@@ -4,6 +4,7 @@ import { Card, Button, Form, Alert, Row, Col } from 'react-bootstrap';
 import { FaKey, FaCopy, FaTrash, FaPlus, FaTimes } from 'react-icons/fa';
 import api from '../../services/api';
 import PageHeader from '../../components/common/PageHeader';
+import { useAuth } from '../../auth/AuthContext';
 import '../../styles/unified-table.css';
 
 // Access Keys management: creates scoped access keys with role-based permissions.
@@ -12,6 +13,7 @@ import '../../styles/unified-table.css';
 // }
 
 const AccountAccessKeys = () => {
+  const { payload } = useAuth();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [keys, setKeys] = useState([]);
@@ -23,27 +25,13 @@ const AccountAccessKeys = () => {
   const [entity, setEntity] = useState(''); // holds account id, group name, or org id
   const [role, setRole] = useState('owner');
   const [validity, setValidity] = useState('Default'); // placeholder for future validity options
-  const [accountName, setAccountName] = useState('');
-  const [accountId, setAccountId] = useState('');
+  const accountName = payload?.accountName || '';
+  const accountId = payload?.account || '';
   const [newToken, setNewToken] = useState(null);
   const [page, setPage] = useState(0);
   const [pageSize] = useState(10);
   const [copiedKey, setCopiedKey] = useState(null); // track which key was copied for feedback
   const [showForm, setShowForm] = useState(false);
-
-  // Decode token to get accountName (payload.accountName)
-  useEffect(() => {
-    try {
-      const token = localStorage.getItem('token');
-      if (token) {
-        const payloadB64 = token.split('.')[1];
-        const json = atob(payloadB64.replace(/-/g, '+').replace(/_/g, '/'));
-        const p = JSON.parse(decodeURIComponent(escape(json)));
-        if (p.accountName) setAccountName(p.accountName);
-        if (p.account) setAccountId(p.account);
-      }
-    } catch (_) { /* ignore decode errors */ }
-  }, []);
 
   const copyToClipboard = async (tokenValue, keyId) => {
     try {
@@ -99,7 +87,7 @@ const AccountAccessKeys = () => {
       const mapped = list.map(r => ({
         id: r._id || r.id,
         name: r.name,
-        token: r.token,
+        tokenPrefix: r.token ? `${r.token.slice(0, 8)}…` : (r.tokenPrefix || ''),
         to: r.to,
         role: r.role,
         group: r.group,
@@ -182,7 +170,7 @@ const AccountAccessKeys = () => {
         setKeys(prev => [{
           id: rec._id || rec.id,
           name: rec.name,
-          token: rec.token,
+          tokenPrefix: rec.token ? `${rec.token.slice(0, 8)}…` : '',
           to: permissionTo,
             role: role,
           group: permissionTo === 'group' ? entity : '',
@@ -351,8 +339,8 @@ const AccountAccessKeys = () => {
                           <tr key={k.id}>
                             <td className="fw-bold text-primary text-break" style={{ maxWidth: 180 }}>{k.name || '-'}</td>
                             <td className="font-monospace text-muted small" style={{ wordBreak: 'break-all', maxWidth: 360 }}>
-                              {k.token ? (
-                                <span data-key-id={k.id}>{k.token}</span>
+                              {k.tokenPrefix ? (
+                                <span data-key-id={k.id}>{k.tokenPrefix}</span>
                               ) : (
                                 <span className="text-muted fst-italic">(hidden)</span>
                               )}
@@ -370,8 +358,7 @@ const AccountAccessKeys = () => {
                                 <Button
                                   variant={copiedKey === k.id ? "success" : "outline-secondary"}
                                   size="sm"
-                                  disabled={!k.token}
-                                  onClick={() => copyToClipboard(k.token, k.id)}
+                                  disabled
                                   title="Copy"
                                 >
                                   {copiedKey === k.id ? 'Copied' : <FaCopy />}

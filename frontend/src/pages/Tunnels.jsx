@@ -1,6 +1,6 @@
 import useSessionTask from '../auth/useSessionTask';
 import PermissionButton from '../components/common/PermissionButton';
-import { clearSession, getSessionToken } from '../auth/session';
+import { getSessionToken } from '../auth/session';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Card, Table, Badge, Button, Alert, Form } from 'react-bootstrap';
 import { FaRoute, FaTrash, FaSync, FaNetworkWired, FaExclamationTriangle } from 'react-icons/fa';
@@ -26,6 +26,7 @@ const Tunnels = () => {
     try {
       const token = getSessionToken();
       if (!token) {
+        setLoading(false);
         navigate('/login');
         return;
       }
@@ -60,8 +61,7 @@ const Tunnels = () => {
       setLoading(false);
       
       if (error.response?.status === 401) {
-        clearSession();
-        navigate('/login');
+        if (!getSessionToken()) navigate('/login');
       }
     }
   }, [navigate]);

@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { Alert, Form } from 'react-bootstrap';
 import api from '../../services/api';
 import PageHeader from '../../components/common/PageHeader';
-import { decodeJwtPayload } from '../../auth/permissions';
+import { useAuth } from '../../auth/AuthContext';
 import '../../styles/unified-table.css';
 import './NotificationsSettings.css';
 
@@ -15,14 +15,10 @@ const RULE_NAMES = [
   'Static route state'
 ];
 
-const getTokenIds = () => {
-  const token = localStorage.getItem('token');
-  const payload = decodeJwtPayload(token);
-  return { org: payload?.org, account: payload?.account };
-};
-
 const NotificationsSettings = () => {
-  const { org, account } = getTokenIds();
+  const { payload, orgId } = useAuth();
+  const org = orgId;
+  const account = payload?.account;
   const [rules, setRules] = useState({});
   const [emailUsers, setEmailUsers] = useState([]);
   const [webhook, setWebhook] = useState({ webhookURL: '', sendCriticalAlerts: true, sendWarningAlerts: false });

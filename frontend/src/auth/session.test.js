@@ -1,4 +1,4 @@
-import { clearSession, getRefreshToken, getSessionToken, setSessionToken, setSessionTokens } from './session';
+import { clearSession, clearSessionIfCurrent, getRefreshToken, getSessionGeneration, getSessionToken, setSessionToken, setSessionTokens } from './session';
 
 beforeEach(() => {
   localStorage.clear();
@@ -47,4 +47,13 @@ test('clearing the session removes the access token from both stores', () => {
   expect(localStorage.getItem('token')).toBeNull();
   expect(sessionStorage.getItem('token')).toBeNull();
   expect(localStorage.getItem('refreshToken')).toBeNull();
+});
+
+test('conditional cleanup does not clear a newer session generation', () => {
+  setSessionTokens('same-access-token', 'old-refresh');
+  const oldGeneration = getSessionGeneration();
+  setSessionTokens('same-access-token', 'new-refresh');
+  expect(clearSessionIfCurrent('same-access-token', oldGeneration)).toBe(false);
+  expect(getSessionToken()).toBe('same-access-token');
+  expect(getRefreshToken()).toBe('new-refresh');
 });

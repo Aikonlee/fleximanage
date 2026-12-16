@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import App from './App';
 import { AuthProvider } from './auth/AuthContext';
-import { setSessionToken, getSessionToken } from './auth/session';
+import { setSessionToken, setSessionTokens, getSessionToken } from './auth/session';
 import api from './services/api';
 
 vi.mock('./components/Sidebar', () => ({ default: () => null }));
@@ -57,4 +57,24 @@ test('logout still clears the session and returns to login when revocation fails
   expect(localStorage.getItem('loginToken')).toBeNull();
   expect(screen.getByTestId('location')).toHaveTextContent('/login');
   expect(screen.getByText('Login page')).toBeInTheDocument();
+});
+
+test('late logout response does not clear or redirect a replacement login', async () => {
+  const currentToken = token();
+  setSessionToken(currentToken);
+  let finish;
+  adapter.mockImplementation(config => new Promise(resolve => {
+    finish = () => resolve({ config, status: 200, headers: {}, data: {} });
+  }));
+  renderApp();
+  fireEvent.click(screen.getByTitle('Logout'));
+  await waitFor(() => expect(adapter).toHaveBeenCalledTimes(1));
+
+  const replacementToken = token();
+  setSessionTokens(replacementToken, 'replacement-refresh');
+  finish();
+
+  await waitFor(() => expect(getSessionToken()).toBe(replacementToken));
+  expect(screen.getByTestId('location')).toHaveTextContent('/home');
+  expect(screen.queryByText('Login page')).not.toBeInTheDocument();
 });

@@ -45,7 +45,7 @@ import NetworkConnectivity from './pages/dashboards/NetworkConnectivity';
 import TrafficDashboard from './pages/dashboards/TrafficDashboard';
 import ComingSoon from './pages/ComingSoon';
 import { useAuth } from './auth/AuthContext';
-import { clearSession } from './auth/session';
+import { clearSessionIfCurrent, getSessionGeneration, getSessionToken } from './auth/session';
 import api from './services/api';
 import Forbidden from './components/Forbidden';
 import Register from './pages/Register';
@@ -67,13 +67,15 @@ function App() {
   const navigate = useNavigate();
   const handleLogin = () => navigate('/home', { replace: true });
   const handleLogout = async () => {
+    const token = getSessionToken();
+    const generation = getSessionGeneration();
     try {
       await api.get('/users/logout');
     } catch (_error) {
       // Best effort: a failed revocation must not keep the local session active.
     } finally {
-      clearSession();
-      navigate('/login', { replace: true });
+      const cleared = clearSessionIfCurrent(token, generation);
+      if (cleared || !getSessionToken()) navigate('/login', { replace: true });
     }
   };
 

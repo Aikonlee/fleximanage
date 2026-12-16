@@ -1,5 +1,5 @@
 import api, { inferBaseURL } from './api';
-import { setSessionToken, setSessionTokens, getSessionToken, getRefreshToken, clearSession } from '../auth/session';
+import { setSessionToken, setSessionTokens, rotateSessionTokens, getSessionToken, getRefreshToken, clearSession } from '../auth/session';
 const token = (org, perms = { devices: 15 }) => `eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ _id: 'user', account: 'account', org, exp: Math.floor(Date.now() / 1000) + 3600, perms }))}.signature`;
 const adapter = vi.fn();
 beforeEach(() => { localStorage.clear(); clearSession(); adapter.mockReset(); api.defaults.adapter = adapter; });
@@ -55,7 +55,7 @@ test('organization selection is accepted after a concurrent refresh within the o
   adapter.mockImplementation(config => new Promise(resolve => { finish = () => resolve({ config, status: 200, headers: { 'refresh-jwt': selected }, data: {} }); }));
   const request = api.post('/organizations/select', { org: 'B' });
   await vi.waitFor(() => expect(adapter).toHaveBeenCalledTimes(1));
-  setSessionToken(original + 'rotated'); finish();
+  rotateSessionTokens(original + 'rotated'); finish();
   await request;
   expect(getSessionToken()).toBe(selected);
 });
@@ -103,12 +103,45 @@ test('late refresh after logout cannot resurrect credentials or dispatch a waiti
   expect(getRefreshToken()).toBeNull();
 });
 
+test('late refresh failure cannot clear a newly logged-in session', async () => {
+  const expired = `header.${btoa(JSON.stringify({ _id: 'user', account: 'account', org: 'A', exp: 1 }))}.signature`;
+  const renewedLogin = token('B');
+  setSessionTokens(expired, 'old-refresh');
+  let fail;
+  adapter.mockImplementation(config => new Promise((_resolve, reject) => {
+    fail = () => reject({ config, response: { status: 401 } });
+  }));
+  const request = api.get('/devices');
+  await vi.waitFor(() => expect(adapter).toHaveBeenCalledTimes(1));
+  setSessionTokens(renewedLogin, 'new-refresh');
+  fail();
+  await expect(request).rejects.toBeTruthy();
+  expect(getSessionToken()).toBe(renewedLogin);
+  expect(getRefreshToken()).toBe('new-refresh');
+});
+
 test('a current-session 401 clears access and refresh credentials', async () => {
   setSessionTokens(token('A'), 'old-refresh');
   adapter.mockImplementation(config => Promise.reject({ config, response: { status: 401 } }));
   await expect(api.get('/devices')).rejects.toMatchObject({ response: { status: 401 } });
   expect(getSessionToken()).toBeNull();
   expect(getRefreshToken()).toBeNull();
+});
+
+test('late 401 cannot clear a replacement login with the same JWT', async () => {
+  const current = token('A');
+  setSessionTokens(current, 'old-refresh');
+  let fail;
+  adapter.mockImplementation(config => new Promise((_resolve, reject) => {
+    fail = () => reject({ config, response: { status: 401 } });
+  }));
+  const request = api.get('/devices');
+  await vi.waitFor(() => expect(adapter).toHaveBeenCalledTimes(1));
+  setSessionTokens(current, 'new-refresh');
+  fail();
+  await expect(request).rejects.toMatchObject({ response: { status: 401 } });
+  expect(getSessionToken()).toBe(current);
+  expect(getRefreshToken()).toBe('new-refresh');
 });
 
 test('an older rotation cannot overwrite a newer same-scope refresh token', async () => {

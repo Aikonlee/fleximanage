@@ -1,5 +1,6 @@
 import PermissionButton from '../../components/common/PermissionButton';
-import { setSessionToken } from '../../auth/session';
+import { rotateSessionTokens } from '../../auth/session';
+import { useAuth } from '../../auth/AuthContext';
 import React, { useEffect, useState, useCallback } from 'react';
 import api from '../../services/api';
 import { sortCountries } from '../../constants/countries';
@@ -10,23 +11,13 @@ import '../../styles/unified-table.css';
 // Displays current (selected) account info and allows updating editable fields:
 // name, country, companyType, companyDesc, forceMfa
 // Backend enforces that only current defaultAccount can be accessed.
-// Account id derived from JWT payload (token stored in localStorage on login).
+// Account id is derived from the active authentication payload.
 
 const COUNTRY_REGEX = /^[A-Za-z]{2}$/; // ISO alpha-2
 
-function decodeToken () {
-  try {
-    const token = localStorage.getItem('token');
-    if (!token) return null;
-    const parts = token.split('.');
-    if (parts.length < 2) return null;
-    const json = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
-    return JSON.parse(decodeURIComponent(escape(json)));
-  } catch (_e) { return null; }
-}
-
 export default function AccountProfile () {
-  const [accountId, setAccountId] = useState(null);
+  const { payload } = useAuth();
+  const accountId = payload?.account;
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
@@ -36,16 +27,12 @@ export default function AccountProfile () {
   const [fieldErrors, setFieldErrors] = useState({ country: '' });
   const countries = sortCountries();
 
-  // Derive account id once
   useEffect(() => {
-    const payload = decodeToken();
-    if (payload?.account) {
-      setAccountId(payload.account);
-    } else {
+    if (!accountId) {
       setError('No account selected in token. Please log in again.');
       setLoading(false);
     }
-  }, []);
+  }, [accountId]);
 
   const load = useCallback(async (id) => {
     if (!id) return;
@@ -102,7 +89,7 @@ export default function AccountProfile () {
       setAcct(resp.data);
       // If backend returns updated token in Refresh-JWT header, persist it
       const newToken = resp.headers['refresh-jwt'] || resp.headers['Refresh-JWT'];
-      if (newToken) setSessionToken(newToken);
+      if (newToken) rotateSessionTokens(newToken);
       setShowModal(false);
     } catch (e) {
       setError(e.response?.data?.error || e.message || 'Update failed');

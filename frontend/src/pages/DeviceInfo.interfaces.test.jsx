@@ -6,6 +6,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom';
 import DeviceInfo from './DeviceInfo';
 import api from '../services/api';
+import { clearSession, setSessionToken } from '../auth/session';
 
 const DEVICE_ID = 'dev-1';
 const mockNavigate = vi.fn();
@@ -117,12 +118,15 @@ async function renderInterfacesTab() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  delete window.__FLEXIWAN_SERVER_CONFIG__;
+  clearSession();
   localStorage.setItem('token', 'test-token');
   alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 });
 
 afterEach(() => {
-  localStorage.removeItem('token');
+  delete window.__FLEXIWAN_SERVER_CONFIG__;
+  clearSession();
   alertSpy.mockRestore();
 });
 
@@ -224,6 +228,43 @@ test('selecting LAN instead of WAN sends type LAN in the PUT body on Update Devi
 
   const updatedEth0 = putCalls[0][0].data.interfaces.find((i) => i._id === 'iface-1');
   expect(updatedEth0.type).toBe('LAN');
+});
+
+test('failed device save preserves interface draft and reports failure without refreshing', async () => {
+  api.mockImplementation(async (config) => {
+    const method = (config.method || 'GET').toUpperCase();
+    const url = config.url || '';
+    if (method === 'GET' && (url === `/devices/${DEVICE_ID}` || url.startsWith(`/devices/${DEVICE_ID}?`))) {
+      return { status: 200, data: makeSampleDevice() };
+    }
+    if (method === 'GET' && url === `/devices/${DEVICE_ID}/staticroutes`) return { status: 200, data: [] };
+    if (method === 'PUT' && url === `/devices/${DEVICE_ID}`) {
+      throw Object.assign(new Error('Request failed'), { response: { status: 500, data: { error: 'save rejected' } } });
+    }
+    throw new Error(`Unexpected API call: ${method} ${url}`);
+  });
+  await renderInterfacesTab();
+  const eth0Select = within(screen.getByText('eth0').closest('tr')).getByRole('combobox');
+  fireEvent.change(eth0Select, { target: { value: 'TRUNK' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update Device' }));
+
+  await waitFor(() => expect(alertSpy).toHaveBeenCalledWith('Update failed: save rejected'));
+  expect(eth0Select.value).toBe('TRUNK');
+  expect(api.mock.calls.some(([config]) => config.url?.startsWith(`/devices/${DEVICE_ID}?refresh=`))).toBe(false);
+});
+
+test('device info reads its access token from sessionStorage when configured', async () => {
+  window.__FLEXIWAN_SERVER_CONFIG__ = { jwtInSessionStorage: true };
+  setSessionToken('session-only-token');
+  stubDeviceApi();
+  render(
+    <MemoryRouter>
+      <DeviceInfo />
+    </MemoryRouter>
+  );
+  expect(await screen.findByText(/edge-machine-01/)).toBeInTheDocument();
+  expect(sessionStorage.getItem('token')).toBe('session-only-token');
+  expect(localStorage.getItem('token')).toBeNull();
 });
 
 test('interface with type NONE shows NONE label with no option selected and choosing WAN sends type WAN in PUT', async () => {

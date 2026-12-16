@@ -10,7 +10,7 @@ import DeviceTroubleshootingPanels from '../components/device/DeviceTroubleshoot
 import DeviceStatusPanels from '../components/device/DeviceStatusPanels';
 import DeviceGeneral from '../components/device/DeviceGeneral';
 import PermissionButton from '../components/common/PermissionButton';
-import { clearSession } from '../auth/session';
+import { getSessionToken } from '../auth/session';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Badge, Form, Table, Alert, Spinner, Row, Col } from 'react-bootstrap';
@@ -136,23 +136,26 @@ const DeviceInfo = () => {
   // --- API Logic ---
 
   const apiCall = useCallback(async (url, options = {}) => {
-    const token = localStorage.getItem('token');
-    if (!token) { navigate('/login'); return null; }
+    const token = getSessionToken();
+    if (!token) {
+      navigate('/login');
+      throw new Error('No active session');
+    }
     try {
       const response = await api({
         url: url,
         method: options.method || 'GET',
-        headers: { 'Authorization': `Bearer ${token}`, ...options.headers },
+        headers: { ...options.headers },
         data: options.body ? JSON.parse(options.body) : undefined
       });
       return { ok: response.status >= 200 && response.status < 300, data: response.data, status: response.status };
     } catch (error) {
-      if (error.response?.status === 401) { clearSession(); navigate('/login'); return null; }
+      if (error.response?.status === 401 && !getSessionToken()) navigate('/login');
       throw error;
     }
   }, [navigate]);
 
-  const fetchDeviceInfo = useCallback(async (forceRefresh = false) => {
+  const fetchDeviceInfo = useCallback(async (forceRefresh = false, throwOnError = false) => {
     try {
       const url = `/devices/${deviceId}${forceRefresh ? '?refresh=' + Date.now() : ''}`;
       const response = await apiCall(url);
@@ -207,6 +210,7 @@ const DeviceInfo = () => {
     } catch (err) {
       console.error(err.message);
       setLoading(false);
+      if (throwOnError) throw err;
     }
   }, [deviceId, apiCall]);
 
@@ -251,9 +255,10 @@ const DeviceInfo = () => {
   }, []);
 
   const handleUpdateDevice = async () => {
+    let updateData;
     try {
       setLoading(true);
-      const updateData = { name: deviceName, description, isApproved };
+      updateData = { name: deviceName, description, isApproved };
       if (Object.keys(interfaceChanges).length > 0 && device?.interfaces) {
         updateData.interfaces = device.interfaces.map(iface => {
           // Clone changes to avoid mutating state
@@ -280,13 +285,21 @@ const DeviceInfo = () => {
           return mergedInterface;
         });
       }
-      await apiCall(`/devices/${deviceId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updateData) });
-      await fetchDeviceInfo(true);
-      setInterfaceChanges({});
-      alert('Device updated successfully');
+      const saveResponse = await apiCall(`/devices/${deviceId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updateData) });
+      if (!saveResponse?.ok) throw new Error('Device update was not confirmed');
     } catch (err) {
       const errorMsg = err.response?.data?.error || err.response?.data?.message || err.message || 'Unknown error';
       alert('Update failed: ' + errorMsg);
+      setLoading(false);
+      return;
+    }
+    setInterfaceChanges({});
+    try {
+      await fetchDeviceInfo(true, true);
+      alert('Device updated successfully');
+    } catch (err) {
+      const errorMsg = err.response?.data?.error || err.response?.data?.message || err.message || 'Unknown error';
+      alert('Device saved successfully, but refresh failed: ' + errorMsg);
     } finally {
       setLoading(false);
     }

@@ -3,6 +3,7 @@ import { decodeJwtPayload } from './permissions';
 export const TOKEN_KEY = 'token';
 const listeners = new Set();
 let refreshTokenMemory = null;
+let sessionGeneration = 0;
 
 // jwtInSessionStorage is injected by the backend into window.__FLEXIWAN_SERVER_CONFIG__.
 // Missing config, a missing flag, or any access error keeps the access JWT in localStorage.
@@ -15,11 +16,9 @@ function accessTokenStorage() {
 
 export const getSessionToken = () => accessTokenStorage().getItem(TOKEN_KEY);
 export const getRefreshToken = () => refreshTokenMemory;
-export function setSessionTokens(token, refreshToken) {
-  refreshTokenMemory = refreshToken;
-  setSessionToken(token);
-}
-export function setSessionToken(token) {
+export const getSessionGeneration = () => sessionGeneration;
+
+function writeSessionToken(token) {
   if (token) {
     const active = accessTokenStorage();
     const other = active === sessionStorage ? localStorage : sessionStorage;
@@ -34,13 +33,48 @@ export function setSessionToken(token) {
     localStorage.removeItem('loginToken');
     sessionStorage.removeItem('loginToken');
   }
+}
+
+function notifySessionChange() {
   listeners.forEach((listener) => listener());
 }
-export const clearSession = () => setSessionToken(null);
+
+export function setSessionTokens(token, refreshToken) {
+  sessionGeneration += 1;
+  refreshTokenMemory = refreshToken;
+  writeSessionToken(token);
+  notifySessionChange();
+}
+
+export function rotateSessionTokens(token, refreshToken) {
+  if (refreshToken !== undefined) refreshTokenMemory = refreshToken;
+  writeSessionToken(token);
+  notifySessionChange();
+}
+
+export function setSessionToken(token) {
+  if (!token || getSessionToken() !== token) sessionGeneration += 1;
+  writeSessionToken(token);
+  notifySessionChange();
+}
+
+export function clearSession() {
+  sessionGeneration += 1;
+  writeSessionToken(null);
+  notifySessionChange();
+}
+
+export function clearSessionIfCurrent(token, generation) {
+  if (getSessionToken() !== token || getSessionGeneration() !== generation) return false;
+  clearSession();
+  return true;
+}
+
 export function subscribeSession(listener) {
   listeners.add(listener);
   const onStorage = (event) => {
     if (event.key === TOKEN_KEY || event.key === null) {
+      sessionGeneration += 1;
       refreshTokenMemory = null;
       listener();
     }

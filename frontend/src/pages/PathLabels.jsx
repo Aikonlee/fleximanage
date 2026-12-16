@@ -1,5 +1,5 @@
 import PermissionButton from '../components/common/PermissionButton';
-import { clearSession } from '../auth/session';
+import { getSessionToken } from '../auth/session';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Modal, Form, Button, Alert } from 'react-bootstrap';
 import { FaPlus, FaEdit, FaTrash } from 'react-icons/fa';
@@ -24,7 +24,7 @@ const PathLabels = () => {
 
   const fetchLabels = useCallback(async () => {
     try {
-      const token = localStorage.getItem('token');
+      const token = getSessionToken();
       if (!token) { navigate('/login'); return; }
       const res = await api.get('/pathlabels');
       setLabels(res.data);
@@ -32,8 +32,7 @@ const PathLabels = () => {
     } catch (err) {
       setError(err.response?.data?.error || err.message || 'Failed to fetch path labels');
       if (err.response?.status === 401) {
-        clearSession();
-        navigate('/login');
+        if (!getSessionToken()) navigate('/login');
       }
     } finally {
       setLoading(false);

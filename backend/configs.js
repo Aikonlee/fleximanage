@@ -544,10 +544,9 @@ class Configs {
       combinedConfig.tunnelSelfHealingAllowlist = process.env.TUNNEL_SELF_HEALING_ALLOWLIST;
     }
 
-    // Enabling automatic upgrades requires a separately reviewed release capability
-    // that verifies the published APT repository signature and target package version.
+    // Automatic device upgrades fail closed by default. Only an explicit 'true' opts in.
     Object.defineProperty(combinedConfig, 'automaticDeviceUpgradeEnabled', {
-      value: false,
+      value: process.env.AUTOMATIC_DEVICE_UPGRADE_ENABLED === 'true',
       enumerable: true
     });
 

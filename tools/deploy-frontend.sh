@@ -80,13 +80,22 @@ cleanup() { rm -rf "$BUILD_ROOT"; }
 trap cleanup EXIT
 
 git -C "$REPO_DIR" archive "$REF" frontend | tar -x -C "$BUILD_ROOT"
+VERSION="$(/usr/bin/node -e '
+  const { version } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
+    console.error("ERROR: missing or invalid version in frontend/package.json");
+    process.exit(1);
+  }
+  process.stdout.write(version);
+' "$BUILD_ROOT/frontend/package.json")" || exit 3
 ln -s "$DEPLOY_DIR/frontend/node_modules" "$BUILD_ROOT/frontend/node_modules"
 (cd "$BUILD_ROOT/frontend" && BUILD_REV="$SHORT" /usr/bin/node ./node_modules/vite/bin/vite.js build --configLoader runner --outDir "$BUILD_ROOT/newbuild")
 
 BUNDLE="$(find "$BUILD_ROOT/newbuild/static" -maxdepth 1 -name 'index-*.js' -print -quit)"
 [ -n "$BUNDLE" ] || { echo "ERROR: build produced no index JS bundle" >&2; exit 3; }
 grep -q "$SHORT" "$BUNDLE" || { echo "ERROR: built bundle does not embed revision $SHORT" >&2; exit 3; }
-grep -q "All Rights Reserved · Rev $SHORT" "$BUNDLE" || { echo "ERROR: built bundle does not display copyright revision $SHORT" >&2; exit 3; }
+FOOTER="All Rights Reserved · v$VERSION · Rev $SHORT"
+grep -Fq "$FOOTER" "$BUNDLE" || { echo "ERROR: built bundle does not display '$FOOTER'" >&2; exit 3; }
 
 install -d -m 0700 -o root -g root "$SNAP"
 tar -C "$DEPLOY_DIR/frontend" -cf "$SNAP/frontend-build-before.tar" build

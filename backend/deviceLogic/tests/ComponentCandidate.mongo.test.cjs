@@ -42,8 +42,10 @@ test('persists a single winning lease and its audit across service instances', a
     let now = new Date('2026-12-04T12:00:00Z');
     const verifier = async () => ({
         package: 'flexiwan-agent',
-        component_version: '6.6.7-1',
-        sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e'
+        component_version: '6.6.7-2',
+        sha256: 'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6',
+        debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/f/flexiwan-agent/' +
+            'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6/flexiwan-agent_amd64.deb'
     });
     const options = { model: Model, verifier, clock: () => now };
     const first = new ComponentCandidateService(options);

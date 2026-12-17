@@ -27,8 +27,8 @@ COMPONENT = "main"
 ARCHITECTURE = "amd64"
 PACKAGE = "flexiwan-agent"
 DEVICE_RELEASE = "6.6.7"
-VERSION = "6.6.7-1"
-SHA256 = "583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e"
+VERSION = "6.6.7-2"
+SHA256 = "b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6"
 FINGERPRINT = "9C855899E18B3020823AFDF1B0664CC7C45B00BD"
 RELEASE_LIMIT = 1024 * 1024
 INDEX_LIMIT = 16 * 1024 * 1024
@@ -272,7 +272,7 @@ def candidate_filename(data):
     return name
 
 
-def verify(keyring, *, download=fetch, fingerprint=FINGERPRINT, now=None):
+def verify_snapshot(keyring, *, download=fetch, fingerprint=FINGERPRINT, now=None):
     if not re.fullmatch(r"[0-9A-F]{40}", fingerprint):
         raise VerificationError("invalid pinned fingerprint")
     dist = f"dists/{SUITE}/"
@@ -283,12 +283,13 @@ def verify(keyring, *, download=fetch, fingerprint=FINGERPRINT, now=None):
     index = read_artifact(download, dist + path, size)
     if len(index) != size or hashlib.sha256(index).hexdigest() != digest:
         raise VerificationError("Packages checksum or size mismatch")
-    filename = candidate_filename(unpack_index(path, index))
+    packages = unpack_index(path, index)
+    filename = candidate_filename(packages)
     package_hash = hashlib.sha256()
     download(filename, PACKAGE_LIMIT, package_hash.update)
     if package_hash.hexdigest() != SHA256:
         raise VerificationError("downloaded package SHA256 mismatch")
-    return {
+    candidate = {
         "device_release": DEVICE_RELEASE,
         "component_version": VERSION,
         "package": PACKAGE,
@@ -297,6 +298,12 @@ def verify(keyring, *, download=fetch, fingerprint=FINGERPRINT, now=None):
         "filename": filename,
         "signing_fingerprint": fingerprint,
     }
+    return candidate, release, packages
+
+
+def verify(keyring, **kwargs):
+    candidate, _, _ = verify_snapshot(keyring, **kwargs)
+    return candidate
 
 
 def main():

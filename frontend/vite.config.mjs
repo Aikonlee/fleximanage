@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
@@ -12,10 +13,11 @@ function resolveBuildRev() {
   return process.env.BUILD_REV || process.env.VITE_BUILD_REV || 'dev';
 }
 
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 const buildRev = resolveBuildRev();
 
 export default defineConfig({
-  define: { __BUILD_REV__: JSON.stringify(buildRev) },
+  define: { __PRODUCT_VERSION__: JSON.stringify(version), __BUILD_REV__: JSON.stringify(buildRev) },
   plugins: [react()],
   envPrefix: ['VITE_', 'REACT_APP_'],
   build: { outDir: 'build', assetsDir: 'static', manifest: true, emptyOutDir: true },

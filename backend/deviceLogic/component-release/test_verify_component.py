@@ -7,6 +7,7 @@ import email.utils
 import hashlib
 import io
 import lzma
+import runpy
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,7 +19,7 @@ import verify_component as verifier
 NOW = dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)
 DIST = "dists/trixie/"
 INDEX = "main/binary-amd64/Packages.xz"
-FILENAME = "pool/main/f/flexiwan-agent/flexiwan-agent_6.6.7-1_amd64.deb"
+FILENAME = "pool/main/f/flexiwan-agent/flexiwan-agent_6.6.7-2_amd64.deb"
 DEB = b"offline package bytes"
 DIGEST = hashlib.sha256(DEB).hexdigest()
 
@@ -125,7 +126,7 @@ class VerifierTests(unittest.TestCase):
     def fixture(self, *, record=None, days=1, signer=0, duplicate_index=False, valid_until=True):
         if record is None:
             record = (
-                f"Package: flexiwan-agent\nVersion: 6.6.7-1\nArchitecture: amd64\n"
+                f"Package: flexiwan-agent\nVersion: 6.6.7-2\nArchitecture: amd64\n"
                 f"SHA256: {DIGEST}\nFilename: {FILENAME}\n"
             )
         index = lzma.compress(record.encode())
@@ -152,11 +153,29 @@ class VerifierTests(unittest.TestCase):
     def test_valid_candidate(self):
         result = self.verify(self.fixture())
         self.assertEqual(result, {
-            "device_release": "6.6.7", "component_version": "6.6.7-1",
+            "device_release": "6.6.7", "component_version": "6.6.7-2",
             "package": "flexiwan-agent", "architecture": "amd64",
             "sha256": DIGEST, "filename": FILENAME, "signing_fingerprint": self.fingerprints[0],
         })
         self.assertEqual(self.downloads, [DIST + "InRelease", DIST + INDEX, FILENAME])
+
+    def test_metadata_uses_signed_components(self):
+        build = runpy.run_path(str(Path(__file__).with_name("apt-metadata.py")))["build_metadata"]
+        snapshot = (
+            {"component_version": verifier.VERSION},
+            b"Valid-Until: Thu, 24 Dec 2026 06:47:10 GMT\n",
+            b"Package: vpp\nArchitecture: amd64\nVersion: 26.02-rc0\n",
+        )
+        with patch.object(verifier, "verify_snapshot", return_value=snapshot):
+            result = build(None, verifier.REPOSITORY, None)
+            self.assertEqual(result["components"], {
+                "agent": {"version": "6.6.7-2"}, "vpp": {"version": "26.02-rc0"},
+            })
+            self.assertEqual(result["distributionDueDate"], "2026-12-24T06:47:10Z")
+            with tempfile.NamedTemporaryFile() as manifest:
+                Path(manifest.name).write_text('{"components":{"agent":"6.6.7-1"}}')
+                with self.assertRaisesRegex(verifier.VerificationError, "conflicts"):
+                    build(None, verifier.REPOSITORY, manifest.name)
 
     def test_tampered_release(self):
         files = self.fixture()
@@ -206,7 +225,7 @@ class VerifierTests(unittest.TestCase):
     def test_candidate_mismatches(self):
         for field, old, new, message in (
             ("Package", "flexiwan-agent", "another-package", "exact package"),
-            ("Version", "6.6.7-1", "6.6.7", "exact package"),
+            ("Version", "6.6.7-2", "6.6.7", "exact package"),
             ("Architecture", "amd64", "all", "exact package"),
             ("SHA256", DIGEST, "0" * 64, "candidate SHA256"),
             ("Filename", FILENAME, "../candidate.deb", "unsafe repository path"),
@@ -215,7 +234,7 @@ class VerifierTests(unittest.TestCase):
         ):
             with self.subTest(field=field, new=new):
                 record = (
-                    f"Package: flexiwan-agent\nVersion: 6.6.7-1\nArchitecture: amd64\n"
+                    f"Package: flexiwan-agent\nVersion: 6.6.7-2\nArchitecture: amd64\n"
                     f"SHA256: {DIGEST}\nFilename: {FILENAME}\n"
                 ).replace(f"{field}: {old}\n", f"{field}: {new}\n")
                 with self.assertRaisesRegex(verifier.VerificationError, message):
@@ -224,7 +243,7 @@ class VerifierTests(unittest.TestCase):
 
     def test_duplicate_candidate(self):
         record = (
-            f"Package: flexiwan-agent\nVersion: 6.6.7-1\nArchitecture: amd64\n"
+            f"Package: flexiwan-agent\nVersion: 6.6.7-2\nArchitecture: amd64\n"
             f"SHA256: {DIGEST}\nFilename: {FILENAME}\n"
         )
         with self.assertRaisesRegex(verifier.VerificationError, "duplicate candidate"):

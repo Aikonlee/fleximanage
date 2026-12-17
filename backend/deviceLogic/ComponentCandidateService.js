@@ -11,11 +11,11 @@ const OBJECT_ID = /^[a-f0-9]{24}$/;
 const DEVICE_ID = new RegExp(`^(?:${UUID.source}|${OBJECT_ID.source})$`);
 const PIN = Object.freeze({
   packageName: 'flexiwan-agent',
-  version: '6.6.7-1',
-  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
+  version: '6.6.7-2',
+  sha256: 'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6',
   debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
       'f/flexiwan-agent/' +
-      '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e/' +
+      'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6/' +
       'flexiwan-agent_amd64.deb'
 });
 

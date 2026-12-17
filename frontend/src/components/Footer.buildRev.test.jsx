@@ -1,3 +1,4 @@
+import { version } from '../../package.json';
 import React from 'react';
 import { render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -15,7 +16,7 @@ vi.mock('../services/api', () => ({
 
 test('build revision is a short sha or the dev fallback', () => {
   expect(BUILD_REV).toMatch(/^(dev|[0-9a-f]{4,40})$/);
-  expect(COPYRIGHT_TEXT).toBe(`© OpenSource-OpenNetworking.org 2025.10, All Rights Reserved · Rev ${BUILD_REV}`);
+  expect(COPYRIGHT_TEXT).toBe(`© OpenSource-OpenNetworking.org 2025.10, All Rights Reserved · v${version} · Rev ${BUILD_REV}`);
 });
 
 test('footer, login, and register show the same revision suffix and only login uses the light variant', () => {

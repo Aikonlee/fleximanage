@@ -1,0 +1,60 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check tag, package versions and release notes
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const tag = process.env.GITHUB_REF_NAME;
+          for (const dir of ['backend', 'frontend']) {
+            const pkg = require('./' + dir + '/package.json');
+            const lock = require('./' + dir + '/package-lock.json');
+            assert.equal(tag, 'v' + pkg.version, dir + ' version mismatch');
+            assert.equal(lock.version, pkg.version);
+            assert.equal(lock.packages[''].version, pkg.version);
+          }
+          NODE
+          test -s "docs/RELEASE-${GITHUB_REF_NAME#v}.md"
+
+  validation:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: validation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Publish release notes and validated frontend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          notes="docs/RELEASE-${tag#v}.md"
+          asset="flexiManage-$tag-frontend.tar.gz"
+          gh run download "$GITHUB_RUN_ID" --name frontend-build --dir "$RUNNER_TEMP/frontend"
+          tar -czf "$asset" -C "$RUNNER_TEMP/frontend" .
+          if gh release view "$tag" >/dev/null; then
+            gh release edit "$tag" --title "flexiManage $tag" --notes-file "$notes"
+            gh release upload "$tag" "$asset" --clobber
+          else
+            gh release create "$tag" "$asset" --verify-tag --title "flexiManage $tag" --notes-file "$notes"
+          fi

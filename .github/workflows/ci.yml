@@ -4,6 +4,7 @@ on:
     branches: [dev]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -30,11 +31,12 @@ jobs:
       - name: Verify build embeds commit revision
         working-directory: frontend
         run: |
+          version="$(node -p "require('./package.json').version")"
           short="${GITHUB_SHA::8}"
           bundle="$(find build/static -maxdepth 1 -name 'index-*.js' -print -quit)"
           test -n "$bundle"
           grep -Fq "$short" "$bundle"
-          grep -Fq "All Rights Reserved · Rev $short" "$bundle"
+          grep -Fq "All Rights Reserved · v$version · Rev $short" "$bundle"
       - run: npm audit --audit-level=moderate
         working-directory: frontend
       - run: test ! -e build/direct-login.html && test ! -e build/fix-auth.html

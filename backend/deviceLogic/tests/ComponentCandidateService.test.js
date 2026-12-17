@@ -27,11 +27,11 @@ const actor = 'operator';
 const start = Date.parse('2026-01-01T00:00:00Z');
 const verified = {
   package: 'flexiwan-agent',
-  component_version: '6.6.7-1',
-  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e',
+  component_version: '6.6.7-2',
+  sha256: 'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6',
   debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/' +
       'f/flexiwan-agent/' +
-      '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e/' +
+      'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6/' +
       'flexiwan-agent_amd64.deb'
 };
 

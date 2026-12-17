@@ -64,8 +64,10 @@ const scheduledAt = '2030-01-20T18:30:00.000Z';
 const registration = { allowedDeviceUuids: [allowed] };
 const pin = {
   packageName: 'flexiwan-agent',
-  version: '6.6.7-1',
-  sha256: '583d0d001371a80de4067b416b97160a976d4a826b12ca1c41c0ea7736eb095e'
+  version: '6.6.7-2',
+  sha256: 'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6',
+  debUrl: 'https://deb.opensource-opennetworking.org/current/pool/main/f/flexiwan-agent/' +
+      'b0881bbe94f8eccd681c31fa1305d92a94ab11448e83d27aec8c2bfac55871d6/flexiwan-agent_amd64.deb'
 };
 
 // Fixed verifier stub. This suite does not run Python or verify APT signatures.
@@ -79,7 +81,8 @@ const verifyCandidate = jest.fn(async options => {
   return Object.freeze({
     package: pin.packageName,
     component_version: pin.version,
-    sha256: pin.sha256
+    sha256: pin.sha256,
+    debUrl: pin.debUrl
   });
 });
 

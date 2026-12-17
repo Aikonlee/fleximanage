@@ -75,7 +75,7 @@ test('dispatches an explicit component job and returns the lease/job ids', async
   expect(data.tasks[0].message).toBe('component-install');
   expect(data.tasks[0].params).toMatchObject({
     package: 'flexiwan-agent',
-    version: '6.6.7-1',
+    version: '6.6.7-2',
     sha256: ComponentCandidateService.PIN.sha256,
     debUrl: ComponentCandidateService.PIN.debUrl
   });

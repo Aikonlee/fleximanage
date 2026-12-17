@@ -229,7 +229,8 @@ class SwVersionUpdateManager {
           }
 
           const componentOnlyVersions = { ...versions, device: installedTarget };
-          if (isDeepStrictEqual(stored.versions, componentOnlyVersions)) {
+          if (isDeepStrictEqual(stored.versions, componentOnlyVersions) &&
+              isDeepStrictEqual(stored.versionDeadline, deadline)) {
             return;
           }
 

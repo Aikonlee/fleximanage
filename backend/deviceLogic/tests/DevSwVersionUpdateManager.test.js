@@ -69,7 +69,7 @@ afterEach(() => {
 describe('repository polling', () => {
   it.each(['6.5.18', '6.4.100', '6.5.19', '6.5.019', '6.6', '6.6.bad', undefined,
     ['6.6.2'], '7.0.0'])('ignores repository device version %p', async version => {
-    fetchWithRetry.mockResolvedValue(release(version));
+    fetchWithRetry.mockResolvedValue(release(version, expired.toISOString()));
 
     await manager.pollDevSwRepo();
 
@@ -88,6 +88,20 @@ describe('repository polling', () => {
     expect(globalVersion.findOneAndUpdate).not.toHaveBeenCalled();
     expect(devices.aggregate).not.toHaveBeenCalled();
     expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/downgrade/i));
+  });
+
+  it('renews an expired deadline without notifying when versions are unchanged', async () => {
+    fetchWithRetry.mockResolvedValue(release(current.versions.device));
+
+    await manager.pollDevSwRepo();
+
+    expect(globalVersion.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: current._id, 'versions.device': current.versions.device },
+      { $set: { versions: current.versions, versionDeadline: deadline } },
+      expect.objectContaining({ upsert: false })
+    );
+    expect(devices.aggregate).not.toHaveBeenCalled();
+    expect(sendNotifications).not.toHaveBeenCalled();
   });
 
   it('updates component-only release without notifying a device upgrade', async () => {

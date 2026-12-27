@@ -32,7 +32,7 @@ export default function DeviceTroubleshootingPanels({ activeTab, currentSubTab, 
         )}
 {activeTab === 'troubleshooting' && currentSubTab === 'packet-traces' && (
           <div className="global-settings-card text-muted">
-            Packet trace capture is not implemented in this build yet.
+            Packet trace capture is not available in this build. Use Jobs to inspect queued device commands, or Device Logs for diagnostics.
           </div>
         )}
 {activeTab === 'troubleshooting' && currentSubTab === 'recovery-info' && (

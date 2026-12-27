@@ -1,0 +1,64 @@
+# flexiManage feature status
+
+This file is the single source of menu and feature status. Update it with each accepted package, including the revision, evidence and remaining gaps. See the [active development plan](DEVELOPMENT-PLAN.md). This baseline makes no production deployment claim.
+
+## Baseline and acceptance
+
+- flexiManage dev `08a2d00b` plus local commits `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
+- Canonical flexiEdge main `e979c5c` / final13. Core final13 fleet acceptance is recorded for that baseline. It does not establish end-to-end acceptance for each menu or the three local changes.
+
+| State | Meaning |
+| --- | --- |
+| `shipped` | Menu, API/backend path and supporting tests or acceptance evidence meet the gate below. |
+| `partial` | At least one layer is missing or unverified, including any unverified end-to-end path. |
+| `placeholder` | The UI explicitly says the feature is unavailable or coming soon. |
+| `roadmap` | The feature is planned and unimplemented. |
+
+Before marking a feature `shipped`, record evidence for the model/API, UI, job/agent handler, read-back, restart and persistence, upgrade and rollback, negative tests, role-based access control (RBAC) and tenant isolation tests, telemetry and documentation. Document why any inapplicable step can be excluded. Menu rendering alone is insufficient.
+
+## Menu and device features
+
+Grouped entries share the same status. The evidence column identifies known coverage and what still needs verification. Test references indicate source coverage only.
+
+| Area | Feature | State | Evidence and gaps |
+| --- | --- | --- | --- |
+| Home | Home | `partial` | Verify role-specific content and navigation. |
+| Account | Profile, Organizations, Access Keys | `partial` | Verify saved changes, key revocation and organization boundaries. |
+| Account | MFA | `partial` | MfaSettings and MfaChallenge source and tests exist. Deployed bundle verification is pending. |
+| Account | Notifications, Billing | `partial` | Verify preference persistence, delivery and billing permissions. |
+| Users | Users | `partial` | Verify membership changes and cross-tenant denial. |
+| Inventory | Devices, Tokens | `partial` | Core fleet acceptance exists. Enrollment, token lifecycle and access tests remain unverified as a complete workflow. |
+| Traffic Optimization | Device Templates | `partial` | UI, API, frontend tests and backend tests exist on dev. Verify device apply, batch behavior and rollback end to end. |
+| Traffic Optimization | Tunnels, Path Labels, Path Selection Policy | `partial` | Verify device read-back, path changes and failover under traffic. |
+| Traffic Optimization | QoS, Application Identification | `partial` | Verify classification and queue behavior under load. |
+| Traffic Optimization | Link Monitors | `partial` | Management UI and LinkMonitorsService exist. flexiEdge handles add-link-monitor, modify-link-monitor and remove-link-monitor. Verify live probes end to end on the target release. The page manages definitions. |
+| Traffic Optimization | IPsec Peering | `partial` | Peering code exists. Lab negotiation and recovery evidence is missing. |
+| App Store | Remote Worker VPN, ntopng | `partial` | Remote Worker VPN has a handler. ntopng has an agent module but lacks a flexiManage handler. Verify install, operation and removal. |
+| Security | Firewall Policies | `partial` | Verify policy enforcement and rollback on devices. |
+| Security | High Availability | `partial` | HA code exists. Lab VRRP failover and recovery remain unverified. |
+| Security | Network Healing | `partial` | NetworkHealing.jsx and its test in `08f9329f` cover observed tunnel state only. No AI policy configuration is provided. |
+| Dashboards | Network Connectivity, World Map, Traffic PPS/BPS | `partial` | Verify live data accuracy, freshness and tenant filtering. |
+| Troubleshoot | Device Upgrade | `partial` | Verify the complete menu-driven upgrade and rollback cycle. |
+| Troubleshoot | Host OS Upgrade | `partial` | DeviceUpgrade.jsx and its test in `32c2b2b9` cover the UI action. No live OS upgrade verified. |
+| Troubleshoot | Jobs | `partial` | Jobs.jsx and its test in `1c4dd592` cover the page for `/api/jobs`. Live Kue/backend behavior remains unverified. |
+| Troubleshoot | Notifications | `partial` | Verify event delivery and visibility across roles. |
+| Device configuration | Interfaces, Firewall and NAT, Static Routes, DHCP | `partial` | Verify applied configuration, traffic behavior and persistence after restart. |
+| Device configuration | OSPF, BGP, Routing Filters, Advanced Routing | `partial` | Configuration code exists. Lab evidence for convergence, filtering and recovery is missing. |
+| Device troubleshooting | Command, Edge Setting, Logs, Recovery Info | `partial` | Verify command execution, settings read-back, log retrieval and recovery data against a live device. |
+| Device troubleshooting | Packet Traces | `placeholder` | Capture is unimplemented. The panel directs users to Jobs and Device Logs. |
+| Admin / About | All Organizations, About | `partial` | Verify admin scope restrictions and displayed build information. |
+
+## Roadmap On-Going mapping
+
+| Initiative | State | Remaining work |
+| --- | --- | --- |
+| Device templating | `partial` | Verify Device Templates apply and rollback on devices. |
+| Wizards | `partial` | Verify onboarding through successful enrollment. |
+| Linux app diversion | `partial` | Verify traffic diversion and restoration on Linux. |
+| QBR measurement | `partial` | Record lab measurements and resulting path selection. |
+| NetFlow | `roadmap` | Implement flow export. |
+| Network Analytics | `partial` | Validate analytics beyond existing dashboard views. |
+| VRF segmentation | `roadmap` | Implement routing isolation. |
+| Additional app framework | `partial` | Complete handler coverage and verify app lifecycle operations. |
+
+Customer input is an ongoing process. Track requests in the active plan and update the corresponding feature here when a package is accepted.

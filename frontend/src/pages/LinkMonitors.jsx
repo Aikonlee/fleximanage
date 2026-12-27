@@ -109,9 +109,7 @@ const LinkMonitors = () => {
         title="Link Monitors"
       />
       <p className="text-muted small mb-2">
-        Management-side definition only — referenced by name from a WAN interface's "Monitor Internet" setting.
-        Actual probing runs on the flexiEdge device agent, which is a separate repo not present in this codebase,
-        so this will take effect once a corresponding flexiEdge release implements the job handler.
+        Management-side definitions are pushed to flexiEdge devices; current flexiEdge agents include link-monitor command handlers. Probe results and end-to-end behavior must be verified on the target device release.
       </p>
       {error && <Alert variant="danger" onClose={() => setError(null)} dismissible>{error}</Alert>}
       {loading ? (

@@ -4,7 +4,7 @@ This file is the single source of menu and feature status. Update it with each a
 
 ## Baseline and acceptance
 
-- flexiManage remote `origin/dev` includes `d954d3aa` (VLAN sub-interface UI) and `9e51f52f` (Getting Started checklist). Earlier accepted packages include `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
+- flexiManage remote `origin/dev` includes `d36e38bf` (NTOP-NG application handler) and `d954d3aa` (VLAN sub-interface UI). Earlier accepted packages include `9e51f52f` (Getting Started checklist), `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
 - Canonical flexiEdge main `e979c5c` / final13. Core final13 fleet acceptance is recorded for that baseline. It does not establish end-to-end acceptance for each menu.
 
 | State | Meaning |
@@ -34,7 +34,7 @@ Grouped entries share the same status. The evidence column identifies known cove
 | Traffic Optimization | QoS, Application Identification | `partial` | Verify classification and queue behavior under load. |
 | Traffic Optimization | Link Monitors | `partial` | Management UI and LinkMonitorsService exist. flexiEdge handles add-link-monitor, modify-link-monitor and remove-link-monitor. Verify live probes end to end on the target release. The page manages definitions. |
 | Traffic Optimization | IPsec Peering | `partial` | Peering code exists. Lab negotiation and recovery evidence is missing. |
-| App Store | Remote Worker VPN, ntopng | `partial` | Remote Worker VPN has a handler. ntopng has an agent module but lacks a flexiManage handler. Verify install, operation and removal. |
+| App Store | Remote Worker VPN, ntopng | `partial` | Remote Worker VPN has a handler. ntopng now has a flexiManage backend handler (`d36e38bf`) with config validation, interface mapping, task generation and secret stripping (22 tests). Configuration UI and live install/config/remove lifecycle verification remain pending. |
 | Security | Firewall Policies | `partial` | Verify policy enforcement and rollback on devices. |
 | Security | High Availability | `partial` | HA code exists. Lab VRRP failover and recovery remain unverified. |
 | Security | Network Healing | `partial` | NetworkHealing.jsx and its test in `08f9329f` cover observed tunnel state only. No AI policy configuration is provided. |

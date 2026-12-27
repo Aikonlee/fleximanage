@@ -17,7 +17,7 @@ Status keys: `done` | `in_progress` | `todo` | `needs_human_or_lab` | `blocked`.
 | P1-1 | Getting Started checklist | done | `9e51f52f`; 6 frontend tests; docs `5b8e9ee9`; CI jobs success | Full enrollment E2E remains lab-only |
 | P1-2 | VLAN 802.1Q sub-interface UI | done | `d954d3aa`; Add/Delete VLAN UI in DeviceInfo + VlanSubinterfaceDialog; 13 tests in DeviceInfo.interfaces.test.jsx (4 new), full frontend 146 passed, lint/build clean | Device apply/read-back remains lab-only; LTE/WiFi/PPPoE UIs still open |
 | P1-3 | Link Monitors end-to-end probe acceptance | needs_human_or_lab | Management UI and agent handlers exist; live probe evidence missing | Requires isolated lab device verification; do not fake |
-| P1-4 | App Store ntopng lifecycle | todo | Remote Worker VPN handler exists; flexiManage ntopng handler missing | Inspect agent contract; add handler/tests if contract is bounded |
+| P1-4 | App Store ntopng lifecycle | done | `d36e38bf`; backend `com.flexiwan.monitorntop` handler (config validation, interface mapping, install/config/uninstall tasks, secret stripping); 22 new tests, 31 targeted tests pass, eslint clean | Config UI for ntopng fields and live install/config/remove lifecycle remain open/lab-only |
 | P1-5 | QBR/DIA measurement acceptance | needs_human_or_lab | Link-quality policy exists; no QBR/DIA lab evidence | Evidence capture on lab topology |
 | P1-6 | HA/VRRP, BGP, NAT traversal, QoS acceptance | needs_human_or_lab | Code exists; lab evidence missing | Requires isolated lab tests; no production mutation |
 | P2-1 | NetFlow | todo | Not implemented | Design/API first; bounded spike before full build |

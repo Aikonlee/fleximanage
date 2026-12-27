@@ -2,7 +2,7 @@
 
 **Status** ACTIVE
 
-**Baseline** flexiManage remote `origin/dev` is at `5b8e9ee9`. Phase 0 packages, Axios audit remediation and the Getting Started checklist have been accepted.
+**Baseline** flexiManage remote `origin/dev` includes `d954d3aa` (VLAN sub-interface UI) and `d36e38bf` (NTOP-NG application handler). Phase 0 packages, Axios audit remediation, the Getting Started checklist and the NTOP-NG backend handler have been accepted.
 
 Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRACKER.md).
 
@@ -18,7 +18,7 @@ Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRA
 - Verify Device Templates apply and rollback end to end. Implementation is already on dev.
 - The Getting Started checklist page exists. Full onboarding orchestration and end-to-end device enrollment verification remain pending.
 - VLAN sub-interface add/delete UI is implemented (`d954d3aa`) against the existing device PUT contract; device apply and read-back remain lab-only. LTE, WiFi and PPPoE UIs remain open.
-- Cover lifecycle operations for App Store, Remote Worker VPN and ntopng.
+- App Store ntopng backend handler is implemented (`d36e38bf`): configuration validation, interface mapping and install/config/uninstall tasks. ntopng configuration UI and live device lifecycle verification remain pending.
 - Close gaps in QBR/DIA, HA/VRRP, BGP, NAT traversal and QoS.
 
 ## Phase 2 — Differentiation

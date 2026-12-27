@@ -295,6 +295,9 @@ const configEnv = {
     brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true',
     netflowEnabled: process.env.NETFLOW_ENABLED === 'true',
     networkAnalyticsEnabled: process.env.NETWORK_ANALYTICS_ENABLED === 'true',
+    linuxAppDiversionEnabled: process.env.LINUX_APP_DIVERSION_ENABLED === 'true',
+    appDiversionCursorSecret: process.env.LINUX_APP_DIVERSION_CURSOR_SECRET ||
+      process.env.USER_SECRET_KEY || 'CHANGE_ME_IN_PRODUCTION',
     networkAnalyticsCursorSecret: process.env.NETWORK_ANALYTICS_CURSOR_SECRET || process.env.USER_SECRET_KEY || 'CHANGE_ME_IN_PRODUCTION',
     netflowRetentionDays: Number(process.env.NETFLOW_RETENTION_DAYS ?? 7),
     netflowBindingsFile: process.env.NETFLOW_BINDINGS_FILE || null,

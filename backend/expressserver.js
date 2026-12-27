@@ -360,6 +360,7 @@ class ExpressServer {
     this.app.use('/api/componentCandidates', require('./routes/componentCandidates')());
     this.app.use('/api/netflow', require('./routes/netflow')());
     this.app.use('/api/network-analytics', require('./routes/networkAnalytics')());
+    this.app.use('/api/app-diversions', require('./routes/appDiversions')());
     // this.app.use(auth.verifyPermission);
 
     try {

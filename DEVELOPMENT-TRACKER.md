@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
 Updated: 2026-12-27 (UTC)
-Baseline: `origin/dev` at `86cee680` (plus accepted package commits below)
+Baseline: `origin/dev` at `aba08fed` (plus accepted package commits below)
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 
@@ -20,7 +20,10 @@ Status keys: `done` | `in_progress` | `todo` | `needs_human_or_lab` | `blocked`.
 | P1-4 | App Store ntopng lifecycle | done | `d36e38bf`; backend `com.flexiwan.monitorntop` handler (config validation, interface mapping, install/config/uninstall tasks, secret stripping); 22 new tests, 31 targeted tests pass, eslint clean | Config UI for ntopng fields and live install/config/remove lifecycle remain open/lab-only |
 | P1-5 | QBR/DIA measurement acceptance | needs_human_or_lab | Link-quality policy exists; no QBR/DIA lab evidence | Evidence capture on lab topology |
 | P1-6 | HA/VRRP, BGP, NAT traversal, QoS acceptance | needs_human_or_lab | Code exists; lab evidence missing | Requires isolated lab tests; no production mutation |
-| P2-1 | NetFlow | in_progress | `f94ac492`; design contract `docs/netflow-design.md` (1,848 words: data model, API contract, agent contract, acceptance matrix, P2-1a..P2-1d split); design-only, no runtime code | Next: P2-1a backend settings model + gated GET/PUT API behind default-OFF `netflowEnabled`, with unit tests |
+| P2-1a | NetFlow settings model + gated GET/PUT API | done | `5314fdec`; default-OFF `netflowEnabled` gate (every route 404 while OFF), `netflowSettings` model, `/api/netflow/devices/:deviceId/settings` GET/PUT with JWT/permission bits (get=1, put=4), authoritative org/group lookup, netflow permission masks (viewers 1, managers 5), idempotent `1796100000000-add_netflow_permissions.js` backfill; 23 targeted tests pass, neighboring authz/routing/migration suites 19 pass, eslint clean; enabling returns 409 EXPORT_UNAVAILABLE (accepted capability allowlist empty until P2-1d) — note controller/router mount returns `[router, handleParseError]` so malformed JSON maps to 400 JSON before the global handler | Next: P2-1b flows model + collector/bindings/decoder |
+| P2-1b | NetFlow flows storage + collector + decoder | todo | Design `docs/netflow-design.md` §3, §4, §5 GET /flows | Implement netflowFlows model, collector/bindings/decoder, paginated /flows, fixtures for v5/v9/IPFIX |
+| P2-1c | NetFlow dashboard UI | todo | Depends on P2-1a API and P2-1b /flows | Sidebar entry behind settings probe, Netflow.jsx, mocked tests |
+| P2-1d | NetFlow reconcile + agent contract + lab acceptance | needs_human_or_lab | Requires separate flexiEdge agent repo and lab packet captures; accepted-build allowlist stays empty | Reconcile worker, acceptedBuilds, runbook, lab E2E |
 | P2-2 | Network analytics expansion | todo | Short-retention stats exist | Define time-series/API scope after P2-1 |
 | P2-3 | VRF segmentation | todo | Not implemented | Architecture/design package first |
 | P2-4 | Linux application diversion | todo | App Store/Remote VPN foundation only | Define runtime contract; bounded spike |

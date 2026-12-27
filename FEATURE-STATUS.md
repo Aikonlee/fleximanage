@@ -57,7 +57,7 @@ Grouped entries share the same status. The evidence column identifies known cove
 | Wizards | `partial` | The Getting Started checklist page exists. End-to-end onboarding remains unverified. |
 | Linux app diversion | `partial` | Verify traffic diversion and restoration on Linux. |
 | QBR measurement | `partial` | Record lab measurements and resulting path selection. |
-| NetFlow | `roadmap` | Design contract accepted (`docs/netflow-design.md`); no runtime code yet. Implement P2-1a..P2-1d. |
+| NetFlow | `roadmap` | P2-1a accepted (`5314fdec`): gated settings model/GET/PUT behind default-OFF `netflowEnabled`, permissions backfill migration, 23 tests. No collector, `/flows` query, UI or agent reconcile yet; enabling export returns 409 EXPORT_UNAVAILABLE. Implement P2-1b..P2-1d. |
 | Network Analytics | `partial` | Validate analytics beyond existing dashboard views. |
 | VRF segmentation | `roadmap` | Implement routing isolation. |
 | Additional app framework | `partial` | Complete handler coverage and verify app lifecycle operations. |

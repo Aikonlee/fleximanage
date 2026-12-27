@@ -25,7 +25,9 @@ Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRA
 
 Add NetFlow, network analytics, VRF segmentation, Linux application diversion and healing automation. Improve platform scalability.
 
-- NetFlow design contract accepted (`docs/netflow-design.md`, `f94ac492`): data model, `/api/netflow` HTTP contract, agent contract (device side UNVERIFIED, separate flexiEdge repo), retention, upgrade/rollback and a phased split P2-1a..P2-1d. No runtime code yet; the feature gate `netflowEnabled` stays default OFF and every route returns 404 while OFF.
+- NetFlow design contract accepted (`docs/netflow-design.md`, `f94ac492`): data model, `/api/netflow` HTTP contract, agent contract (device side UNVERIFIED, separate flexiEdge repo), retention, upgrade/rollback and a phased split P2-1a..P2-1d.
+- P2-1a accepted (`5314fdec`): default-OFF `netflowEnabled` gate, `netflowSettings` model, gated GET/PUT settings API with permission bits, authoritative org/group lookup and idempotent permissions backfill migration. Enabling export returns 409 EXPORT_UNAVAILABLE until the P2-1d accepted capability allowlist exists; no collector, `/flows`, dispatch or UI yet. Feature stays default OFF and every route returns 404 while OFF.
+- Next: P2-1b flows model, collector/bindings/decoder and paginated `/flows` query.
 
 ## Per-package workflow
 

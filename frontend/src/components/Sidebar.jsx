@@ -16,8 +16,9 @@ import {
   FaWrench,
   FaUserShield
 } from 'react-icons/fa';
-import { hasViewPermission } from '../auth/permissions';
+import { hasPermission, hasViewPermission } from '../auth/permissions';
 import { useAuth } from '../auth/AuthContext';
+import { probeNetflow } from '../api/netflow';
 import './Sidebar.css';
 
 export const MIN_THUMB_HEIGHT_PX = 28;
@@ -122,6 +123,8 @@ const Sidebar = ({ collapsed }) => {
   });
   const [scrollMetrics, setScrollMetrics] = useState(INITIAL_METRICS);
   const [isDragging, setIsDragging] = useState(false);
+  const [netflowAvailable, setNetflowAvailable] = useState(false);
+  const netflowProbeStarted = useRef(false);
 
   const sidebarRef = useRef(null);
   const contentRef = useRef(null);
@@ -130,6 +133,18 @@ const Sidebar = ({ collapsed }) => {
 
   // Get current user permissions
   const { perms, isAdmin, orgName } = useAuth();
+
+  useEffect(() => {
+    if (netflowProbeStarted.current || !hasPermission(perms, 'netflow', 'get')) return;
+    netflowProbeStarted.current = true;
+    let active = true;
+    probeNetflow().then(available => {
+      if (active) setNetflowAvailable(available);
+    });
+    return () => {
+      active = false;
+    };
+  }, [perms]);
 
   const toggleSection = (key) => {
     setOpenSections(prev => ({ ...prev, [key]: !prev[key] }));
@@ -394,6 +409,7 @@ const Sidebar = ({ collapsed }) => {
         { path: '/dashboards/network', label: 'Network Connectivity', permKey: 'devices' },
         { path: '/dashboards/world-map', label: 'World Map', permKey: 'devices' },
         { path: '/dashboards/traffic', label: 'Traffic PPS/BPS', permKey: 'devices' },
+        { path: '/dashboards/netflow', label: 'NetFlow', permKey: 'netflow', probe: 'netflow' },
       ]
     },
     {
@@ -470,7 +486,8 @@ const Sidebar = ({ collapsed }) => {
             .map(item => {
             if (item.type === 'group') {
               const visibleChildren = item.children.filter(
-                child => !child.permKey || hasViewPermission(perms, child.permKey)
+                child => (!child.permKey || hasViewPermission(perms, child.permKey)) &&
+                  (!child.probe || (child.probe === 'netflow' && netflowAvailable))
               );
               if (visibleChildren.length === 0) return null;
               item = { ...item, children: visibleChildren };

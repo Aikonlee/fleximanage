@@ -51,7 +51,7 @@ api.interceptors.request.use(async (config) => {
     devicetemplates: 'devicetemplates',
     appidentifications: 'appidentifications', tokens: 'tokens', accesstokens: 'accesstokens',
     notifications: 'notifications', notificationsconf: 'notifications', accounts: 'accounts',
-    members: 'members', coupons: 'billing', appstore: 'applications' };
+    members: 'members', coupons: 'billing', appstore: 'applications', netflow: 'netflow' };
   const method = (config.method || 'get').toLowerCase();
   const isSelection = /^\/(organizations|accounts)\/select(?:\?|$)/.test(config.url || '');
   if (payload && !['get', 'head', 'options'].includes(method) && domains[resource] && !isSelection &&

@@ -17,6 +17,7 @@ vi.mock('../auth/AuthContext', () => ({
 }));
 
 vi.mock('../auth/permissions', () => ({
+  hasPermission: () => false,
   hasViewPermission: () => true
 }));
 

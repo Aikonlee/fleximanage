@@ -10,6 +10,7 @@ module.exports = function netflowRouter ({
   getUserPermissions, organizations
 } = {}) {
   const router = express.Router({ caseSensitive: true });
+  const flowsPath = '/devices/:deviceId/flows';
   let controller;
 
   router.use((req, res, next) => {
@@ -18,7 +19,7 @@ module.exports = function netflowRouter ({
     next();
   });
 
-  async function handleSettings (req, res) {
+  async function handleRequest (req, res) {
     const fail = (status, code, field = null) => res.status(status).json({ code, field });
     const { _id, defaultAccount, defaultOrg } = req.user;
     if (!_id || !defaultAccount?._id || !defaultOrg?._id) return fail(403, 'FORBIDDEN');
@@ -37,7 +38,8 @@ module.exports = function netflowRouter ({
     }
 
     if (!/^[a-f\d]{24}$/i.test(req.params.deviceId)) return fail(400, 'BAD_REQUEST', 'deviceId');
-    if (Object.keys(req.query).length ||
+    const flows = req.route.path === flowsPath;
+    if ((!flows && Object.keys(req.query).length) ||
         Object.keys(req.body || {}).some(key => ['org', 'account'].includes(key))) {
       return fail(400, 'BAD_REQUEST');
     }
@@ -56,15 +58,16 @@ module.exports = function netflowRouter ({
         }
         controller = new NetflowController(service);
       }
-      return await controller['settings' + req.method](req, res);
+      return await controller[flows ? 'flowsGET' : 'settings' + req.method](req, res);
     } catch (err) {
       return fail(503, 'SERVICE_UNAVAILABLE');
     }
   }
 
   const path = '/devices/:deviceId/settings';
-  router.get(path, handleSettings);
-  router.put(path, handleSettings);
+  router.get(flowsPath, handleRequest);
+  router.get(path, handleRequest);
+  router.put(path, handleRequest);
   router.use((req, res, next) => next(createError(404)));
   router.use((err, req, res, next) => {
     if (err.status !== 404) return next(err);

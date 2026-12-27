@@ -114,9 +114,10 @@ test('unsupported methods and paths stay hidden', async () => {
   for (const method of ['HEAD', 'OPTIONS', 'DELETE', 'POST', 'PATCH']) {
     expect((await request(method)).status).toBe(404);
   }
-  for (const name of ['Settings', 'flows']) {
+  for (const name of ['Settings']) {
     expect((await request('GET', undefined, path.replace('settings', name))).status).toBe(404);
   }
+  // /flows is a valid path once P2-1b is mounted; it is covered by netflowFlows.test.js.
 });
 
 test.each(['defaultAccount', 'defaultOrg'])('missing %s', async key => {

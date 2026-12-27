@@ -12,6 +12,11 @@ class NetflowController {
     await Controller.handleRequest(request, response, this.service.settingsGET);
   }
 
+  async flowsGET (request, response) {
+    request.openapi ??= { schema: {} };
+    await Controller.handleRequest(request, response, this.service.flowsGET);
+  }
+
   async settingsPUT (request, response) {
     request.openapi ??= { schema: {} };
     await Controller.handleRequest(request, response, this.service.settingsPUT);

@@ -47,8 +47,36 @@ function validate (body) {
   }
 }
 
+function timestamp (text) {
+  if (typeof text !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(text)) return;
+  const date = new Date(text);
+  if (Number.isFinite(date.getTime()) && date.toISOString() === text) return date;
+}
+
+function parseCursor (text) {
+  if (!/^[A-Za-z0-9_-]+$/.test(text)) return;
+  try {
+    const buffer = Buffer.from(text, 'base64url');
+    if (buffer.toString('base64url') !== text) return;
+    const value = JSON.parse(buffer.toString());
+    const receivedAt = timestamp(value.receivedAt);
+    if (receivedAt && Object.keys(value).length === 2 &&
+        typeof value.id === 'string' && /^[a-f\d]{24}$/i.test(value.id)) {
+      return { receivedAt, id: new (require('mongoose').Types.ObjectId)(value.id) };
+    }
+  } catch (err) {
+    return undefined;
+  }
+}
+
 class NetflowService {
-  constructor ({ model = Settings, devices = require('../models/devices').devices } = {}) {
+  constructor ({
+    model = Settings, devices = require('../models/devices').devices, flowsModel,
+    now = () => new Date()
+  } = {}) {
+    this.flowsModel = flowsModel;
+    this.now = now;
+    this.flowsGET = this.flowsGET.bind(this);
     this.model = model;
     this.devices = devices;
     this.settingsGET = this.settingsGET.bind(this);
@@ -66,6 +94,58 @@ class NetflowService {
     } catch (err) {
       return reject(503, 'SERVICE_UNAVAILABLE');
     }
+  }
+
+  async flowsGET (_, request) {
+    return this.scoped(request, async scope => {
+      const bad = field => reject(400, 'BAD_REQUEST', field);
+      for (const [key, value] of Object.entries(request.query)) {
+        if (!['from', 'to', 'limit', 'cursor'].includes(key) || typeof value !== 'string') {
+          return bad(key);
+        }
+      }
+      const { from, to, limit = '100', cursor } = request.query;
+      const start = timestamp(from);
+      const end = timestamp(to);
+      if (!start) return bad('from');
+      if (!end || end <= start || end - start > 86400000) return bad('to');
+      if (!/^[1-9]\d*$/.test(limit) || Number(limit) > 500) return bad('limit');
+      const query = {
+        ...scope, receivedAt: { $gte: start, $lt: end }, expiresAt: { $gt: this.now() }
+      };
+      if (cursor !== undefined) {
+        const last = parseCursor(cursor);
+        if (!last) return bad('cursor');
+        query.$or = [
+          { receivedAt: { $lt: last.receivedAt } },
+          { receivedAt: last.receivedAt, _id: { $lt: last.id } }
+        ];
+      }
+      this.flowsModel ??= require('../models/netflowFlows');
+      const rows = await this.flowsModel.find(query).sort({ receivedAt: -1, _id: -1 })
+        .limit(Number(limit) + 1).lean();
+      const items = rows.slice(0, Number(limit)).map(row => {
+        const { version, srcIp, dstIp, srcPort, dstPort, protocol, bytes, packets } = row;
+        return {
+          id: String(row._id),
+          receivedAt: row.receivedAt.toISOString(),
+          version,
+          srcIp,
+          dstIp,
+          srcPort,
+          dstPort,
+          protocol,
+          bytes,
+          packets
+        };
+      });
+      let nextCursor = null;
+      if (rows.length > items.length) {
+        const { receivedAt, id } = items[items.length - 1];
+        nextCursor = Buffer.from(JSON.stringify({ receivedAt, id })).toString('base64url');
+      }
+      return Service.successResponse({ items, nextCursor });
+    });
   }
 
   async settingsGET (_, request) {

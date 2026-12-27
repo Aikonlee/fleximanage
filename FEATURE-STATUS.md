@@ -57,7 +57,7 @@ Grouped entries share the same status. The evidence column identifies known cove
 | Wizards | `partial` | The Getting Started checklist page exists. End-to-end onboarding remains unverified. |
 | Linux app diversion | `partial` | Verify traffic diversion and restoration on Linux. |
 | QBR measurement | `partial` | Record lab measurements and resulting path selection. |
-| NetFlow | `roadmap` | P2-1a accepted (`5314fdec`): gated settings model/GET/PUT behind default-OFF `netflowEnabled`, permissions backfill migration, 23 tests. No collector, `/flows` query, UI or agent reconcile yet; enabling export returns 409 EXPORT_UNAVAILABLE. Implement P2-1b..P2-1d. |
+| NetFlow | `partial` | P2-1a (`5314fdec`) and P2-1b (`3486be2a`) accepted: gated settings model/GET/PUT, permissions backfill migration, `netflowFlows` model with retention TTL, bindings manifest validation, v5/v9/IPFIX decoder with bounded template store, library-only UDP collector (not started by server bootstrap) and paginated `/flows` query, all behind default-OFF `netflowEnabled` (routes 404 while OFF). 65 targeted tests pass. No NetFlow UI/menu, reconcile worker, agent dispatch or lab packet-capture acceptance yet; enabling export still returns 409 EXPORT_UNAVAILABLE. Implement P2-1c/P2-1d. |
 | Network Analytics | `partial` | Validate analytics beyond existing dashboard views. |
 | VRF segmentation | `roadmap` | Implement routing isolation. |
 | Additional app framework | `partial` | Complete handler coverage and verify app lifecycle operations. |

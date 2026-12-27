@@ -27,7 +27,8 @@ Add NetFlow, network analytics, VRF segmentation, Linux application diversion an
 
 - NetFlow design contract accepted (`docs/netflow-design.md`, `f94ac492`): data model, `/api/netflow` HTTP contract, agent contract (device side UNVERIFIED, separate flexiEdge repo), retention, upgrade/rollback and a phased split P2-1a..P2-1d.
 - P2-1a accepted (`5314fdec`): default-OFF `netflowEnabled` gate, `netflowSettings` model, gated GET/PUT settings API with permission bits, authoritative org/group lookup and idempotent permissions backfill migration. Enabling export returns 409 EXPORT_UNAVAILABLE until the P2-1d accepted capability allowlist exists; no collector, `/flows`, dispatch or UI yet. Feature stays default OFF and every route returns 404 while OFF.
-- Next: P2-1b flows model, collector/bindings/decoder and paginated `/flows` query.
+- P2-1b accepted (`3486be2a`): `netflowFlows` model with retention TTL index, bindings manifest validation, v5/v9/IPFIX decoder with 10-minute bounded template store, library-only UDP collector (not started by any server bootstrap; acceptance resolver injected, defaults to reject), and paginated `GET /api/netflow/devices/:deviceId/flows` behind the default-OFF gate and read permission bit. 65 targeted tests pass, eslint 0 errors. No reconcile worker, agent dispatch or UI yet; feature stays default OFF.
+- Next: P2-1c NetFlow dashboard UI (`Sidebar`, `Netflow.jsx`, API client and mocked tests).
 
 ## Per-package workflow
 

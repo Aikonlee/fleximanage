@@ -58,7 +58,7 @@ Grouped entries share the same status. The evidence column identifies known cove
 | Linux app diversion | `partial` | Verify traffic diversion and restoration on Linux. |
 | QBR measurement | `partial` | Record lab measurements and resulting path selection. |
 | NetFlow | `partial` | P2-1a (`5314fdec`), P2-1b (`3486be2a`) and P2-1c (`1b6dd1e7`) accepted: gated settings model/GET/PUT, permissions backfill migration, `netflowFlows` model with retention TTL, bindings manifest validation, v5/v9/IPFIX decoder with bounded template store, library-only UDP collector (not started by server bootstrap) and paginated `/flows` query, all behind default-OFF `netflowEnabled` (routes 404 while OFF). P2-1c adds the NetFlow dashboard (`/dashboards/netflow`, Dashboards menu entry shown only with netflow GET permission and a successful settings probe), settings form (read-only for viewers, revision conflict reload, EXPORT_UNAVAILABLE warning) and flows table with time-range validation and cursor pagination; 155 frontend tests pass, eslint clean, build ok. No reconcile worker, agent dispatch, real packet capture or live device acceptance yet; enabling export still returns 409 EXPORT_UNAVAILABLE. P2-1d remains lab-only. |
-| Network Analytics | `partial` | Validate analytics beyond existing dashboard views. |
+| Network Analytics | `partial` | Existing short-retention statistics and two-hour traffic dashboard. P2-2a [design contract](docs/network-analytics-design.md) pending review only. No new rollups, read API, worker or UI implemented. |
 | VRF segmentation | `roadmap` | Implement routing isolation. |
 | Additional app framework | `partial` | Complete handler coverage and verify app lifecycle operations. |
 

@@ -19,6 +19,7 @@ import Devices from './pages/Devices';
 import DeviceInfo from './pages/DeviceInfo';
 import Tunnels from './pages/Tunnels';
 import Tokens from './pages/Tokens';
+import GettingStarted from './pages/GettingStarted';
 import Login from './pages/Login';
 import VerifyAccount from './pages/VerifyAccount';
 import ResetPassword from './pages/ResetPassword';
@@ -123,6 +124,7 @@ function App() {
             <Route path="/devices/:deviceId" element={<Guard permKey="devices" element={<DeviceInfo />} />} />
             <Route path="/tunnels" element={<Guard permKey="tunnels" element={<Tunnels />} />} />
             <Route path="/tokens" element={<Guard permKey="tokens" element={<Tokens />} />} />
+            <Route path="/getting-started" element={<Guard permKey="devices" element={<GettingStarted />} />} />
             <Route path="/path-labels" element={<Guard permKey="pathlabels" element={<PathLabels />} />} />
             <Route path="/path-selection-policy" element={<Guard permKey="mlpolicies" element={<PathSelectionPolicy />} />} />
             <Route path="/path-selection-policy/:id" element={<Guard permKey="mlpolicies" editor element={<PathSelectionPolicyEditor />} />} />

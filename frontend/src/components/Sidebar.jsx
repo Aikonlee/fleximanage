@@ -353,7 +353,8 @@ const Sidebar = ({ collapsed }) => {
       label: 'Inventory',
       children: [
         { path: '/devices', label: 'Devices', permKey: 'devices' },
-        { path: '/tokens', label: 'Tokens', permKey: 'tokens' }
+        { path: '/tokens', label: 'Tokens', permKey: 'tokens' },
+        { path: '/getting-started', label: 'Getting Started', permKey: 'devices' }
       ]
     },
     {

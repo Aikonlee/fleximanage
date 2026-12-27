@@ -46,6 +46,7 @@ import WorldMapDashboard from './pages/dashboards/WorldMap';
 import NetworkConnectivity from './pages/dashboards/NetworkConnectivity';
 import TrafficDashboard from './pages/dashboards/TrafficDashboard';
 import Netflow from './pages/Netflow';
+import AppDiversions from './pages/AppDiversions';
 import NetworkHealing from './pages/NetworkHealing';
 import { useAuth } from './auth/AuthContext';
 import { clearSessionIfCurrent, getSessionGeneration, getSessionToken } from './auth/session';
@@ -146,6 +147,7 @@ function App() {
             <Route path="/dashboards/world-map" element={<Guard permKey="devices" element={<WorldMapDashboard />} />} />
             <Route path="/dashboards/traffic" element={<Guard permKey="devices" element={<TrafficDashboard />} />} />
             <Route path="/dashboards/netflow" element={<Guard permKey="netflow" element={<Netflow />} />} />
+            <Route path="/app-diversions" element={<Guard permKey="appDiversions" element={<AppDiversions />} />} />
             <Route path="/device-upgrade" element={<Guard permKey="devices" element={<DeviceUpgrade />} />} />
             <Route path="/troubleshoot/jobs" element={<Guard permKey="jobs" element={<Jobs />} />} />
             <Route path="/troubleshoot/notifications" element={<Guard permKey="notifications" element={<Notifications />} />} />

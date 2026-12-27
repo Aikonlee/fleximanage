@@ -18,6 +18,7 @@ import {
 } from 'react-icons/fa';
 import { hasPermission, hasViewPermission } from '../auth/permissions';
 import { useAuth } from '../auth/AuthContext';
+import { probeAppDiversions } from '../api/appDiversions';
 import { probeNetflow } from '../api/netflow';
 import './Sidebar.css';
 
@@ -124,6 +125,8 @@ const Sidebar = ({ collapsed }) => {
   const [scrollMetrics, setScrollMetrics] = useState(INITIAL_METRICS);
   const [isDragging, setIsDragging] = useState(false);
   const [netflowAvailable, setNetflowAvailable] = useState(false);
+  const [appDiversionsAvailable, setAppDiversionsAvailable] = useState(false);
+  const diversionProbe = useRef(null);
   const netflowProbeStarted = useRef(false);
 
   const sidebarRef = useRef(null);
@@ -144,6 +147,20 @@ const Sidebar = ({ collapsed }) => {
     return () => {
       active = false;
     };
+  }, [perms]);
+
+  useEffect(() => {
+    if (!hasPermission(perms, 'appDiversions', 'get')) {
+      diversionProbe.current = null;
+      setAppDiversionsAvailable(false);
+      return;
+    }
+    let active = true;
+    diversionProbe.current ??= probeAppDiversions();
+    diversionProbe.current.then(available => {
+      if (active) setAppDiversionsAvailable(available);
+    });
+    return () => { active = false; };
   }, [perms]);
 
   const toggleSection = (key) => {
@@ -385,6 +402,7 @@ const Sidebar = ({ collapsed }) => {
         { path: '/link-monitors', label: 'Link Monitors', permKey: 'linkmonitors' },
         { path: '/device-templates', label: 'Device Templates', permKey: 'devicetemplates' },
         { path: '/application-identification', label: 'Application Identification', permKey: 'appidentifications' },
+        { path: '/app-diversions', label: 'App Diversion', permKey: 'appDiversions', probe: 'appDiversions' },
         { path: '/ipsec-peering', label: 'IPsec Peering', permKey: 'peers' },
       ]
     },
@@ -487,7 +505,8 @@ const Sidebar = ({ collapsed }) => {
             if (item.type === 'group') {
               const visibleChildren = item.children.filter(
                 child => (!child.permKey || hasViewPermission(perms, child.permKey)) &&
-                  (!child.probe || (child.probe === 'netflow' && netflowAvailable))
+                  (!child.probe || (child.probe === 'netflow' && netflowAvailable) ||
+                    (child.probe === 'appDiversions' && appDiversionsAvailable))
               );
               if (visibleChildren.length === 0) return null;
               item = { ...item, children: visibleChildren };

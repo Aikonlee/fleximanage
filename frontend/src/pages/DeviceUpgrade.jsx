@@ -12,6 +12,7 @@ const DeviceUpgrade = () => {
   const [latest, setLatest] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [message, setMessage] = useState(null);
   const [selected, setSelected] = useState([]);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [scheduleTime, setScheduleTime] = useState('');
@@ -36,6 +37,7 @@ const DeviceUpgrade = () => {
   useEffect(() => { fetchData(); }, [fetchData]);
 
   const applyUpgradeSchedule = async (isoTime) => {
+    setMessage(null);
     setApplying(true);
     try {
       await api.post('/devices/upgdSched', { devices: selected, date: isoTime });
@@ -52,6 +54,26 @@ const DeviceUpgrade = () => {
   const handleUpgradeNow = () => {
     if (!window.confirm(`Upgrade ${selected.length} device(s) now to version ${latest?.versions?.device || 'latest'}?`)) return;
     applyUpgradeSchedule(new Date().toISOString());
+  };
+
+  const handleHostOsUpgrade = async () => {
+    if (!window.confirm(`Upgrade the host OS on ${selected.length} selected device(s)? This may reboot devices.`)) return;
+    setApplying(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const { data } = await api.post('/devices/apply', {
+        method: 'osupgrade',
+        devices: Object.fromEntries(selected.map(id => [id, true])),
+      });
+      setMessage(data.message);
+      setSelected([]);
+      await fetchData();
+    } catch (err) {
+      setError(err.response?.data?.error || err.response?.data?.message || err.message || 'Failed to upgrade host OS');
+    } finally {
+      setApplying(false);
+    }
   };
 
   const handleSchedule = () => {
@@ -86,6 +108,7 @@ const DeviceUpgrade = () => {
         title="Device Upgrade"
       />
       {error && <Alert variant="danger" onClose={() => setError(null)} dismissible>{error}</Alert>}
+      {message && <Alert variant="info" onClose={() => setMessage(null)} dismissible>{message}</Alert>}
       {latest?.versions && (
         <p className="text-muted small mb-2">
           Latest available flexiEdge version: <strong>{latest.versions.device}</strong>
@@ -111,6 +134,9 @@ const DeviceUpgrade = () => {
               </PermissionButton>
               <PermissionButton permKey="devices" method={'post'} variant="outline-primary" disabled={selected.length === 0 || applying} onClick={() => setShowScheduleModal(true)}>
                 Schedule Upgrade...
+              </PermissionButton>
+              <PermissionButton permKey="devices" method="post" variant="outline-danger" disabled={selected.length === 0 || applying} onClick={handleHostOsUpgrade}>
+                Host OS Upgrade...
               </PermissionButton>
             </>
           }

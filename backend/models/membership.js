@@ -67,6 +67,7 @@ const Permissions = new Schema({
   qospolicies: { type: Number, min: [0, 'Permission too low'], max: [15, 'Permission too high'] },
   vrrp: { type: Number, min: [0, 'Permission too low'], max: [15, 'Permission too high'] },
   linkmonitors: { type: Number, min: [0, 'Permission too low'], max: [15, 'Permission too high'] },
+  netflow: { type: Number, min: [0, 'Permission too low'], max: [15, 'Permission too high'] },
   devicetemplates: {
     type: Number, min: [0, 'Permission too low'], max: [15, 'Permission too high']
   },
@@ -98,6 +99,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(0, 0, 0, 0),
     vrrp: setPermission(0, 0, 0, 0),
     linkmonitors: setPermission(0, 0, 0, 0),
+    netflow: setPermission(0, 0, 0, 0),
     devicetemplates: setPermission(0, 0, 0, 0)
   },
   account_owner: {
@@ -121,6 +123,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(1, 1, 1, 1),
     vrrp: setPermission(1, 1, 1, 1),
     linkmonitors: setPermission(1, 1, 1, 1),
+    netflow: setPermission(1, 0, 1, 0),
     devicetemplates: setPermission(1, 1, 1, 1)
   },
   account_manager: {
@@ -144,6 +147,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(1, 1, 1, managerDelPermission()),
     vrrp: setPermission(1, 1, 1, managerDelPermission()),
     linkmonitors: setPermission(1, 1, 1, managerDelPermission()),
+    netflow: setPermission(1, 0, 1, 0),
     devicetemplates: setPermission(1, 1, 1, managerDelPermission())
   },
   account_viewer: {
@@ -167,6 +171,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(1, 0, 0, 0),
     vrrp: setPermission(1, 0, 0, 0),
     linkmonitors: setPermission(1, 0, 0, 0),
+    netflow: setPermission(1, 0, 0, 0),
     devicetemplates: setPermission(1, 0, 0, 0)
   },
   group_manager: {
@@ -190,6 +195,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(1, 1, 1, managerDelPermission()),
     vrrp: setPermission(1, 1, 1, managerDelPermission()),
     linkmonitors: setPermission(1, 1, 1, managerDelPermission()),
+    netflow: setPermission(1, 0, 1, 0),
     devicetemplates: setPermission(1, 1, 1, managerDelPermission())
   },
   group_viewer: {
@@ -213,6 +219,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(1, 0, 0, 0),
     vrrp: setPermission(1, 0, 0, 0),
     linkmonitors: setPermission(1, 0, 0, 0),
+    netflow: setPermission(1, 0, 0, 0),
     devicetemplates: setPermission(1, 0, 0, 0)
   },
   organization_manager: {
@@ -236,6 +243,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(1, 1, 1, managerDelPermission()),
     vrrp: setPermission(1, 1, 1, managerDelPermission()),
     linkmonitors: setPermission(1, 1, 1, managerDelPermission()),
+    netflow: setPermission(1, 0, 1, 0),
     devicetemplates: setPermission(1, 1, 1, managerDelPermission())
   },
   organization_viewer: {
@@ -259,6 +267,7 @@ const preDefinedPermissions = {
     firewallpolicies: setPermission(1, 0, 0, 0),
     vrrp: setPermission(1, 0, 0, 0),
     linkmonitors: setPermission(1, 0, 0, 0),
+    netflow: setPermission(1, 0, 0, 0),
     devicetemplates: setPermission(1, 0, 0, 0)
   }
 };

@@ -293,6 +293,7 @@ const configEnv = {
     // Phase 1 broker pre-dispatch fence (Mongo authoritative opId/revision CAS + metadata-only Kue
     // payloads). Strictly OFF by default until subsequent phases complete acceptance gates.
     brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true',
+    netflowEnabled: process.env.NETFLOW_ENABLED === 'true',
     // Phase 2 durable outbox relay & expired-lease recovery worker. Strictly OFF by default;
     // requires both brokerPreDispatchFenceEnabled and brokerOutboxRelayEnabled to be true.
     brokerOutboxRelayEnabled: process.env.BROKER_OUTBOX_RELAY_ENABLED === 'true',

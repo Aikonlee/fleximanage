@@ -359,6 +359,7 @@ class ExpressServer {
     this.app.use(auth.verifyUserJWT);
     this.app.use('/api/componentCandidates', require('./routes/componentCandidates')());
     this.app.use('/api/netflow', require('./routes/netflow')());
+    this.app.use('/api/network-analytics', require('./routes/networkAnalytics')());
     // this.app.use(auth.verifyPermission);
 
     try {

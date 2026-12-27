@@ -294,6 +294,8 @@ const configEnv = {
     // payloads). Strictly OFF by default until subsequent phases complete acceptance gates.
     brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true',
     netflowEnabled: process.env.NETFLOW_ENABLED === 'true',
+    networkAnalyticsEnabled: process.env.NETWORK_ANALYTICS_ENABLED === 'true',
+    networkAnalyticsCursorSecret: process.env.NETWORK_ANALYTICS_CURSOR_SECRET || process.env.USER_SECRET_KEY || 'CHANGE_ME_IN_PRODUCTION',
     netflowRetentionDays: Number(process.env.NETFLOW_RETENTION_DAYS ?? 7),
     netflowBindingsFile: process.env.NETFLOW_BINDINGS_FILE || null,
     // Phase 2 durable outbox relay & expired-lease recovery worker. Strictly OFF by default;

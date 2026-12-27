@@ -10909,6 +10909,142 @@ paths:
       x-openapi-router-controller: VrrpController
       x-openapi-router-service: VrrpService
 
+  /network-analytics/series:
+    get:
+      operationId: networkAnalyticsSeriesGET
+      parameters:
+      - in: query
+        name: org
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: scope
+        required: true
+        schema:
+          enum: [org, device, interface, tunnel, health, application]
+          type: string
+      - in: query
+        name: metric
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: device
+        schema:
+          type: string
+      - in: query
+        name: interface
+        schema:
+          type: string
+      - in: query
+        name: tunnel
+        schema:
+          type: string
+      - in: query
+        name: app
+        schema:
+          type: string
+      - in: query
+        name: from
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: to
+        required: true
+        schema:
+          type: string
+      - in: query
+        name: interval
+        required: true
+        schema:
+          enum: ["300", "3600"]
+          type: string
+      - in: query
+        name: limit
+        schema:
+          type: string
+      - in: query
+        name: cursor
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [org, scope, device, subject, metric, from, to, interval, points, nextCursor]
+                properties:
+                  org:
+                    type: string
+                  scope:
+                    type: string
+                  device:
+                    nullable: true
+                    type: string
+                  subject:
+                    type: string
+                  metric:
+                    type: string
+                  from:
+                    type: integer
+                  to:
+                    type: integer
+                  interval:
+                    type: integer
+                  points:
+                    type: array
+                    items:
+                      type: object
+                      required: [start, mean, min, max, count]
+                      properties:
+                        start:
+                          type: integer
+                        mean:
+                          type: number
+                        min:
+                          type: number
+                        max:
+                          type: number
+                        count:
+                          type: integer
+                  nextCursor:
+                    nullable: true
+                    type: string
+          description: Successful operation
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Bad request
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Unauthorized
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Not found
+      security:
+      - apiKey: []
+      - bearerAuth: []
+      summary: Retrieve a network analytics rollup series
+      tags:
+      - Network Analytics
+
 components:
   responses:
     NotFoundError:

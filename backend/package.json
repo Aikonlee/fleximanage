@@ -14,7 +14,7 @@
   "dependencies": {
     "async": "^3.2.3",
     "async-lock": "^1.4.0",
-    "axios": "^1.21.1",
+    "axios": "^1.23.0",
     "body-parser": "^1.19.0",
     "cidr-tools": "^13.0.4",
     "connect": "^3.7.0",

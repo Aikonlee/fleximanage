@@ -35,6 +35,7 @@ import IpsecPeeringEditor from './pages/IpsecPeeringEditor';
 import HighAvailability from './pages/HighAvailability';
 import HighAvailabilityEditor from './pages/HighAvailabilityEditor';
 import DeviceUpgrade from './pages/DeviceUpgrade';
+import Jobs from './pages/Jobs';
 import Notifications from './pages/Notifications';
 import AppStore from './pages/AppStore';
 import LinkMonitors from './pages/LinkMonitors';
@@ -148,6 +149,7 @@ function App() {
             <Route path="/dashboards/world-map" element={<Guard permKey="devices" element={<WorldMapDashboard />} />} />
             <Route path="/dashboards/traffic" element={<Guard permKey="devices" element={<TrafficDashboard />} />} />
             <Route path="/device-upgrade" element={<Guard permKey="devices" element={<DeviceUpgrade />} />} />
+            <Route path="/troubleshoot/jobs" element={<Guard permKey="jobs" element={<Jobs />} />} />
             <Route path="/troubleshoot/notifications" element={<Guard permKey="notifications" element={<Notifications />} />} />
             <Route path="/about" element={<About />} />
           </Routes>

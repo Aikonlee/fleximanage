@@ -45,7 +45,7 @@ api.interceptors.request.use(async (config) => {
   config.sessionScope = scopeOf(validPayload(token));
   const payload = validPayload(token);
   const resource = (config.url || '').replace(/^\/api\//, '/').split(/[/?]/).filter(Boolean)[0]?.toLowerCase();
-  const domains = { devices: 'devices', organizations: 'organizations', tunnels: 'tunnels',
+  const domains = { jobs: 'jobs', devices: 'devices', organizations: 'organizations', tunnels: 'tunnels',
     mlpolicies: 'mlpolicies', qospolicies: 'qospolicies', firewallpolicies: 'firewallpolicies',
     vrrp: 'vrrp', peers: 'peers', pathlabels: 'pathlabels', linkmonitors: 'linkmonitors',
     devicetemplates: 'devicetemplates',

@@ -402,6 +402,7 @@ const Sidebar = ({ collapsed }) => {
       label: 'Troubleshoot',
       children: [
         { path: '/device-upgrade', label: 'Device Upgrade', permKey: 'devices' },
+        { path: '/troubleshoot/jobs', label: 'Jobs', permKey: 'jobs' },
         { path: '/troubleshoot/notifications', label: 'Notifications', permKey: 'notifications' },
       ]
     },

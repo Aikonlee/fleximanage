@@ -2,7 +2,7 @@
 
 **Status** ACTIVE
 
-**Baseline** flexiManage `origin/dev` at `4b88c796`. It includes `d954d3aa` (VLAN sub-interface UI) and `d36e38bf` (NTOP-NG application handler). Phase 0 packages, Axios audit remediation, the Getting Started checklist and the NTOP-NG backend handler have been accepted.
+**Baseline** flexiManage `origin/dev` at `fc8480e5`. It includes `d954d3aa` (VLAN sub-interface UI) and `d36e38bf` (NTOP-NG application handler). Phase 0 packages, Axios audit remediation, the Getting Started checklist and the NTOP-NG backend handler have been accepted.
 
 Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRACKER.md).
 
@@ -29,7 +29,8 @@ Add NetFlow, network analytics, VRF segmentation, Linux application diversion an
 - P2-1a accepted (`5314fdec`): default-OFF `netflowEnabled` gate, `netflowSettings` model, gated GET/PUT settings API with permission bits, authoritative org/group lookup and idempotent permissions backfill migration. Enabling export returns 409 EXPORT_UNAVAILABLE until the P2-1d accepted capability allowlist exists; no collector, `/flows`, dispatch or UI yet. Feature stays default OFF and every route returns 404 while OFF.
 - P2-1b accepted (`3486be2a`): `netflowFlows` model with retention TTL index, bindings manifest validation, v5/v9/IPFIX decoder with 10-minute bounded template store, library-only UDP collector (not started by any server bootstrap; acceptance resolver injected, defaults to reject), and paginated `GET /api/netflow/devices/:deviceId/flows` behind the default-OFF gate and read permission bit. 65 targeted tests pass, eslint 0 errors. No reconcile worker, agent dispatch or UI yet; feature stays default OFF.
 - P2-1c accepted (`1b6dd1e7`): NetFlow dashboard UI — `Netflow.jsx` page, `frontend/src/api/netflow.js` helpers, `/dashboards/netflow` route and Dashboards sidebar entry gated on the netflow GET permission plus a settings probe (404 gate-off hides the entry), read-only viewer form, revision-conflict reload and EXPORT_UNAVAILABLE warning, flows table with 24h range validation, auto-load and cursor pagination. 15 targeted tests / 155 full frontend tests pass, eslint clean, vite build ok. Feature remains default OFF; no reconcile/agent/dispatch.
-- P2-2a accepted (`1c89e048`): [Network Analytics design](docs/network-analytics-design.md). Next is P2-2b rollup schema and read API; P2-1d NetFlow reconcile/agent/lab remains `needs_human_or_lab`.
+- P2-2a accepted (`1c89e048`): [Network Analytics design](docs/network-analytics-design.md).
+- P2-2b accepted (`5db46acd`): analytics-DB `networkAnalyticsRollups` schema (unique series key, org/interval/start index, `expiresAt` TTL 0 and bucket-end + retention equality validation), default-OFF `networkAnalyticsEnabled` gate, and signed-cursor `GET /api/network-analytics/series` read API with exact org membership via `getAccessTokenOrgList(user, org, true)`, identical 404 for inaccessible org/device, selector/alignment/span/retention validation, expired-row filtering and pagination. OpenAPI entry added. 50 targeted tests + 65 NetFlow regression tests pass, eslint 0 errors, YAML parse ok; disposable Mongo 8.0.15 listed the three indexes, rejected a duplicate with 11000, and used the unique compound index (IXSCAN) for the series query and `org_1_interval_1_start_1` for hour rebuilds. Legacy `/api/devicestats` routes untouched; feature stays default OFF; no worker, UI, agent dispatch or lab acceptance yet. Next is P2-2c worker + backfill library (no startup registration); P2-1d NetFlow reconcile/agent/lab and P2-2d UI/lab remain `needs_human_or_lab`.
 
 ## Per-package workflow
 

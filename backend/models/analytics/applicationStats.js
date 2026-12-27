@@ -52,6 +52,7 @@ const applicationsStatsSchema = new Schema({
 });
 
 // Remove documents created older than configured in analyticsStatsKeepTime
+applicationsStatsSchema.index({ org: 1, time: 1, _id: 1 });
 applicationsStatsSchema.index(
   { createdAt: 1 },
   { expireAfterSeconds: configs.get('analyticsStatsKeepTime', 'number') }

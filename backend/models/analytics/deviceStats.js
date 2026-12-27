@@ -65,6 +65,7 @@ const deviceAggregateStatsSchema = new Schema({
 });
 
 // Remove documents created older than configured in analyticsStatsKeepTime
+deviceStatsSchema.index({ org: 1, time: 1, _id: 1 });
 deviceStatsSchema.index(
   { createdAt: 1 },
   { expireAfterSeconds: configs.get('analyticsStatsKeepTime', 'number') }

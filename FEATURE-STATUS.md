@@ -4,8 +4,8 @@ This file is the single source of menu and feature status. Update it with each a
 
 ## Baseline and acceptance
 
-- flexiManage dev `08a2d00b` plus local commits `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
-- Canonical flexiEdge main `e979c5c` / final13. Core final13 fleet acceptance is recorded for that baseline. It does not establish end-to-end acceptance for each menu or the three local changes.
+- flexiManage remote `origin/dev` is at `9e51f52f` (Getting Started checklist). Earlier accepted packages include `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
+- Canonical flexiEdge main `e979c5c` / final13. Core final13 fleet acceptance is recorded for that baseline. It does not establish end-to-end acceptance for each menu.
 
 | State | Meaning |
 | --- | --- |
@@ -27,6 +27,7 @@ Grouped entries share the same status. The evidence column identifies known cove
 | Account | MFA | `partial` | MfaSettings and MfaChallenge source and tests exist. Deployed bundle verification is pending. |
 | Account | Notifications, Billing | `partial` | Verify preference persistence, delivery and billing permissions. |
 | Users | Users | `partial` | Verify membership changes and cross-tenant denial. |
+| Inventory | Getting Started | `partial` | Guided checklist page with 6 tests. It links only to existing pages and does not create devices or tunnels automatically. End-to-end enrollment remains unverified. |
 | Inventory | Devices, Tokens | `partial` | Core fleet acceptance exists. Enrollment, token lifecycle and access tests remain unverified as a complete workflow. |
 | Traffic Optimization | Device Templates | `partial` | UI, API, frontend tests and backend tests exist on dev. Verify device apply, batch behavior and rollback end to end. |
 | Traffic Optimization | Tunnels, Path Labels, Path Selection Policy | `partial` | Verify device read-back, path changes and failover under traffic. |
@@ -53,7 +54,7 @@ Grouped entries share the same status. The evidence column identifies known cove
 | Initiative | State | Remaining work |
 | --- | --- | --- |
 | Device templating | `partial` | Verify Device Templates apply and rollback on devices. |
-| Wizards | `partial` | Verify onboarding through successful enrollment. |
+| Wizards | `partial` | The Getting Started checklist page exists. End-to-end onboarding remains unverified. |
 | Linux app diversion | `partial` | Verify traffic diversion and restoration on Linux. |
 | QBR measurement | `partial` | Record lab measurements and resulting path selection. |
 | NetFlow | `roadmap` | Implement flow export. |

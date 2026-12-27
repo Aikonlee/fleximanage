@@ -2,7 +2,7 @@
 
 **Status** ACTIVE
 
-**Baseline** flexiManage dev `08a2d00b` plus accepted local commits `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status). The feature-status package is pending acceptance.
+**Baseline** flexiManage remote `origin/dev` is at `9e51f52f`. Phase 0 packages for Jobs, Host OS Upgrade UI, Network Healing status and Feature Status have been accepted.
 
 ## Phase 0 — Truthfulness and menu closure
 
@@ -14,7 +14,8 @@
 ## Phase 1 — Parity
 
 - Verify Device Templates apply and rollback end to end. Implementation is already on dev.
-- Complete the onboarding wizard and VLAN, LTE, WiFi and PPPoE interfaces.
+- The Getting Started checklist page exists. Full onboarding orchestration and end-to-end device enrollment verification remain pending.
+- Complete VLAN, LTE, WiFi and PPPoE interfaces.
 - Cover lifecycle operations for App Store, Remote Worker VPN and ntopng.
 - Close gaps in QBR/DIA, HA/VRRP, BGP, NAT traversal and QoS.
 

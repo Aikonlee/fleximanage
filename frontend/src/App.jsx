@@ -44,7 +44,7 @@ import ApplicationIdentification from './pages/ApplicationIdentification';
 import WorldMapDashboard from './pages/dashboards/WorldMap';
 import NetworkConnectivity from './pages/dashboards/NetworkConnectivity';
 import TrafficDashboard from './pages/dashboards/TrafficDashboard';
-import ComingSoon from './pages/ComingSoon';
+import NetworkHealing from './pages/NetworkHealing';
 import { useAuth } from './auth/AuthContext';
 import { clearSessionIfCurrent, getSessionGeneration, getSessionToken } from './auth/session';
 import api from './services/api';
@@ -138,13 +138,7 @@ function App() {
             <Route path="/firewall-policies/:id" element={<Guard permKey="firewallpolicies" editor element={<FirewallPolicyEditor />} />} />
             <Route path="/high-availability" element={<Guard permKey="vrrp" element={<HighAvailability />} />} />
             <Route path="/high-availability/:id" element={<Guard permKey="vrrp" editor element={<HighAvailabilityEditor />} />} />
-            <Route path="/ai-network-healing" element={<Guard permKey="devices" element={<ComingSoon
-              title="AI Network Healing"
-              breadcrumb={[{ label: 'Home', path: '/home' }, { label: 'Security' }, { label: 'AI Network Healing' }]}
-              message={'AI Network Healing isn\'t a standalone settings page in flexiWAN - it runs automatically in the background. ' +
-                'Watch for it via a tunnel\'s "Pending" status (hover for the detected issue) on the Tunnels page, ' +
-                'related entries on Troubleshoot › Notifications, and the "Sync" action on a device’s page.'}
-            />} />} />
+            <Route path="/ai-network-healing" element={<Guard permKey="devices" element={<NetworkHealing />} />} />
             <Route path="/dashboards/network" element={<Guard permKey="devices" element={<NetworkConnectivity />} />} />
             <Route path="/dashboards/world-map" element={<Guard permKey="devices" element={<WorldMapDashboard />} />} />
             <Route path="/dashboards/traffic" element={<Guard permKey="devices" element={<TrafficDashboard />} />} />

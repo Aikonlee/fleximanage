@@ -381,7 +381,7 @@ const Sidebar = ({ collapsed }) => {
       children: [
         { path: '/firewall-policies', label: 'Firewall Policies', permKey: 'firewallpolicies' },
         { path: '/high-availability', label: 'High Availability', permKey: 'vrrp' },
-        { path: '/ai-network-healing', label: 'AI Network Healing', permKey: 'devices' },
+        { path: '/ai-network-healing', label: 'Network Healing', permKey: 'devices' },
       ]
     },
     {

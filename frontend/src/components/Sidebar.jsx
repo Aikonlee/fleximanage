@@ -18,6 +18,7 @@ import {
 } from 'react-icons/fa';
 import { hasPermission, hasViewPermission } from '../auth/permissions';
 import { useAuth } from '../auth/AuthContext';
+import { useVrfAvailability } from '../api/vrfs';
 import { probeAppDiversions } from '../api/appDiversions';
 import { probeNetflow } from '../api/netflow';
 import './Sidebar.css';
@@ -135,7 +136,8 @@ const Sidebar = ({ collapsed }) => {
   const dragCleanupRef = useRef(null);
 
   // Get current user permissions
-  const { perms, isAdmin, orgName } = useAuth();
+  const { perms, isAdmin, orgName, orgId } = useAuth();
+  const [vrfsAvailable] = useVrfAvailability(hasPermission(perms, 'vrfs', 'get'), orgId);
 
   useEffect(() => {
     if (netflowProbeStarted.current || !hasPermission(perms, 'netflow', 'get')) return;
@@ -403,6 +405,7 @@ const Sidebar = ({ collapsed }) => {
         { path: '/device-templates', label: 'Device Templates', permKey: 'devicetemplates' },
         { path: '/application-identification', label: 'Application Identification', permKey: 'appidentifications' },
         { path: '/app-diversions', label: 'App Diversion', permKey: 'appDiversions', probe: 'appDiversions' },
+        { path: '/vrfs', label: 'VRF Segmentation', permKey: 'vrfs', probe: 'vrfs' },
         { path: '/ipsec-peering', label: 'IPsec Peering', permKey: 'peers' },
       ]
     },
@@ -506,7 +509,8 @@ const Sidebar = ({ collapsed }) => {
               const visibleChildren = item.children.filter(
                 child => (!child.permKey || hasViewPermission(perms, child.permKey)) &&
                   (!child.probe || (child.probe === 'netflow' && netflowAvailable) ||
-                    (child.probe === 'appDiversions' && appDiversionsAvailable))
+                    (child.probe === 'appDiversions' && appDiversionsAvailable) ||
+                    (child.probe === 'vrfs' && vrfsAvailable))
               );
               if (visibleChildren.length === 0) return null;
               item = { ...item, children: visibleChildren };

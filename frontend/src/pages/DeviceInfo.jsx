@@ -13,7 +13,7 @@ import DeviceGeneral from '../components/device/DeviceGeneral';
 import PermissionButton from '../components/common/PermissionButton';
 import { getSessionToken } from '../auth/session';
 import React, { useState, useEffect, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import { Badge, Form, Table, Alert, Spinner, Row, Col } from 'react-bootstrap';
 import {
   FaArrowLeft, FaCaretDown, FaColumns,
@@ -22,7 +22,64 @@ import {
 import api from '../services/api';
 import './DeviceInfo.css';
 
+import { useAuth } from '../auth/AuthContext';
+import { hasPermission } from '../auth/permissions';
+import { getDeviceStatus, getVrf, listVrfs, useVrfAvailability } from '../api/vrfs';
+import { VrfStatus } from './Vrfs';
+
+// DeviceInfo can also be mounted outside the authenticated layout.
+function useDeviceAuth() {
+  try {
+    return useAuth();
+  } catch (error) {
+    if (error.message !== 'useAuth requires AuthProvider') throw error;
+    return {};
+  }
+}
+
+function DeviceVrfs({ deviceId, setAvailability }) {
+  const [rows, setRows] = useState([]);
+  const [status, setStatus] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      const { data } = await listVrfs({ device: deviceId, limit: 100 });
+      if (!active) return;
+      const [response, ...details] = await Promise.all([
+        getDeviceStatus(deviceId),
+        ...data.items.map(row => row.interfaces && row.subInterfaces ? { data: row } : getVrf(row._id))
+      ]);
+      if (active) {
+        setRows(details.map(detail => detail.data));
+        setStatus(response.data);
+      }
+    }
+    load().catch(err => {
+      if (!active) return;
+      if (err.response?.status === 404) setAvailability(null);
+      else setError(err.message);
+    });
+    return () => { active = false; };
+  }, [deviceId, setAvailability]);
+
+  return <>
+    <Link to="/vrfs">Manage in VRF Segmentation</Link>
+    {error && <Alert variant="danger">{error}</Alert>}
+    <Table responsive>
+      <thead><tr><th>Name</th><th>VRF ID</th><th>Revision</th><th>Bindings</th></tr></thead>
+      <tbody>{rows.map(row => <tr key={row._id}>
+        <td>{row.name}</td><td>{row.vrfId}</td><td>{row.revision}</td>
+        <td>{[...(row.interfaces || []), ...(row.subInterfaces || [])].join(', ')}</td>
+      </tr>)}</tbody>
+    </Table>
+    {status && <VrfStatus status={status} />}
+  </>;
+}
+
 const DeviceInfo = () => {
+  const { perms, orgId } = useDeviceAuth();
+  const [showVrfs, setVrfAvailability] = useVrfAvailability(hasPermission(perms, 'vrfs', 'get'), orgId);
   const { deviceId } = useParams();
   const navigate = useNavigate();
   const [device, setDevice] = useState(null);
@@ -706,6 +763,7 @@ const DeviceInfo = () => {
           Configuration <FaCaretDown className="tab-caret" />
           <div className={`tab-dropdown-menu ${activeDropdown === 'configuration' ? 'show' : ''}`}>
             <button className={`dropdown-item ${currentSubTab === 'interfaces' ? 'active' : ''}`} onClick={(e) => handleSubTabClick(e, 'configuration', 'interfaces')}>Interfaces</button>
+            {showVrfs && <button className={`dropdown-item ${currentSubTab === 'vrf' ? 'active' : ''}`} onClick={(e) => handleSubTabClick(e, 'configuration', 'vrf')}>VRF</button>}
             <button className={`dropdown-item ${currentSubTab === 'firewall' ? 'active' : ''}`} onClick={(e) => handleSubTabClick(e, 'configuration', 'firewall')}>Firewall and NAT</button>
             <button className={`dropdown-item ${currentSubTab === 'static-routes' ? 'active' : ''}`} onClick={(e) => handleSubTabClick(e, 'configuration', 'static-routes')}>Static Routes</button>
             <button className={`dropdown-item ${currentSubTab === 'dhcp' ? 'active' : ''}`} onClick={(e) => handleSubTabClick(e, 'configuration', 'dhcp')}>DHCP Server</button>
@@ -740,6 +798,10 @@ const DeviceInfo = () => {
       {/* 4. Content Area */}
       <div className="content-area-template">
         <DeviceGeneral activeTab={activeTab} description={description} device={device} deviceName={deviceName} isApproved={isApproved} setDescription={setDescription} setDeviceName={setDeviceName} setIsApproved={setIsApproved} />
+
+        {showVrfs && activeTab === 'configuration' && currentSubTab === 'vrf' && (
+          <DeviceVrfs key={deviceId} deviceId={deviceId} setAvailability={setVrfAvailability} />
+        )}
 
         {activeTab === 'configuration' && currentSubTab === 'interfaces' && (
           <>

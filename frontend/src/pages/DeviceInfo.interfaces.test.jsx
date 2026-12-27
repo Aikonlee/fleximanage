@@ -51,6 +51,8 @@ const makeSampleDevice = () => ({
   interfaces: [
     {
       _id: 'iface-1',
+      devId: 'pci:0000:00:08.00',
+      mtu: 1500,
       name: 'eth0',
       type: 'WAN',
       isAssigned: true,
@@ -321,4 +323,84 @@ test('DeviceInfo.css .content-area-template no longer caps width at max-width: 5
   expect(ruleMatch[0]).not.toMatch(/max-width\s*:\s*56rem/i);
   expect(ruleMatch[0]).toMatch(/position\s*:\s*relative/);
   expect(ruleMatch[0]).toMatch(/z-index\s*:\s*1/);
+});
+
+const parentId = 'pci:0000:00:08.00';
+const vlan = {
+  devId: 'vlan.101.pci:0000:00:08.00', parentDevId: parentId, vlanTag: '101',
+  name: 'vlan101', type: 'LAN', IPv4: '10.0.101.1', IPv4Mask: '24',
+  isAssigned: true, mtu: 1500, gateway: '', routing: 'NONE',
+};
+
+function deviceWithVlan(locked = false) {
+  const device = makeSampleDevice();
+  device.interfaces.push({ ...vlan, _id: 'iface-3', locked });
+  return device;
+}
+
+const devicePuts = () => api.mock.calls.filter(([cfg]) => cfg.method === 'PUT');
+const clickButton = (name, scope = screen) => fireEvent.click(scope.getByRole('button', { name }));
+const changeField = (dialog, label, value) => fireEvent.change(dialog.getByLabelText(label), { target: { value } });
+
+async function openVlanDialog() {
+  clickButton('Add VLAN');
+  const dialog = within(await screen.findByRole('dialog'));
+  changeField(dialog, 'Parent Interface', parentId);
+  changeField(dialog, 'VLAN ID', '101');
+  changeField(dialog, 'IPv4 Address / Mask', '10.0.101.1/24');
+  return dialog;
+}
+
+test('Add VLAN stages a LAN until Update Device and sends the split address without an _id', async () => {
+  const device = makeSampleDevice();
+  stubDeviceApi(device);
+  await renderInterfacesTab();
+  const dialog = await openVlanDialog();
+  expect(dialog.getByLabelText('Name')).toHaveValue('vlan101');
+  expect(dialog.getByLabelText('Type')).toHaveValue('LAN');
+  clickButton('Add VLAN', dialog);
+  expect(screen.getByText('VLAN 101')).toBeInTheDocument();
+  expect(devicePuts()).toHaveLength(0);
+  clickButton('Update Device');
+  await waitFor(() => expect(devicePuts()).toHaveLength(1));
+  expect(devicePuts()[0][0].data.interfaces).toEqual([...device.interfaces, vlan]);
+});
+
+test.each([
+  ['0', /integer from 1 to 4094/],
+  ['4095', /integer from 1 to 4094/],
+  ['101', /already exists on the selected parent/],
+])('rejects invalid or duplicate VLAN ID %s', async (tag, message) => {
+  stubDeviceApi(deviceWithVlan());
+  await renderInterfacesTab();
+  const dialog = await openVlanDialog();
+  changeField(dialog, 'VLAN ID', tag);
+  clickButton('Add VLAN', dialog);
+  expect(dialog.getByText(message)).toBeInTheDocument();
+  expect(screen.queryByText('Pending')).not.toBeInTheDocument();
+  expect(devicePuts()).toHaveLength(0);
+});
+
+test('confirmed VLAN removal stays local until Update Device omits the row', async () => {
+  stubDeviceApi(deviceWithVlan());
+  await renderInterfacesTab();
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    clickButton(/Delete VLAN 101/);
+    expect(confirm).toHaveBeenCalledOnce();
+  } finally {
+    confirm.mockRestore();
+  }
+  expect(screen.queryByText('VLAN 101')).not.toBeInTheDocument();
+  expect(devicePuts()).toHaveLength(0);
+  clickButton('Update Device');
+  await waitFor(() => expect(devicePuts()).toHaveLength(1));
+  expect(devicePuts()[0][0].data.interfaces).toEqual(makeSampleDevice().interfaces);
+});
+
+test('locked VLAN has no delete action', async () => {
+  stubDeviceApi(deviceWithVlan(true));
+  await renderInterfacesTab();
+  expect(screen.getByText('VLAN 101')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /Delete VLAN/ })).not.toBeInTheDocument();
 });

@@ -4,6 +4,7 @@ import DeviceFirewallDialog from '../components/device/DeviceFirewallDialog';
 import BgpNeighborDialog from '../components/device/BgpNeighborDialog';
 import DhcpDialog from '../components/device/DhcpDialog';
 import StaticRouteDialog from '../components/device/StaticRouteDialog';
+import VlanSubinterfaceDialog from '../components/device/VlanSubinterfaceDialog';
 import InterfaceDialog from '../components/device/InterfaceDialog';
 import HardwareDialog from '../components/device/HardwareDialog';
 import DeviceTroubleshootingPanels from '../components/device/DeviceTroubleshootingPanels';
@@ -46,6 +47,9 @@ const DeviceInfo = () => {
   });
 
   // Functional State
+  const [showVlanDialog, setShowVlanDialog] = useState(false);
+  const [pendingVlans, setPendingVlans] = useState([]);
+  const [removedVlanIds, setRemovedVlanIds] = useState([]);
   const [interfaceChanges, setInterfaceChanges] = useState({});
   const [syncing, setSyncing] = useState(false);
   const [editingInterface, setEditingInterface] = useState(null);
@@ -254,13 +258,32 @@ const DeviceInfo = () => {
     return () => document.removeEventListener('click', handleClickOutside);
   }, []);
 
+  const retainedInterfaces = (device?.interfaces || []).filter(i => !removedVlanIds.includes(i.devId));
+  const newVlans = pendingVlans.map(vlan => {
+    const parent = retainedInterfaces.find(i => i.devId === vlan.parentDevId);
+    return {
+      ...vlan,
+      isAssigned: interfaceChanges[parent?._id]?.isAssigned ?? parent?.isAssigned,
+      mtu: interfaceChanges[parent?._id]?.mtu ?? parent?.mtu,
+    };
+  });
+
+  const deleteVlan = (iface, pending) => {
+    if (!window.confirm(`Delete VLAN ${iface.vlanTag} (${iface.name}) on the next device update?`)) return;
+    if (pending) {
+      setPendingVlans(prev => prev.filter(i => i.devId !== iface.devId));
+    } else {
+      setRemovedVlanIds(prev => [...prev, iface.devId]);
+    }
+  };
+
   const handleUpdateDevice = async () => {
     let updateData;
     try {
       setLoading(true);
       updateData = { name: deviceName, description, isApproved };
-      if (Object.keys(interfaceChanges).length > 0 && device?.interfaces) {
-        updateData.interfaces = device.interfaces.map(iface => {
+      if (Object.keys(interfaceChanges).length || newVlans.length || removedVlanIds.length) {
+        updateData.interfaces = retainedInterfaces.map(iface => {
           // Clone changes to avoid mutating state
           const changes = { ...(interfaceChanges[iface._id] || {}) };
 
@@ -283,7 +306,7 @@ const DeviceInfo = () => {
              mergedInterface.ospf = changes.ospf;
           }
           return mergedInterface;
-        });
+        }).concat(newVlans);
       }
       const saveResponse = await apiCall(`/devices/${deviceId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updateData) });
       if (!saveResponse?.ok) throw new Error('Device update was not confirmed');
@@ -294,6 +317,8 @@ const DeviceInfo = () => {
       return;
     }
     setInterfaceChanges({});
+    setPendingVlans([]);
+    setRemovedVlanIds([]);
     try {
       await fetchDeviceInfo(true, true);
       alert('Device updated successfully');
@@ -718,6 +743,19 @@ const DeviceInfo = () => {
 
         {activeTab === 'configuration' && currentSubTab === 'interfaces' && (
           <>
+          <div className="d-flex justify-content-end mb-3">
+            <PermissionButton permKey="devices" method="put" size="sm" onClick={() => setShowVlanDialog(true)}>Add VLAN</PermissionButton>
+          </div>
+          {showVlanDialog && (
+            <VlanSubinterfaceDialog
+              interfaces={[...(device.interfaces || []), ...newVlans]}
+              onHide={() => setShowVlanDialog(false)}
+              onAdd={vlan => {
+                setPendingVlans(prev => [...prev, vlan]);
+                setShowVlanDialog(false);
+              }}
+            />
+          )}
           <div className="table-container-template">
             <table className="custom-table-template">
               <thead>
@@ -735,7 +773,8 @@ const DeviceInfo = () => {
                 </tr>
               </thead>
               <tbody>
-                {device.interfaces?.map((iface, idx) => {
+                {[...retainedInterfaces, ...newVlans].map((iface, idx) => {
+                  const pending = idx >= retainedInterfaces.length;
                   const isIfaceAssigned = (interfaceChanges[iface._id]?.isAssigned !== undefined) ? interfaceChanges[iface._id].isAssigned : iface.isAssigned;
                   const isUnmanaged = !isIfaceAssigned && iface.deviceType !== 'lte';
                   const isUp = iface.linkStatus === 'up' || (iface.IPv4 && iface.IPv4.length > 0); // Simple heuristic for green status
@@ -743,21 +782,31 @@ const DeviceInfo = () => {
                   const isKnownInterfaceType = ['WAN', 'LAN', 'TRUNK'].includes(effectiveType);
 
                   return (
-                    <tr key={iface._id || idx}>
+                    <tr key={iface._id || iface.devId || idx}>
                       <td className="text-center">
-                        <PermissionButton permKey="devices" method={'put'} native className="btn-icon-action" onClick={() => setEditingInterface(iface)}>
+                        {!pending && <PermissionButton permKey="devices" method={'put'} native className="btn-icon-action" onClick={() => setEditingInterface(iface)}>
                           <FaCog />
-                        </PermissionButton>
+                        </PermissionButton>}
+                        {iface.parentDevId && iface.locked !== true && (
+                          <PermissionButton permKey="devices" method="put" native className="btn-icon-red"
+                            aria-label={`Delete VLAN ${iface.vlanTag} on ${iface.parentDevId}`}
+                            onClick={() => deleteVlan(iface, pending)}>
+                            <FaTrash />
+                          </PermissionButton>
+                        )}
                       </td>
                       <td className="fw-bold text-dark">
                         <span className={`status-dot ${isUp ? 'bg-success' : 'bg-secondary'}`}></span>
                         {iface.name}
+                        {iface.parentDevId && <Badge bg="secondary" className="ms-2">VLAN {iface.vlanTag}</Badge>}
+                        {pending && <small className="ms-2 text-muted">Pending</small>}
                         {iface.deviceType === 'lte' && <span className="text-muted small ms-1">(LTE)</span>}
                         {iface.deviceType === 'wifi' && <span className="text-muted small ms-1">(WiFi)</span>}
                       </td>
                       <td>
                         <div className="d-flex align-items-center gap-2">
                           <Form.Select
+                            disabled={pending}
                             ref={(el) => {
                               if (el && !isKnownInterfaceType) {
                                 el.selectedIndex = -1;
@@ -783,6 +832,7 @@ const DeviceInfo = () => {
                           <input
                             className="form-check-input"
                             type="checkbox"
+                            disabled={Boolean(iface.parentDevId)}
                             checked={isIfaceAssigned}
                             onChange={(e) => handleInterfaceEdit(iface, 'isAssigned', e.target.checked)}
                             style={{ cursor: 'pointer' }}
@@ -796,7 +846,7 @@ const DeviceInfo = () => {
                           value={interfaceChanges[iface._id]?.IPv4 !== undefined ? interfaceChanges[iface._id].IPv4 : (iface.IPv4 ? `${iface.IPv4}/${iface.IPv4Mask || '24'}` : '')}
                           onChange={(e) => handleInterfaceEdit(iface, 'IPv4', e.target.value)}
                           placeholder="IP/Mask"
-                          disabled={isUnmanaged}
+                          disabled={pending || isUnmanaged}
                           title={isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : ''}
                           style={{ minWidth: '130px' }}
                         />
@@ -808,7 +858,7 @@ const DeviceInfo = () => {
                           value={(interfaceChanges[iface._id]?.gateway !== undefined ? interfaceChanges[iface._id].gateway : iface.gateway) || ''}
                           onChange={(e) => handleInterfaceEdit(iface, 'gateway', e.target.value)}
                           placeholder="Gateway"
-                          disabled={isUnmanaged}
+                          disabled={pending || isUnmanaged}
                           title={isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : ''}
                           style={{ minWidth: '120px' }}
                         />

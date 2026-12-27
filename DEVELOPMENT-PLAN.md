@@ -2,7 +2,9 @@
 
 **Status** ACTIVE
 
-**Baseline** flexiManage remote `origin/dev` is at `9e51f52f`. Phase 0 packages for Jobs, Host OS Upgrade UI, Network Healing status and Feature Status have been accepted.
+**Baseline** flexiManage remote `origin/dev` is at `5b8e9ee9`. Phase 0 packages, Axios audit remediation and the Getting Started checklist have been accepted.
+
+Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRACKER.md).
 
 ## Phase 0 — Truthfulness and menu closure
 

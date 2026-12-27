@@ -1,0 +1,35 @@
+# flexiManage development tracker
+
+Updated: 2026-12-27 (UTC)
+Baseline: `origin/dev` at `5b8e9ee9ed242fe24a035a29d641b2344e9df88d`
+
+This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
+
+Status keys: `done` | `in_progress` | `todo` | `needs_human_or_lab` | `blocked`.
+
+| ID | Package | Status | Commit / evidence | Next action |
+| --- | --- | --- | --- | --- |
+| P0-1 | Jobs page | done | `1c4dd592`; 6 frontend tests; run `52093008200` CI success after dependency fix | Live Kue/job verification remains lab-only |
+| P0-2 | Host OS Upgrade UI | done | `32c2b2b9`; 4 frontend tests | Live OS upgrade remains lab-only |
+| P0-3 | Network Healing status page | done | `08f9329f`; 4 frontend tests | Observed state only; no AI policy controls |
+| P0-4 | Feature status and truthful wording | done | `1cc5edeb`; docs + build checks | Keep updated after every package |
+| P0-5 | Axios audit remediation | done | `5e0032b1`; backend/frontend audit 0; CI `52093008200` success | None |
+| P1-1 | Getting Started checklist | done | `9e51f52f`; 6 frontend tests; docs `5b8e9ee9`; CI jobs success | Full enrollment E2E remains lab-only |
+| P1-2 | VLAN 802.1Q sub-interface UI | todo | Not implemented in flexiManage frontend | Implement bounded UI/API-backed sub-interface package; verify device read-back |
+| P1-3 | Link Monitors end-to-end probe acceptance | needs_human_or_lab | Management UI and agent handlers exist; live probe evidence missing | Requires isolated lab device verification; do not fake |
+| P1-4 | App Store ntopng lifecycle | todo | Remote Worker VPN handler exists; flexiManage ntopng handler missing | Inspect agent contract; add handler/tests if contract is bounded |
+| P1-5 | QBR/DIA measurement acceptance | needs_human_or_lab | Link-quality policy exists; no QBR/DIA lab evidence | Evidence capture on lab topology |
+| P1-6 | HA/VRRP, BGP, NAT traversal, QoS acceptance | needs_human_or_lab | Code exists; lab evidence missing | Requires isolated lab tests; no production mutation |
+| P2-1 | NetFlow | todo | Not implemented | Design/API first; bounded spike before full build |
+| P2-2 | Network analytics expansion | todo | Short-retention stats exist | Define time-series/API scope after P2-1 |
+| P2-3 | VRF segmentation | todo | Not implemented | Architecture/design package first |
+| P2-4 | Linux application diversion | todo | App Store/Remote VPN foundation only | Define runtime contract; bounded spike |
+| P0-6 | Live Jobs/Host OS/Device Templates E2E acceptance | needs_human_or_lab | Source and mocked tests only | Execute only in isolated lab/maintenance window |
+
+## Loop rules
+
+- One bounded package per run; prefer `todo` over `needs_human_or_lab`.
+- Write order file; external agent edits isolated detached worktree; Hermes reviews and tests.
+- Commit with `fleximanage-dev`; push to existing `dev` only; no branches, no production deploy, no production data changes.
+- Mark `done` only after tests/lint/build and CI/receipt; otherwise leave `in_progress`/`blocked` with exact reason.
+- If the first `todo` is blocked, record the blocker and move to the next independent `todo`; do not claim completion.

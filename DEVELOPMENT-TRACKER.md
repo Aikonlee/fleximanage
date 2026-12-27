@@ -20,7 +20,7 @@ Status keys: `done` | `in_progress` | `todo` | `needs_human_or_lab` | `blocked`.
 | P1-4 | App Store ntopng lifecycle | done | `d36e38bf`; backend `com.flexiwan.monitorntop` handler (config validation, interface mapping, install/config/uninstall tasks, secret stripping); 22 new tests, 31 targeted tests pass, eslint clean | Config UI for ntopng fields and live install/config/remove lifecycle remain open/lab-only |
 | P1-5 | QBR/DIA measurement acceptance | needs_human_or_lab | Link-quality policy exists; no QBR/DIA lab evidence | Evidence capture on lab topology |
 | P1-6 | HA/VRRP, BGP, NAT traversal, QoS acceptance | needs_human_or_lab | Code exists; lab evidence missing | Requires isolated lab tests; no production mutation |
-| P2-1 | NetFlow | todo | Not implemented | Design/API first; bounded spike before full build |
+| P2-1 | NetFlow | in_progress | `f94ac492`; design contract `docs/netflow-design.md` (1,848 words: data model, API contract, agent contract, acceptance matrix, P2-1a..P2-1d split); design-only, no runtime code | Next: P2-1a backend settings model + gated GET/PUT API behind default-OFF `netflowEnabled`, with unit tests |
 | P2-2 | Network analytics expansion | todo | Short-retention stats exist | Define time-series/API scope after P2-1 |
 | P2-3 | VRF segmentation | todo | Not implemented | Architecture/design package first |
 | P2-4 | Linux application diversion | todo | App Store/Remote VPN foundation only | Define runtime contract; bounded spike |

@@ -25,6 +25,8 @@ Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRA
 
 Add NetFlow, network analytics, VRF segmentation, Linux application diversion and healing automation. Improve platform scalability.
 
+- NetFlow design contract accepted (`docs/netflow-design.md`, `f94ac492`): data model, `/api/netflow` HTTP contract, agent contract (device side UNVERIFIED, separate flexiEdge repo), retention, upgrade/rollback and a phased split P2-1a..P2-1d. No runtime code yet; the feature gate `netflowEnabled` stays default OFF and every route returns 404 while OFF.
+
 ## Per-package workflow
 
 An external agent works in a detached worktree. Hermes reviews the changes. Run targeted tests, lint and build before `fleximanage-dev` commits locally. Publish only to an authorized existing ref. No production deployment.

@@ -296,6 +296,8 @@ const configEnv = {
     netflowEnabled: process.env.NETFLOW_ENABLED === 'true',
     networkAnalyticsEnabled: process.env.NETWORK_ANALYTICS_ENABLED === 'true',
     linuxAppDiversionEnabled: process.env.LINUX_APP_DIVERSION_ENABLED === 'true',
+    vrfEnabled: process.env.VRF_ENABLED === 'true',
+    vrfCursorSecret: process.env.VRF_CURSOR_SECRET || process.env.USER_SECRET_KEY || 'CHANGE_ME_IN_PRODUCTION',
     appDiversionCursorSecret: process.env.LINUX_APP_DIVERSION_CURSOR_SECRET ||
       process.env.USER_SECRET_KEY || 'CHANGE_ME_IN_PRODUCTION',
     networkAnalyticsCursorSecret: process.env.NETWORK_ANALYTICS_CURSOR_SECRET || process.env.USER_SECRET_KEY || 'CHANGE_ME_IN_PRODUCTION',

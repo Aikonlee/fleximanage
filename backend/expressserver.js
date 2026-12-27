@@ -361,6 +361,7 @@ class ExpressServer {
     this.app.use('/api/netflow', require('./routes/netflow')());
     this.app.use('/api/network-analytics', require('./routes/networkAnalytics')());
     this.app.use('/api/app-diversions', require('./routes/appDiversions')());
+    this.app.use('/api/vrfs', require('./routes/vrfs')());
     // this.app.use(auth.verifyPermission);
 
     try {

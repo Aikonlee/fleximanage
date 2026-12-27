@@ -4,7 +4,7 @@ This file is the single source of menu and feature status. Update it with each a
 
 ## Baseline and acceptance
 
-- flexiManage remote `origin/dev` is at `9e51f52f` (Getting Started checklist). Earlier accepted packages include `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
+- flexiManage remote `origin/dev` includes `d954d3aa` (VLAN sub-interface UI) and `9e51f52f` (Getting Started checklist). Earlier accepted packages include `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
 - Canonical flexiEdge main `e979c5c` / final13. Core final13 fleet acceptance is recorded for that baseline. It does not establish end-to-end acceptance for each menu.
 
 | State | Meaning |
@@ -43,7 +43,7 @@ Grouped entries share the same status. The evidence column identifies known cove
 | Troubleshoot | Host OS Upgrade | `partial` | DeviceUpgrade.jsx and its test in `32c2b2b9` cover the UI action. No live OS upgrade verified. |
 | Troubleshoot | Jobs | `partial` | Jobs.jsx and its test in `1c4dd592` cover the page for `/api/jobs`. Live Kue/backend behavior remains unverified. |
 | Troubleshoot | Notifications | `partial` | Verify event delivery and visibility across roles. |
-| Device configuration | Interfaces, Firewall and NAT, Static Routes, DHCP | `partial` | Verify applied configuration, traffic behavior and persistence after restart. |
+| Device configuration | Interfaces (including VLAN sub-interfaces), Firewall and NAT, Static Routes, DHCP | `partial` | VLAN add/delete UI in `d954d3aa` uses the existing PUT `/devices/:id` contract (parent PCI/USB only, tag 1-4094, locked sub-interfaces not removable); 4 new component tests, full frontend 146 passed. Device apply, VPP/netplan read-back and persistence remain unverified. Other interface types (LTE, WiFi, PPPoE) still lack dedicated UI. |
 | Device configuration | OSPF, BGP, Routing Filters, Advanced Routing | `partial` | Configuration code exists. Lab evidence for convergence, filtering and recovery is missing. |
 | Device troubleshooting | Command, Edge Setting, Logs, Recovery Info | `partial` | Verify command execution, settings read-back, log retrieval and recovery data against a live device. |
 | Device troubleshooting | Packet Traces | `placeholder` | Capture is unimplemented. The panel directs users to Jobs and Device Logs. |

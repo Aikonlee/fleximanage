@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
 Updated: 2026-12-27 (UTC)
-Baseline: `origin/dev` at `5b8e9ee9ed242fe24a035a29d641b2344e9df88d`
+Baseline: `origin/dev` at `86cee680` (plus accepted package commits below)
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 
@@ -15,7 +15,7 @@ Status keys: `done` | `in_progress` | `todo` | `needs_human_or_lab` | `blocked`.
 | P0-4 | Feature status and truthful wording | done | `1cc5edeb`; docs + build checks | Keep updated after every package |
 | P0-5 | Axios audit remediation | done | `5e0032b1`; backend/frontend audit 0; CI `52093008200` success | None |
 | P1-1 | Getting Started checklist | done | `9e51f52f`; 6 frontend tests; docs `5b8e9ee9`; CI jobs success | Full enrollment E2E remains lab-only |
-| P1-2 | VLAN 802.1Q sub-interface UI | todo | Not implemented in flexiManage frontend | Implement bounded UI/API-backed sub-interface package; verify device read-back |
+| P1-2 | VLAN 802.1Q sub-interface UI | done | `d954d3aa`; Add/Delete VLAN UI in DeviceInfo + VlanSubinterfaceDialog; 13 tests in DeviceInfo.interfaces.test.jsx (4 new), full frontend 146 passed, lint/build clean | Device apply/read-back remains lab-only; LTE/WiFi/PPPoE UIs still open |
 | P1-3 | Link Monitors end-to-end probe acceptance | needs_human_or_lab | Management UI and agent handlers exist; live probe evidence missing | Requires isolated lab device verification; do not fake |
 | P1-4 | App Store ntopng lifecycle | todo | Remote Worker VPN handler exists; flexiManage ntopng handler missing | Inspect agent contract; add handler/tests if contract is bounded |
 | P1-5 | QBR/DIA measurement acceptance | needs_human_or_lab | Link-quality policy exists; no QBR/DIA lab evidence | Evidence capture on lab topology |

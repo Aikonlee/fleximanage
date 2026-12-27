@@ -17,7 +17,7 @@ Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRA
 
 - Verify Device Templates apply and rollback end to end. Implementation is already on dev.
 - The Getting Started checklist page exists. Full onboarding orchestration and end-to-end device enrollment verification remain pending.
-- Complete VLAN, LTE, WiFi and PPPoE interfaces.
+- VLAN sub-interface add/delete UI is implemented (`d954d3aa`) against the existing device PUT contract; device apply and read-back remain lab-only. LTE, WiFi and PPPoE UIs remain open.
 - Cover lifecycle operations for App Store, Remote Worker VPN and ntopng.
 - Close gaps in QBR/DIA, HA/VRRP, BGP, NAT traversal and QoS.
 

@@ -74,8 +74,10 @@ function decode (cursor, scope) {
 class AppDiversionsService {
   constructor ({
     model = Policy, devices = require('../models/devices').devices,
-    tunnels = require('../models/tunnels')
+    tunnels = require('../models/tunnels'),
+    generationModel = require('../models/appDiversionGenerations')
   } = {}) {
+    this.generations = generationModel;
     this.model = model;
     this.devices = devices;
     this.tunnels = tunnels;
@@ -87,20 +89,21 @@ class AppDiversionsService {
     try {
       if (operation === 'list') return await this.list(org, req.query, String(req.user._id));
       if (operation === 'status') return await this.status(org, deviceId);
-      if (operation === 'create') return await this.write(org, req.body);
-      if (!isId(id)) return bad('id');
-      const filter = { _id: id, org };
-      const row = await this.model.findOne(filter);
-      if (!row) return missing();
-      if (operation === 'detail') return success(row);
-      if (operation === 'replace') return await this.write(org, req.body, row);
-      const revision = Number(req.query.revision);
-      if (!/^[1-9]\d*$/.test(req.query.revision) || !Number.isSafeInteger(revision)) {
-        return bad('revision');
+      if (operation === 'detail') {
+        if (!isId(id)) return bad('id');
+        const row = await this.model.findOne({ _id: id, org });
+        return row ? success(row) : missing();
       }
-      // P2-4d adds detachment confirmation once dispatch exists.
-      const deleted = await this.model.findOneAndDelete({ ...filter, revision });
-      return deleted ? { code: 204, payload: '' } : conflict();
+      const session = await require('../mongoConns.js')().getMainDB().startSession();
+      try {
+        let result;
+        await session.withTransaction(async () => {
+          result = await this.mutate(operation, org, req, session);
+        });
+        return result;
+      } finally {
+        await session.endSession();
+      }
     } catch (err) {
       if (err.code === 11000) return error(409, 'NAME_CONFLICT', 'name');
       if (err.name === 'ValidationError') return bad(Object.keys(err.errors)[0].split('.')[0]);
@@ -109,7 +112,35 @@ class AppDiversionsService {
     }
   }
 
-  async write (org, body, row) {
+  async mutate (operation, org, req, session) {
+    const { id } = req.params;
+    if (operation === 'create') return await this.write(org, req.body, null, session);
+    if (!isId(id)) return bad('id');
+    const filter = { _id: id, org };
+    const row = await this.model.findOne(filter, null, { session });
+    if (!row) return missing();
+    if (operation === 'replace') return await this.write(org, req.body, row, session);
+    const revision = Number(req.query.revision);
+    if (!/^[1-9]\d*$/.test(req.query.revision) || !Number.isSafeInteger(revision)) {
+      return bad('revision');
+    }
+    if (revision !== row.revision) return conflict();
+    const deleted = await this.model.findOneAndDelete({ ...filter, revision }, { session });
+    if (deleted?.enabled === true) await this.bump(org, row.device, session);
+    return deleted ? { code: 204, payload: '' } : conflict();
+  }
+
+  async bump (org, device, session) {
+    const record = await this.generations.findOneAndUpdate({ org, device }, {
+      $inc: { generation: 1 },
+      $set: { state: 'pending', errorCode: null, observed: null, rolledBack: null }
+    }, { upsert: true, new: true, session });
+    if (!Number.isSafeInteger(record?.generation) || record.generation < 1) {
+      throw new Error('Invalid app diversion generation');
+    }
+  }
+
+  async write (org, body, row, session) {
     const field = invalidField(body, Boolean(row), org);
     if (field !== undefined) return bad(field);
     const policy = new Policy({ ...body, org });
@@ -150,12 +181,18 @@ class AppDiversionsService {
         return unavailable;
       }
     }
-    if (!row) return success(await this.model.create(policy), 201);
+    if (!row) {
+      const [created] = await this.model.create([policy], { session });
+      if (enabled === true) await this.bump(org, device, session);
+      return success(created, 201);
+    }
+    const effective = row.enabled === true || enabled === true;
     const updated = await this.model.findOneAndUpdate(
       { _id: row._id, org, revision },
       { $set: { name, enabled, match, egress }, $inc: { revision: 1 } },
-      { new: true, runValidators: true }
+      { new: true, runValidators: true, session }
     );
+    if (updated && effective) await this.bump(org, device, session);
     return updated ? success(updated) : conflict();
   }
 
@@ -190,14 +227,23 @@ class AppDiversionsService {
     const rows = await this.model.find({ org, device, enabled: true }, '_id revision')
       .sort({ _id: 1 });
     const saved = rows.map(row => ({ id: String(row._id), revision: row.revision }));
-    // P2-4d reconciliation supplies generation and observed state.
+    const record = await this.generations.findOne({ org, device });
+    const generation = record?.generation ?? 0;
+    const observed = record?.observed;
     return success({
       device,
-      generation: 0,
+      generation,
       saved,
-      observed: null,
-      state: saved.length ? 'pending' : 'applied',
-      errorCode: null
+      observed: observed && observed.generation === generation
+        ? {
+            generation,
+            policies: (observed.policies || [])
+              .map(p => ({ id: String(p.id), revision: p.revision })),
+            checkedAt: observed.checkedAt
+          }
+        : null,
+      state: record?.state ?? (saved.length ? 'pending' : 'applied'),
+      errorCode: record?.errorCode ?? null
     });
   }
 }

@@ -26,7 +26,20 @@ function isCollectorIp (ip) {
   return first > 0 && first !== 127 && first < 224;
 }
 
+const snapshot = new Schema({
+  revision: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  enabled: { type: Boolean, required: true },
+  collectorIp: { type: String, validate: ip => ip === null || isCollectorIp(ip) },
+  collectorPort: {
+    type: Number, min: 1, max: 65535, validate: port => port === null || Number.isSafeInteger(port)
+  },
+  version: { type: Number, enum: [5, 9, 10, null] },
+  leaseUntil: Date
+}, { _id: false, strict: true });
+
 const schema = new Schema({
+  dispatched: { type: snapshot, default: null },
+  observed: { type: snapshot, default: null },
   org: { type: Schema.Types.ObjectId, ref: 'organizations', required: true },
   device: { type: Schema.Types.ObjectId, ref: 'devices', required: true },
   enabled: { type: Boolean, required: true, default: false },

@@ -299,8 +299,20 @@ const getDevicesAppIdentificationJobInfo = async (org, client, deviceIdList, isI
         params: { org: org, client: client }
       });
     }
+  } else if (client != null) {
+    await devices.bulkWrite([{
+      updateMany: {
+        filter: { _id: { $in: deviceIdList } },
+        update: { $pull: { 'appIdentification.clients': client } }
+      }
+    }]);
+    // Leave requestTime null so complete clears lastUpdateTime after removal.
+    opDevices = await devices.find({
+      _id: { $in: deviceIdList },
+      'appIdentification.clients.0': { $exists: false },
+      'appIdentification.lastUpdateTime': { $ne: null }
+    }, { _id: 1 });
   } else {
-    // no need to remove app identifications, they will be stored in device's local db
     opDevices = [];
   }
 

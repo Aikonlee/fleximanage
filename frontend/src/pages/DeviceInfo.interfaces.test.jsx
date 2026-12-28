@@ -132,6 +132,7 @@ async function renderInterfacesTab() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  api.get.mockReset();
   delete window.__FLEXIWAN_SERVER_CONFIG__;
   clearSession();
   localStorage.setItem('token', 'test-token');
@@ -424,7 +425,7 @@ async function openInterface(name, device = makeSampleDevice()) {
   return within(await screen.findByRole('dialog'));
 }
 
-async function saveConfiguration(dialog, id) {
+async function saveInterface(dialog, id) {
   clickButton('Save Locally', dialog);
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   expect(devicePuts()).toHaveLength(0);
@@ -432,8 +433,59 @@ async function saveConfiguration(dialog, id) {
   await waitFor(() => expect(devicePuts()).toHaveLength(1));
   const [request] = devicePuts()[0];
   expect(request.url).toBe('/devices/dev-1');
-  return request.data.interfaces.find(iface => iface._id === id).configuration;
+  return request.data.interfaces.find(iface => iface._id === id);
 }
+
+async function saveConfiguration(dialog, id) {
+  return (await saveInterface(dialog, id)).configuration;
+}
+
+function stubLinkMonitors() {
+  api.get.mockImplementation(async url => {
+    if (url === '/linkmonitors') {
+      return { data: [{ _id: 'lm-1', name: 'Primary ICMP', type: 'icmp' }] };
+    }
+    throw new Error(`Unexpected API call: GET ${url}`);
+  });
+}
+
+test('selecting a link monitor sends its id on the assigned WAN', async () => {
+  stubLinkMonitors();
+  const dialog = await openInterface('eth0');
+  const select = await dialog.findByLabelText('Link Monitor');
+  expect(select).toHaveValue('');
+  expect(within(select).getByRole('option', { name: 'Primary ICMP' })).toHaveValue('lm-1');
+  changeField(dialog, 'Link Monitor', 'lm-1');
+  expect(await saveInterface(dialog, 'iface-1')).toMatchObject({ linkMonitor: 'lm-1' });
+});
+
+test('editing the gateway preserves the selected WAN link monitor', async () => {
+  stubLinkMonitors();
+  const device = makeSampleDevice();
+  device.interfaces[0].linkMonitor = 'lm-1';
+  const dialog = await openInterface('eth0', device);
+  expect(await dialog.findByLabelText('Link Monitor')).toHaveValue('lm-1');
+  fireEvent.change(dialog.getByPlaceholderText('e.g. 192.168.1.254'), { target: { value: '198.51.100.2' } });
+  expect(await saveInterface(dialog, 'iface-1')).toMatchObject({ linkMonitor: 'lm-1', gateway: '198.51.100.2' });
+});
+
+test('selecting default clears a WAN link monitor', async () => {
+  stubLinkMonitors();
+  const device = makeSampleDevice();
+  device.interfaces[0].linkMonitor = 'lm-1';
+  const dialog = await openInterface('eth0', device);
+  const select = await dialog.findByLabelText('Link Monitor');
+  changeField(dialog, 'Link Monitor', '');
+  expect(select).toHaveValue('');
+  expect(await saveInterface(dialog, 'iface-1')).toMatchObject({ linkMonitor: null });
+});
+
+test('LAN edits do not load or show link monitors', async () => {
+  stubLinkMonitors();
+  const dialog = await openInterface('eth1');
+  expect(api.get).not.toHaveBeenCalledWith('/linkmonitors');
+  expect(dialog.queryByLabelText('Link Monitor')).not.toBeInTheDocument();
+});
 
 test('PPPoE row locks type and addressing while allowing assignment', async () => {
   stubDeviceApi();

@@ -21,6 +21,7 @@ const { devices, staticroutes, dhcpModel } = require('../models/devices');
 const tunnelsModel = require('../models/tunnels');
 const vrrp = require('../models/vrrp');
 const pathLabelsModel = require('../models/pathlabels');
+const LinkMonitors = require('../models/linkMonitors');
 const Tokens = require('../models/tokens');
 const notificationsModel = require('../models/notifications');
 const connections = require('../websocket/Connections')();
@@ -489,6 +490,7 @@ class DevicesService {
             'useFixedPublicPort',
             'internetAccess',
             'monitorInternet',
+            'linkMonitor',
             'linkStatus',
             'gateway',
             'metric',
@@ -522,6 +524,7 @@ class DevicesService {
           if (retIf._id) {
             retIf._id = retIf._id.toString();
           }
+          retIf.linkMonitor = retIf.linkMonitor ? retIf.linkMonitor.toString() : null;
           if (retIf.qosPolicy) {
             retIf.qosPolicy = (retIf.qosPolicy._id ? retIf.qosPolicy._id : retIf.qosPolicy)
               .toString();
@@ -2156,6 +2159,7 @@ class DevicesService {
               .session(session).lean();
             orgPathLabels = orgPathLabels.map(pl => pl._id.toString());
             const notAllowedPathLabels = [];
+            const linkMonitorIds = new Set();
 
             // request interfaces first loop: simple validation of input data
             deviceRequest.interfaces.forEach(ifc => {
@@ -2182,6 +2186,20 @@ class DevicesService {
                 ifc.isAssigned = parentIfc.isAssigned;
                 ifc.mtu = parentIfc.mtu;
               }
+              if (ifc.linkMonitor === '') ifc.linkMonitor = null;
+              if (ifc.linkMonitor) {
+                if (ifc.type !== 'WAN') {
+                  throw createError(400, 'Link monitor can only be bound to a WAN interface');
+                }
+                if (!ifc.isAssigned) {
+                  ifc.linkMonitor = null;
+                } else {
+                  if (!mongoose.isObjectIdOrHexString(ifc.linkMonitor)) {
+                    throw createError(400, 'Link monitor not found');
+                  }
+                  linkMonitorIds.add(ifc.linkMonitor.toString().toLowerCase());
+                }
+              }
               if (ifc.isAssigned && ifc.type === 'WAN' && ifc.bandwidthMbps) {
                 const { tx, rx } = ifc.bandwidthMbps;
                 if (+tx < 0.5 || +rx < 0.5) {
@@ -2196,6 +2214,12 @@ class DevicesService {
                 });
               }
             });
+
+            for (const id of linkMonitorIds) {
+              if (!await LinkMonitors.exists({ _id: id, org: { $in: orgList } })) {
+                throw createError(400, 'Link monitor not found');
+              }
+            }
 
             if (notAllowedPathLabels.length) {
               logger.error('Not allowed path labels', { params: { notAllowedPathLabels } });

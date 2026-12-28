@@ -109,7 +109,9 @@ const LinkMonitors = () => {
         title="Link Monitors"
       />
       <p className="text-muted small mb-2">
-        Management-side definitions are pushed to flexiEdge devices; current flexiEdge agents include link-monitor command handlers. Probe results and end-to-end behavior must be verified on the target device release.
+        Link monitors are pushed to flexiEdge devices (agent 6.4 and newer) and bound to individual WAN
+        interfaces from the device’s interface settings. Devices report probe results, but this page does
+        not yet display per-interface probe statistics.
       </p>
       {error && <Alert variant="danger" onClose={() => setError(null)} dismissible>{error}</Alert>}
       {loading ? (

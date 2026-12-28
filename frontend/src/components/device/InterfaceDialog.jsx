@@ -1,9 +1,31 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import api from '../../services/api';
 import PermissionButton from '../common/PermissionButton';
 import { Alert, Modal, Form, Button, Row, Col } from 'react-bootstrap';
 
 export default function InterfaceDialog({ editingInterface, handleInterfaceEdit, interfaceChanges, setEditingInterface }) {
   const isPppoe = editingInterface.deviceType === 'pppoe';
+  const changes = interfaceChanges[editingInterface._id];
+  const effectiveAssigned = changes?.isAssigned !== undefined ? changes.isAssigned : editingInterface.isAssigned;
+  const assignedWan = editingInterface.type === 'WAN' && effectiveAssigned;
+  const selectedMonitor = changes?.linkMonitor !== undefined ? changes.linkMonitor : editingInterface.linkMonitor;
+  const [monitors, setMonitors] = useState([]);
+
+  useEffect(() => {
+    if (!assignedWan) return;
+    let active = true;
+    async function loadMonitors() {
+      try {
+        const { data } = await api.get('/linkmonitors');
+        if (active) setMonitors(Array.isArray(data) ? data : []);
+      } catch {
+        if (active) setMonitors([]);
+      }
+    }
+    loadMonitors();
+    return () => { active = false; };
+  }, [assignedWan, editingInterface._id]);
+
   const parameterProps = {
     disabled: isPppoe,
     title: isPppoe ? "PPPoE parameters come from the device's Linux PPPoE configuration." : undefined,
@@ -65,6 +87,24 @@ export default function InterfaceDialog({ editingInterface, handleInterfaceEdit,
 
               <Form.Group className="mb-3"><Form.Label>Routing Protocol</Form.Label><Form.Select value={interfaceChanges[editingInterface._id]?.routing || editingInterface.routing || 'NONE'} onChange={(e) => handleInterfaceEdit(editingInterface, 'routing', e.target.value)}><option value="NONE">None</option><option value="OSPF">OSPF</option><option value="BGP">BGP</option></Form.Select></Form.Group>
               <Form.Group className="mb-3"><Form.Label>Bandwidth (Upload)</Form.Label><Form.Control type="number" value={interfaceChanges[editingInterface._id]?.bandwidthMbps?.tx || editingInterface.bandwidthMbps?.tx || ''} onChange={(e) => handleInterfaceEdit(editingInterface, 'bandwidthMbps', { ...editingInterface.bandwidthMbps, tx: e.target.value })} /></Form.Group>
+
+              {assignedWan && monitors.length > 0 && (
+                <Form.Group className="mb-3" controlId="interface-link-monitor">
+                  <Form.Label>Link Monitor</Form.Label>
+                  <Form.Select
+                    value={selectedMonitor || ''}
+                    onChange={(e) => handleInterfaceEdit(editingInterface, 'linkMonitor', e.target.value || null)}
+                  >
+                    <option value="">Default (built-in agent monitoring)</option>
+                    {monitors.map(monitor => (
+                      <option key={monitor._id} value={monitor._id}>{monitor.name}</option>
+                    ))}
+                  </Form.Select>
+                  <Form.Text>
+                    The selected link monitor is pushed to the device and used to probe WAN connectivity.
+                  </Form.Text>
+                </Form.Group>
+              )}
 
               {/* OSPF Settings - displayed if routing is OSPF */}
               {(interfaceChanges[editingInterface._id]?.routing === 'OSPF' || (editingInterface.routing === 'OSPF' && !interfaceChanges[editingInterface._id]?.routing)) && (

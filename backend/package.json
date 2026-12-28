@@ -45,7 +45,7 @@
     "mongoose": "^9.13.6",
     "morgan": "^1.10.0",
     "node-2fa": "^2.0.3",
-    "node-forge": "^1.4.5",
+    "node-forge": "^1.5.0",
     "node-zendesk": "^6.0.1",
     "nodemailer": "^10.5.0",
     "passport": "^0.7.0",

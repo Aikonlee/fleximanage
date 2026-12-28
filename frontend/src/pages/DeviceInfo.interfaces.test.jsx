@@ -487,6 +487,52 @@ test('LAN edits do not load or show link monitors', async () => {
   expect(dialog.queryByLabelText('Link Monitor')).not.toBeInTheDocument();
 });
 
+function stubQosPolicies() {
+  api.get.mockImplementation(async url => {
+    if (url === '/linkmonitors') return { data: [] };
+    if (url === '/qosPolicies') return { data: [{ _id: 'qos-1', name: 'WAN Shaper' }] };
+    throw new Error(`Unexpected API call: GET ${url}`);
+  });
+}
+
+test('selecting a QoS policy sends its id on the assigned WAN', async () => {
+  stubQosPolicies();
+  const dialog = await openInterface('eth0');
+  const select = await dialog.findByLabelText('QoS Policy');
+  expect(select).toHaveValue('');
+  expect(within(select).getByRole('option', { name: 'WAN Shaper' })).toHaveValue('qos-1');
+  changeField(dialog, 'QoS Policy', 'qos-1');
+  expect(await saveInterface(dialog, 'iface-1')).toMatchObject({ qosPolicy: 'qos-1' });
+});
+
+test('editing the gateway preserves the selected WAN QoS policy', async () => {
+  stubQosPolicies();
+  const device = makeSampleDevice();
+  device.interfaces[0].qosPolicy = 'qos-1';
+  const dialog = await openInterface('eth0', device);
+  expect(await dialog.findByLabelText('QoS Policy')).toHaveValue('qos-1');
+  fireEvent.change(dialog.getByPlaceholderText('e.g. 192.168.1.254'), { target: { value: '198.51.100.2' } });
+  expect(await saveInterface(dialog, 'iface-1')).toMatchObject({ qosPolicy: 'qos-1', gateway: '198.51.100.2' });
+});
+
+test('selecting None clears a WAN QoS policy', async () => {
+  stubQosPolicies();
+  const device = makeSampleDevice();
+  device.interfaces[0].qosPolicy = 'qos-1';
+  const dialog = await openInterface('eth0', device);
+  const select = await dialog.findByLabelText('QoS Policy');
+  changeField(dialog, 'QoS Policy', '');
+  expect(select).toHaveValue('');
+  expect(await saveInterface(dialog, 'iface-1')).toMatchObject({ qosPolicy: null });
+});
+
+test('LAN edits do not load or show QoS policies', async () => {
+  stubQosPolicies();
+  const dialog = await openInterface('eth1');
+  expect(api.get).not.toHaveBeenCalledWith('/qosPolicies');
+  expect(dialog.queryByLabelText('QoS Policy')).not.toBeInTheDocument();
+});
+
 test('PPPoE row locks type and addressing while allowing assignment', async () => {
   stubDeviceApi();
   await renderInterfacesTab();

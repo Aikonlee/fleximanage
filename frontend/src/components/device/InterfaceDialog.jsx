@@ -9,6 +9,8 @@ export default function InterfaceDialog({ editingInterface, handleInterfaceEdit,
   const effectiveAssigned = changes?.isAssigned !== undefined ? changes.isAssigned : editingInterface.isAssigned;
   const assignedWan = editingInterface.type === 'WAN' && effectiveAssigned;
   const selectedMonitor = changes?.linkMonitor !== undefined ? changes.linkMonitor : editingInterface.linkMonitor;
+  const selectedQosPolicy = changes?.qosPolicy !== undefined ? changes.qosPolicy : editingInterface.qosPolicy;
+  const [qosPolicies, setQosPolicies] = useState([]);
   const [monitors, setMonitors] = useState([]);
 
   useEffect(() => {
@@ -22,7 +24,17 @@ export default function InterfaceDialog({ editingInterface, handleInterfaceEdit,
         if (active) setMonitors([]);
       }
     }
+    async function loadQosPolicies() {
+      try {
+        const { data } = await api.get('/qosPolicies');
+        const policies = Array.isArray(data) ? data : data?.items;
+        if (active) setQosPolicies(Array.isArray(policies) ? policies : []);
+      } catch {
+        if (active) setQosPolicies([]);
+      }
+    }
     loadMonitors();
+    loadQosPolicies();
     return () => { active = false; };
   }, [assignedWan, editingInterface._id]);
 
@@ -102,6 +114,24 @@ export default function InterfaceDialog({ editingInterface, handleInterfaceEdit,
                   </Form.Select>
                   <Form.Text>
                     The selected link monitor is pushed to the device and used to probe WAN connectivity.
+                  </Form.Text>
+                </Form.Group>
+              )}
+
+              {assignedWan && qosPolicies.length > 0 && (
+                <Form.Group className="mb-3" controlId="interface-qos-policy">
+                  <Form.Label>QoS Policy</Form.Label>
+                  <Form.Select
+                    value={selectedQosPolicy || ''}
+                    onChange={(e) => handleInterfaceEdit(editingInterface, 'qosPolicy', e.target.value || null)}
+                  >
+                    <option value="">None</option>
+                    {qosPolicies.map(policy => (
+                      <option key={policy._id} value={policy._id}>{policy.name}</option>
+                    ))}
+                  </Form.Select>
+                  <Form.Text>
+                    The selected QoS policy is applied to this WAN interface outbound and inbound traffic.
                   </Form.Text>
                 </Form.Group>
               )}

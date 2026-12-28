@@ -162,7 +162,8 @@ jest.mock('../deviceLogic/dispatcher', () => ({
 jest.mock('../models/deviceDispatchOutbox', () => mockDefaultOutboxModel);
 jest.mock('../authenticate', () => ({
   verifyUserJWT: (req, res, next) => next(),
-  verifyAdmin: (req, res, next) => next()
+  verifyAdmin: (req, res, next) => next(),
+  verifyPermission: () => (req, res, next) => next()
 }));
 jest.mock('../routes/connect', () => {
   const express = require('express');

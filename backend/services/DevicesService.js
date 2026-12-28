@@ -21,7 +21,6 @@ const { devices, staticroutes, dhcpModel } = require('../models/devices');
 const tunnelsModel = require('../models/tunnels');
 const vrrp = require('../models/vrrp');
 const pathLabelsModel = require('../models/pathlabels');
-const LinkMonitors = require('../models/linkMonitors');
 const Tokens = require('../models/tokens');
 const notificationsModel = require('../models/notifications');
 const connections = require('../websocket/Connections')();
@@ -2215,6 +2214,7 @@ class DevicesService {
               }
             });
 
+            const LinkMonitors = require('../models/linkMonitors');
             for (const id of linkMonitorIds) {
               if (!await LinkMonitors.exists({ _id: id, org: { $in: orgList } })) {
                 throw createError(400, 'Link monitor not found');

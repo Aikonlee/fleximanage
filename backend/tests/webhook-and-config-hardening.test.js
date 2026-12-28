@@ -322,6 +322,13 @@ describe('token secret startup guard', () => {
     expect(loaded.get('userTokenSecretKey')).toBe(VALID_USER_SECRET);
     expect(printed).not.toContain(VALID_USER_SECRET);
     expect(printed).not.toContain(VALID_DEVICE_SECRET);
+    const cursorKeys = [
+      'vrfCursorSecret', 'appDiversionCursorSecret', 'networkAnalyticsCursorSecret'
+    ];
+    for (const key of cursorKeys) {
+      expect(printed).not.toContain(loaded.get(key));
+      expect(printed).toContain(`"${key}": "***REDACTED***"`);
+    }
     expect(printed).toContain('***REDACTED***');
   });
 });

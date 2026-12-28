@@ -465,6 +465,7 @@ const configEnv = {
 
 // Config keys whose value must never be printed in full (secrets, keys, passwords)
 const SENSITIVE_CONFIG_KEYS = [
+  'vrfCursorSecret', 'appDiversionCursorSecret', 'networkAnalyticsCursorSecret',
   'userTokenSecretKey', 'deviceTokenSecretKey', 'captchaKey', 'billingApiKey',
   'mailerPassword', 'wecomCorpSecret', 'webHookAddUserSecret',
   'webHookRegisterDeviceSecret', 'ticketingSystemToken'

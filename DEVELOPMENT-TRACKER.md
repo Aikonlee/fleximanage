@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
 Updated: 2026-12-28 (UTC)
-Baseline: `origin/dev` at `cc7e9cdb`
+Baseline: `origin/dev` at `558bac89`
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 
@@ -40,7 +40,7 @@ Status keys: `done` | `in_progress` | `todo` | `needs_human_or_lab` | `blocked`.
 | P2-5c | VRF reconcile + generation serialization + agent contract + lab acceptance | needs_human_or_lab | Status `generation`/`observed` are stubs; no shared generation transaction | Requires separate flexiEdge repo change (`vrf.replace`/`vrf.read`), org/device generation record transaction before dispatch, accepted capability allowlist, packet-isolation/leak/reboot/rollback/MTU/HA lab evidence |
 | P0-7 | Broker lifecycle CI auth mock repair | done | `8e3d9cf2`; added verifyPermission middleware to broker-worker-capability-lifecycle test authenticate mock; targeted suite 21/21 pass; fixes verifyPermission is not a function regression caused by newly mounted gated routes | CI run `52206102290` showed remaining suites; addressed by P0-8 |
 | P0-8 | Broker/CSP suite CI auth mock repair | done | `5a3d89c0`; added pass-through `verifyPermission` to authenticate mocks in `broker-expressserver-outbox-relay`, `broker-cutover-startup`, `csp-script-nonce`; 34/34 targeted tests pass; fixes CI run `52206102290` backend failure `TypeError: verifyPermission is not a function` at `routes/networkAnalytics.js:27` | CI run `52207137382` showed remaining failure in webhook-and-config-hardening; addressed by P0-9 |
-| P0-9 | Cursor secret log redaction | done | `cc7e9cdb`; added `vrfCursorSecret`, `appDiversionCursorSecret`, `networkAnalyticsCursorSecret` to `SENSITIVE_CONFIG_KEYS` in `backend/configs.js` (they default to `USER_SECRET_KEY` and were printed verbatim in the startup config dump); regression assertions in `webhook-and-config-hardening.test.js` verify no leak and `***REDACTED***`; 32/32 tests pass, eslint 0 errors (3 pre-existing warnings); fixes CI run `52207137382` backend failure | Await CI run on `cc7e9cdb`; next todo none (remaining rows needs_human_or_lab) |
+| P0-9 | Cursor secret log redaction | done | `cc7e9cdb`; added `vrfCursorSecret`, `appDiversionCursorSecret`, `networkAnalyticsCursorSecret` to `SENSITIVE_CONFIG_KEYS` in `backend/configs.js` (they default to `USER_SECRET_KEY` and were printed verbatim in the startup config dump); regression assertions in `webhook-and-config-hardening.test.js` verify no leak and `***REDACTED***`; 32/32 tests pass, eslint 0 errors (3 pre-existing warnings); fixes CI run `52207137382` backend failure | CI run `52207703394` success on `558bac89`; next todo none (remaining rows needs_human_or_lab) |
 | P0-6 | Live Jobs/Host OS/Device Templates E2E acceptance | needs_human_or_lab | Source and mocked tests only | Execute only in isolated lab/maintenance window |
 
 ## Loop rules

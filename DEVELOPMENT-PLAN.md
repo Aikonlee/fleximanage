@@ -21,6 +21,7 @@ Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRA
 - VLAN sub-interface add/delete UI is implemented (`d954d3aa`) against the existing device PUT contract; device apply and read-back remain lab-only. LTE, WiFi and PPPoE UIs remain open.
 - App Store ntopng backend handler is implemented (`d36e38bf`): configuration validation, interface mapping and install/config/uninstall tasks. ntopng configuration UI and live device lifecycle verification remain pending.
 - Close gaps in QBR/DIA, HA/VRRP, BGP, NAT traversal and QoS.
+- P1-6a accepted (`646112e0`): QoS policy binding UI. `InterfaceDialog.jsx` loads `GET /qosPolicies` only for assigned WAN interfaces and renders a `QoS Policy` selector (None + policy list) that submits `interfaces[].qosPolicy` through the existing device PUT and clears to `null` for None; 4 new tests in `DeviceInfo.interfaces.test.jsx`, full frontend 238 pass, eslint clean, vite build ok. P1-6b accepted (`75e554d0`): device PUT now validates interface `qosPolicy` (WAN-only 400, cleared when unassigned/empty, `QosPolicies.exists({_id, org: {$in: orgList}})` or 400 `QoS policy not found`) mirroring the link-monitor rule; new `tests/device-qos-binding.test.js` with 7 tests, 15 targeted tests pass, no new eslint errors. Lab note: all four lab devices report `vppCores: 1` while `validateQOSPolicy` requires >= 2 vRouter cores, so QoS lab apply needs a device hardware-config change first; HA/VRRP, BGP, NAT traversal and QoS dataplane evidence remain open.
 
 ## Phase 2 — Differentiation
 

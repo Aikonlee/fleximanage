@@ -346,6 +346,29 @@ const sanitizeDeviceOspf = (ospf) => {
   };
 };
 
+const sanitizeDeviceBgp = (bgp) => {
+  const plain = plainSubdoc(bgp);
+  if (!Array.isArray(plain.neighbors)) return plain;
+  return {
+    ...plain,
+    neighbors: plain.neighbors.map(neighbor => {
+      const { password, ...rest } = plainSubdoc(neighbor);
+      return { ...rest, passwordConfigured: Boolean(password) };
+    })
+  };
+};
+
+const preserveBgpPasswords = (bgp, storedBgp) => {
+  for (const neighbor of bgp?.neighbors ?? []) {
+    delete neighbor.passwordConfigured;
+    if (neighbor.password !== undefined && neighbor.password !== '') continue;
+    const stored = storedBgp?.neighbors?.find(candidate => neighbor._id
+      ? candidate._id?.toString() === neighbor._id.toString()
+      : candidate.ip === neighbor.ip && String(candidate.remoteASN) === String(neighbor.remoteASN));
+    neighbor.password = stored?.password ?? '';
+  }
+};
+
 class DevicesService {
   /**
    * Execute an action on the device side
@@ -474,6 +497,8 @@ class DevicesService {
           retDevice.ospf = sanitizeDeviceOspf(plainDeviceOspf);
         }
       }
+
+      if (retDevice.bgp) retDevice.bgp = sanitizeDeviceBgp(retDevice.bgp);
 
       // pick interfaces
       let retInterfaces;
@@ -2531,10 +2556,10 @@ class DevicesService {
                 );
               }
 
-              if (updIntf.isAssigned && updIntf.routing === 'BGP' && !deviceRequest.bgp.enable) {
-                throw new Error(
-                `Can't set BGP on ${updIntf.name}. ` +
-                'BGP is disabled, please configure BGP from routing settings first'
+              if (updIntf.isAssigned && updIntf.routing === 'BGP' && !deviceRequest.bgp?.enable) {
+                throw createError(400,
+                  `Can't set BGP on ${updIntf.name}. ` +
+                  'BGP is disabled, please configure BGP from routing settings first'
                 );
               }
 
@@ -2851,6 +2876,8 @@ class DevicesService {
             throw createError(400, err);
           }
 
+          preserveBgpPasswords(deviceRequest.bgp, origDevice.bgp);
+
           // TBD: Remove these fields from the yaml PUT request
           delete deviceRequest.machineId;
           delete deviceRequest.org;
@@ -2865,7 +2892,6 @@ class DevicesService {
           delete deviceRequest.sync;
           delete deviceRequest.account;
           delete deviceRequest.versions;
-          delete deviceRequest.bgp;
           delete deviceRequest.__v;
 
           const versionFilter = typeof origDevice.__v === 'number'

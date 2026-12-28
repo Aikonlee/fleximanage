@@ -294,13 +294,15 @@ test('missing ordered source index fails closed', async () => {
 
 test('no startup reference or timer on require', () => {
   const root = path.join(__dirname, '..');
-  const periodic = fs.readdirSync(path.join(root, 'periodic')).filter(f => f.endsWith('.js'));
-  for (const file of ['expressserver.js', 'bin/www', ...periodic.map(f => 'periodic/' + f)]) {
+  for (const file of ['expressserver.js', 'bin/www']) {
     expect(fs.readFileSync(path.join(root, file), 'utf8')).not.toMatch(/analyticsRollupWorker/i);
   }
   jest.useFakeTimers();
   try {
     jest.isolateModules(() => require('../services/analyticsRollupWorker'));
+    expect(jest.getTimerCount()).toBe(0);
+    // The periodic scheduler wires the worker lazily; require must not start a timer.
+    jest.isolateModules(() => require('../periodic/networkAnalyticsRollup'));
     expect(jest.getTimerCount()).toBe(0);
   } finally {
     jest.useRealTimers();

@@ -43,6 +43,10 @@ Status keys: `done` | `in_progress` | `todo` | `needs_human_or_lab` | `blocked`.
 | P0-9 | Cursor secret log redaction | done | `cc7e9cdb`; added `vrfCursorSecret`, `appDiversionCursorSecret`, `networkAnalyticsCursorSecret` to `SENSITIVE_CONFIG_KEYS` in `backend/configs.js` (they default to `USER_SECRET_KEY` and were printed verbatim in the startup config dump); regression assertions in `webhook-and-config-hardening.test.js` verify no leak and `***REDACTED***`; 32/32 tests pass, eslint 0 errors (3 pre-existing warnings); fixes CI run `52207137382` backend failure | CI run `52207703394` success on `558bac89`; next todo none (remaining rows needs_human_or_lab) |
 | P0-6 | Live Jobs/Host OS/Device Templates E2E acceptance | needs_human_or_lab | Source and mocked tests only | Execute only in isolated lab/maintenance window |
 
+## Standing authorization
+
+See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 the user authorized Hermes to autonomously complete the remaining plan, including laboratory acceptance and production release after normal gates, until overall acceptance. Treat the remaining `needs_human_or_lab` rows as authorized for execution; record real external blockers only.
+
 ## Loop rules
 
 - One bounded package per run; prefer `todo` over `needs_human_or_lab`.

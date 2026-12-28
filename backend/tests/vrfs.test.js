@@ -41,8 +41,29 @@ const one = '/' + id();
 const endpoints = [
   ['GET', '/'], ['GET', one], ['GET', statusPath], ['POST', '/'], ['PUT', one], ['DELETE', one]
 ];
+let session, generations;
 let server, user, enabled, rows, model, inventory, allowed, permissions;
 beforeEach(async () => {
+  session = {
+    withTransaction: jest.fn(async callback => {
+      session.active = true;
+      try {
+        await callback();
+      } finally {
+        session.active = false;
+      }
+    }),
+    endSession: jest.fn()
+  };
+  jest.spyOn(require('../mongoConns.js')().getMainDB(), 'startSession').mockResolvedValue(session);
+  generations = {
+    findOne: jest.fn().mockResolvedValue(null),
+    findOneAndUpdate: jest.fn(async (filter, update, options) => {
+      expect(session.active).toBe(true);
+      expect(options.session).toBe(session);
+      return { generation: generations.findOneAndUpdate.mock.calls.length };
+    })
+  };
   enabled = true;
   rows = [];
   user = { _id: id(), defaultAccount: { _id: account }, defaultOrg: { _id: org } };
@@ -67,10 +88,10 @@ beforeEach(async () => {
       ? rows.find(r => r.org === q.org && r.device === q.device &&
         r.exports.some(e => e.to === q['exports.to']))
       : find(q),
-    create: jest.fn(async doc => {
+    create: jest.fn(async ([doc]) => {
       doc.createdAt = doc.updatedAt = new Date();
       rows.push(doc);
-      return doc;
+      return [doc];
     }),
     findOneAndUpdate: jest.fn((q, update) => {
       const row = find(q);
@@ -79,11 +100,11 @@ beforeEach(async () => {
       row.revision += update.$inc.revision;
       return row;
     }),
-    findOneAndDelete: q => {
+    findOneAndDelete: jest.fn(q => {
       const row = find(q);
       if (row) rows.splice(rows.indexOf(row), 1);
       return row;
-    },
+    }),
     find: (q, projection) => ({
       lean: () => rows.filter(r => r.org === q.org && r.device === q.device &&
         r._id !== q._id?.$ne).map(r => r.toObject()),
@@ -108,7 +129,7 @@ beforeEach(async () => {
     organizations: { findById: async () => ({ account, group: 'real' }) },
     getAccessTokenOrgList: allowed,
     getUserPermissions: permissions,
-    service: new Service({ model, devices })
+    service: new Service({ model, devices, generationModel: generations })
   }));
   await new Promise(resolve => { server = app.listen(0, '127.0.0.1', resolve); });
 });
@@ -427,4 +448,38 @@ test('graph rejects a three-hop cycle across different prefixes', () => {
     { _id: b, exports: [leak(c, '198.51.100.0/24')] },
     { _id: c, exports: [leak(a)] }
   ]).payload).toEqual({ code: 'BAD_REQUEST', field: 'exports' });
+});
+
+test('only successful mutations bump the fence in the write session', async () => {
+  expect((await post({ ...draft, name: '' })).status).toBe(400);
+  const row = (await post()).body;
+  expect((await replace(row, {})).status).toBe(200);
+  expect((await replace(row, {})).status).toBe(409);
+  expect(generations.findOneAndUpdate).toHaveBeenCalledTimes(2);
+  expect((await request('DELETE', '/' + row._id, undefined, 'revision=2')).status).toBe(204);
+  expect(generations.findOneAndUpdate).toHaveBeenCalledTimes(3);
+  for (const method of [model.create, model.findOneAndUpdate, model.findOneAndDelete]) {
+    expect(method.mock.calls[0].slice(-1)[0].session).toBe(session);
+  }
+  expect(generations.findOneAndUpdate).toHaveBeenCalledWith({ org, device }, {
+    $inc: { generation: 1 },
+    $set: { state: 'pending', errorCode: null, observed: null, rolledBack: null }
+  }, { upsert: true, new: true, session });
+});
+
+test('transaction failure closes session and returns unavailable', async () => {
+  session.withTransaction.mockRejectedValue(new Error('abort failed'));
+  expect(await post()).toEqual(failure(503, 'SERVICE_UNAVAILABLE'));
+  expect(session.endSession).toHaveBeenCalled();
+});
+
+test('status exposes only the current observation', async () => {
+  const observed = { generation: 7, tables: [1001], checkedAt: new Date().toISOString() };
+  const record = { generation: 7, observed, state: 'applied', errorCode: null };
+  generations.findOne.mockResolvedValue(record);
+  expect((await request('GET', statusPath)).body).toEqual({ device, saved: [], ...record });
+  Object.assign(record, { generation: 8, state: 'error', errorCode: 'TIMEOUT' });
+  expect((await request('GET', statusPath)).body).toEqual({
+    device, saved: [], ...record, observed: null
+  });
 });

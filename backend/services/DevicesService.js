@@ -2159,6 +2159,7 @@ class DevicesService {
             orgPathLabels = orgPathLabels.map(pl => pl._id.toString());
             const notAllowedPathLabels = [];
             const linkMonitorIds = new Set();
+            const qosPolicyIds = new Set();
 
             // request interfaces first loop: simple validation of input data
             deviceRequest.interfaces.forEach(ifc => {
@@ -2199,6 +2200,20 @@ class DevicesService {
                   linkMonitorIds.add(ifc.linkMonitor.toString().toLowerCase());
                 }
               }
+              if (ifc.qosPolicy === '') ifc.qosPolicy = null;
+              if (ifc.qosPolicy) {
+                if (ifc.type !== 'WAN') {
+                  throw createError(400, 'QoS policy can only be bound to a WAN interface');
+                }
+                if (!ifc.isAssigned) {
+                  ifc.qosPolicy = null;
+                } else {
+                  if (!mongoose.isObjectIdOrHexString(ifc.qosPolicy)) {
+                    throw createError(400, 'QoS policy not found');
+                  }
+                  qosPolicyIds.add(ifc.qosPolicy.toString().toLowerCase());
+                }
+              }
               if (ifc.isAssigned && ifc.type === 'WAN' && ifc.bandwidthMbps) {
                 const { tx, rx } = ifc.bandwidthMbps;
                 if (+tx < 0.5 || +rx < 0.5) {
@@ -2218,6 +2233,13 @@ class DevicesService {
             for (const id of linkMonitorIds) {
               if (!await LinkMonitors.exists({ _id: id, org: { $in: orgList } })) {
                 throw createError(400, 'Link monitor not found');
+              }
+            }
+
+            const QosPolicies = require('../models/qosPolicies');
+            for (const id of qosPolicyIds) {
+              if (!await QosPolicies.exists({ _id: id, org: { $in: orgList } })) {
+                throw createError(400, 'QoS policy not found');
               }
             }
 

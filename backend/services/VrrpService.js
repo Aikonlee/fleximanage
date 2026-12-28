@@ -153,7 +153,7 @@ class VrrpService {
         return Service.rejectResponse('VRRP Group is not found', 404);
       }
 
-      const { valid, err } = await VrrpService.validateVrrp(vrrpGroup, orgList[0].toString());
+      const { valid, err } = await VrrpService.validateVrrp(vrrpGroup, orgList[0].toString(), id);
       if (!valid) {
         throw new Error(err);
       }
@@ -359,7 +359,7 @@ class VrrpService {
     }
   }
 
-  static async validateVrrp (vrrp, org) {
+  static async validateVrrp (vrrp, org, excludeId = null) {
     const devicesIds = vrrp.devices.map(d => d.device);
     const devicesList = await devices.find({
       org: org, _id: { $in: devicesIds }
@@ -452,7 +452,11 @@ class VrrpService {
     }
 
     // get other vrrp groups in the org.
-    const vrrpGroups = await Vrrp.find({ _id: { $ne: vrrp._id }, org }).lean();
+    const query = { org };
+    if (excludeId) {
+      query._id = { $ne: excludeId };
+    }
+    const vrrpGroups = await Vrrp.find(query).lean();
 
     const usedInterfaces = new Set();
     const usedGroupIds = new Set();

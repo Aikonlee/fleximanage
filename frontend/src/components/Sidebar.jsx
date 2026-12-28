@@ -21,6 +21,7 @@ import { useAuth } from '../auth/AuthContext';
 import { useVrfAvailability } from '../api/vrfs';
 import { probeAppDiversions } from '../api/appDiversions';
 import { probeNetflow } from '../api/netflow';
+import { useNetworkAnalyticsAvailability } from '../api/networkAnalytics';
 import './Sidebar.css';
 
 export const MIN_THUMB_HEIGHT_PX = 28;
@@ -138,6 +139,7 @@ const Sidebar = ({ collapsed }) => {
   // Get current user permissions
   const { perms, isAdmin, orgName, orgId } = useAuth();
   const [vrfsAvailable] = useVrfAvailability(hasPermission(perms, 'vrfs', 'get'), orgId);
+  const [networkAnalyticsAvailable] = useNetworkAnalyticsAvailability(hasPermission(perms, 'devices', 'get'), orgId);
 
   useEffect(() => {
     if (netflowProbeStarted.current || !hasPermission(perms, 'netflow', 'get')) return;
@@ -431,6 +433,7 @@ const Sidebar = ({ collapsed }) => {
         { path: '/dashboards/world-map', label: 'World Map', permKey: 'devices' },
         { path: '/dashboards/traffic', label: 'Traffic PPS/BPS', permKey: 'devices' },
         { path: '/dashboards/netflow', label: 'NetFlow', permKey: 'netflow', probe: 'netflow' },
+        { path: '/dashboards/network-analytics', label: 'Network Analytics', permKey: 'devices', probe: 'networkAnalytics' },
       ]
     },
     {
@@ -509,6 +512,7 @@ const Sidebar = ({ collapsed }) => {
               const visibleChildren = item.children.filter(
                 child => (!child.permKey || hasViewPermission(perms, child.permKey)) &&
                   (!child.probe || (child.probe === 'netflow' && netflowAvailable) ||
+                    (child.probe === 'networkAnalytics' && networkAnalyticsAvailable) ||
                     (child.probe === 'appDiversions' && appDiversionsAvailable) ||
                     (child.probe === 'vrfs' && vrfsAvailable))
               );

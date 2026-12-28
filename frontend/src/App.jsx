@@ -46,6 +46,7 @@ import WorldMapDashboard from './pages/dashboards/WorldMap';
 import NetworkConnectivity from './pages/dashboards/NetworkConnectivity';
 import TrafficDashboard from './pages/dashboards/TrafficDashboard';
 import Netflow from './pages/Netflow';
+import NetworkAnalytics from './pages/NetworkAnalytics';
 import AppDiversions from './pages/AppDiversions';
 import Vrfs from './pages/Vrfs';
 import NetworkHealing from './pages/NetworkHealing';
@@ -148,6 +149,7 @@ function App() {
             <Route path="/dashboards/world-map" element={<Guard permKey="devices" element={<WorldMapDashboard />} />} />
             <Route path="/dashboards/traffic" element={<Guard permKey="devices" element={<TrafficDashboard />} />} />
             <Route path="/dashboards/netflow" element={<Guard permKey="netflow" element={<Netflow />} />} />
+            <Route path="/dashboards/network-analytics" element={<Guard permKey="devices" element={<NetworkAnalytics />} />} />
             <Route path="/app-diversions" element={<Guard permKey="appDiversions" element={<AppDiversions />} />} />
             <Route path="/vrfs" element={<Guard permKey="vrfs" element={<Vrfs />} />} />
             <Route path="/device-upgrade" element={<Guard permKey="devices" element={<DeviceUpgrade />} />} />

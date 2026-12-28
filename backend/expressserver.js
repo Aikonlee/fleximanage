@@ -79,6 +79,7 @@ const componentReleasePoller = require('./periodic/componentReleasePoller')();
 const networkAnalyticsRollup = require('./periodic/networkAnalyticsRollup')();
 const netflowReconcile = require('./periodic/netflowReconcile')();
 const vrfReconcile = require('./periodic/vrfReconcile')();
+const appDiversionReconcile = require('./periodic/appDiversionReconcile')();
 
 require('./applicationLogic/initializeApps');
 
@@ -595,6 +596,7 @@ class ExpressServer {
     networkAnalyticsRollup.start();
     netflowReconcile.start();
     vrfReconcile.start();
+    appDiversionReconcile.start();
   }
 
   isWorkerCapabilityLifecycleEnabled () {

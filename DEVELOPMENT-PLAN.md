@@ -79,6 +79,8 @@ Add NetFlow, network analytics, VRF segmentation, Linux application diversion an
 
 - P2-5c-agent accepted (2026-12-28, flexiagent `5d556373` on `debian-13/6.6.4`): agent contract-1 `vrf.replace`/`vrf.read` handler with strict domain/member/route/export validation, generation fence and idempotent replay, effective read-back requiring `linuxTableId`/`vppTableId` equal to `vrfId`, single-level `vrf` advertisement and `fwglobals` registration; 77 tests pass. No Linux VRF/VPP mapping backend, no rebuilt image, allowlist still empty.
 
+- Lab candidate image final14 built (2026-12-28, jump build host) to unblock the flexiEdge-agent lab rows: phases 02→04 from the final13 base with flexiagent pinned at `5d556373` (netflow contract/exporter/flowprobe backend, app-diversion and VRF contract-1 handlers, VRRP VIP dataplane). ISO `dist/flexiEdge.trixie.6.6.7.final14.iso` sha256 `68a54d49221a1bb63e052e07d9a07f650b4de599bbfac2d1e63461798fb09ccb`; embedded manifest sha256 `06cb184a…` equals `.work/manifest.json`; extracted rootfs verified to carry `netflow/`, `vrf/`, `appdiversion/` and `fwrouter_api.py` `9c6f83e3…`; prior final13 ISO preserved under `.backups/pre-final14-20261228T204911Z/`. Not installed on any appliance yet: next step is the X-1 canary, then P2-1d packet capture and tuple promotion. P2-4c/P2-5c still need a real Linux/VPP backend beyond the accepted contract's NullBackend.
+
 ## Per-package workflow
 
 An external agent works in a detached worktree. Hermes reviews the changes. Run targeted tests, lint and build before `fleximanage-dev` commits locally. Publish only to an authorized existing ref. No production deployment.

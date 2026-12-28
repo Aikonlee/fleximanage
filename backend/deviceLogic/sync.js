@@ -51,6 +51,7 @@ const {
 } = require('./events');
 const { reconfigErrorsLimiter } = require('../limiters/reconfigErrors');
 const deviceNotificationsSync = require('./deviceNotifications').sync;
+const linkMonitorsSyncHandler = require('./linkMonitors').sync;
 const AsyncLock = require('async-lock');
 const lock = new AsyncLock({ maxOccupationTime: 60000 });
 
@@ -93,6 +94,9 @@ const syncHandlers = {
   },
   deviceNotifications: {
     syncHandler: deviceNotificationsSync
+  },
+  linkMonitors: {
+    syncHandler: linkMonitorsSyncHandler
   },
   vrrp: {
     syncHandler: vrrpSyncHandler,

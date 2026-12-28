@@ -71,6 +71,7 @@ const {
   transformLte,
   transformStaticRoute
 } = require('./jobParameters');
+const { buildDeviceLinkMonitorTasks } = require('./linkMonitors');
 
 const modifyBGPParams = ['neighbors', 'networks', 'redistributeOspf'];
 
@@ -514,6 +515,17 @@ const queueModifyDeviceJob = async (
   const skipModifyJob = _isNeedToSkipModifyJob(messageParams, modifiedIfcsMap, device);
   if (!skipModifyJob) {
     tasks[device._id].tasks = prepareModificationMessages(messageParams, device, newDevice);
+  }
+  const agentVersion = newDevice?.versions?.agent || device?.versions?.agent;
+  const majorVersion = getMajorVersion(agentVersion);
+  const minorVersion = getMinorVersion(agentVersion);
+  if (majorVersion > 6 || (majorVersion === 6 && minorVersion >= 4)) {
+    const linkMonitorTasks = await buildDeviceLinkMonitorTasks(
+      newDevice?.interfaces,
+      device?.interfaces,
+      org
+    );
+    tasks[device._id].tasks.push(...linkMonitorTasks);
   }
 
   // Additional job response data
@@ -1868,12 +1880,18 @@ const _isNeedToSkipModifyJob = (messageParams, modifiedIfcsMap, device) => {
     !has(messageParams, 'modify_qos') &&
     Object.values(modifiedIfcsMap).every(modifiedIfc => {
       const origIfc = origIfcs.find(o => o._id.toString() === modifiedIfc._id.toString());
-      const propsModified = Object.keys(modifiedIfc).filter(prop => {
+      if (!origIfc) {
+        return false;
+      }
+      const propsModified = [...new Set([
+        ...Object.keys(modifiedIfc),
+        ...Object.keys(origIfc)
+      ])].filter(prop => {
         switch (prop) {
           case 'pathlabels':
             return !isEqual(
-              modifiedIfc[prop].filter(pl => pl.type === 'DIA'),
-              origIfc[prop].filter(pl => pl.type === 'DIA')
+              (modifiedIfc[prop] || []).filter(pl => pl.type === 'DIA'),
+              (origIfc[prop] || []).filter(pl => pl.type === 'DIA')
             );
           default:
             return !isEqual(modifiedIfc[prop], origIfc[prop]);
@@ -1942,5 +1960,6 @@ module.exports = {
   sync: sync,
   error: error,
   remove: remove,
-  processModifyJob: processModifyJob
+  processModifyJob: processModifyJob,
+  queueModifyDeviceJob
 };

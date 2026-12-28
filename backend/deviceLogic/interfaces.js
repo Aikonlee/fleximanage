@@ -100,7 +100,12 @@ const buildInterfaces = (deviceInterfaces, globalOSPF, deviceVersion) => {
       ifcInfo.gateway = gateway;
       ifcInfo.metric = metric;
       ifcInfo.useStun = useStun;
-      ifcInfo.monitorInternet = monitorInternet;
+      const linkMonitor = ifc.linkMonitor && (ifc.linkMonitor._id || ifc.linkMonitor);
+      if (linkMonitor) {
+        ifcInfo.monitorInternet = linkMonitor.toString();
+      } else if (monitorInternet === true) {
+        ifcInfo.monitorInternet = true;
+      }
       ifcInfo.dnsServers = dnsServers;
       ifcInfo.dnsDomains = dnsDomains;
 

@@ -56,7 +56,14 @@ const transformInterfaces = (interfaces, globalOSPF, deviceVersion) => {
       ifcObg.gateway = ifc.gateway;
       ifcObg.metric = ifc.metric;
       ifcObg.useStun = ifc.useStun;
-      ifcObg.monitorInternet = ifc.monitorInternet;
+      if (ifc.isAssigned) {
+        const linkMonitor = ifc.linkMonitor && (ifc.linkMonitor._id || ifc.linkMonitor);
+        if (linkMonitor) {
+          ifcObg.monitorInternet = linkMonitor.toString();
+        } else if (ifc.monitorInternet === true) {
+          ifcObg.monitorInternet = true;
+        }
+      }
       ifcObg.dnsServers = ifc.dnsServers;
       ifcObg.dnsDomains = ifc.dnsDomains;
 

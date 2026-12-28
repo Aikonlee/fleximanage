@@ -12690,6 +12690,11 @@ components:
           type: boolean
         monitorInternet:
           type: boolean
+        linkMonitor:
+          type: string
+          nullable: true
+          minLength: 24
+          maxLength: 24
         internetAccess:
           enum:
           - ''

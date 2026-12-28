@@ -17,9 +17,59 @@
 const Service = require('./Service');
 const LinkMonitors = require('../models/linkMonitors');
 const { getAccessTokenOrgList } = require('../utils/membershipUtils');
+const configs = require('../configs')();
+const { devices } = require('../models/devices');
+const deviceQueues = require('../utils/deviceQueue')(
+  configs.get('kuePrefix'),
+  configs.get('redisUrl')
+);
 
 const selectFields = {
   name: 1, type: 1, servers: 1, urls: 1, timeout: 1, threshold: 1, attempts: 1
+};
+
+const queueMonitorChange = async (id, org, user, monitor, message) => {
+  const referencingDevices = await devices.find({
+    org,
+    interfaces: {
+      $elemMatch: { type: 'WAN', isAssigned: true, linkMonitor: id }
+    }
+  }, { _id: 1, machineId: 1, hostname: 1 });
+  const params = { id: id.toString() };
+  if (message === 'modify-link-monitor') {
+    if (monitor.type === 'icmp') {
+      params.icmp = {
+        servers: monitor.servers || [],
+        timeout: monitor.timeout,
+        attempts: monitor.attempts,
+        threshold: monitor.threshold
+      };
+    } else {
+      params.http = {
+        urls: monitor.urls || [],
+        timeout: monitor.timeout,
+        attempts: monitor.attempts,
+        threshold: monitor.threshold
+      };
+    }
+  }
+
+  for (const device of referencingDevices) {
+    await deviceQueues.addJob(
+      device.machineId,
+      user.username,
+      org,
+      {
+        title: `Modify link monitor for device ${device.hostname}`,
+        tasks: [{ entity: 'agent', message, params }]
+      },
+      {
+        method: 'linkmonitors',
+        data: { deviceId: device._id, org, id }
+      },
+      { priority: 'normal', attempts: 1, removeOnComplete: false }
+    );
+  }
 };
 
 class LinkMonitorsService {
@@ -121,6 +171,13 @@ class LinkMonitorsService {
         return Service.rejectResponse('Not found', 404);
       }
 
+      await queueMonitorChange(
+        id,
+        orgList[0],
+        user,
+        linkMonitor,
+        'modify-link-monitor'
+      );
       return Service.successResponse(linkMonitor);
     } catch (e) {
       return Service.rejectResponse(e.message || 'Internal Server Error', e.status || 500);
@@ -141,6 +198,7 @@ class LinkMonitorsService {
         return Service.rejectResponse('Not found', 404);
       }
 
+      await queueMonitorChange(id, orgList[0], user, null, 'remove-link-monitor');
       return Service.successResponse(null, 204);
     } catch (e) {
       return Service.rejectResponse(e.message || 'Internal Server Error', e.status || 500);

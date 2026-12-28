@@ -266,6 +266,11 @@ const interfacesSchema = new Schema({
     type: Boolean,
     default: true
   },
+  linkMonitor: {
+    type: Schema.Types.ObjectId,
+    ref: 'linkMonitors',
+    default: null
+  },
   // true if there is an internet access on the WAN interface
   internetAccess: {
     type: String,

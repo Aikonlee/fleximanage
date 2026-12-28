@@ -73,6 +73,9 @@ const makeSampleDevice = () => ({
       linkStatus: 'up',
       routing: 'OSPF',
     },
+    { _id: 'lte-1', name: 'wwan0', deviceType: 'lte', type: 'WAN', isAssigned: true },
+    { _id: 'wifi-1', name: 'wlan0', deviceType: 'wifi', type: 'LAN', isAssigned: true },
+    { _id: 'ppp-1', name: 'ppp0', deviceType: 'pppoe', type: 'WAN', isAssigned: true, metric: '42' },
   ],
   dhcp: [],
   firewall: { rules: [] },
@@ -93,6 +96,15 @@ function stubDeviceApi(initialDevice = makeSampleDevice()) {
     }
     if (method === 'GET' && url === `/devices/${DEVICE_ID}/staticroutes`) {
       return { status: 200, data: [] };
+    }
+    if (method === 'GET' && url === '/devices/dev-1/interfaces/lte-1/status?getEdgeData=true') {
+      return { status: 200, data: { deviceStatus: 'connected', status: {
+        connectivity: true, simStatus: 'Ready', registrationNetworkState: { network: { state: 'registered' } },
+        packetServiceState: { state: 'attached' },
+      } } };
+    }
+    if (method === 'POST' && url === '/devices/dev-1/interfaces/lte-1/action') {
+      return { status: 202, data: { id: 'job-1' } };
     }
     if (method === 'PUT' && url === `/devices/${DEVICE_ID}`) {
       currentDevice = { ...currentDevice, ...config.data };
@@ -183,7 +195,7 @@ test('selecting TRUNK records a pending edit and Update Device sends one PUT wit
     isApproved: initialDevice.isApproved,
     interfaces: [
       { ...initialDevice.interfaces[0], type: 'TRUNK' },
-      { ...initialDevice.interfaces[1] },
+      ...initialDevice.interfaces.slice(1),
     ],
   });
 
@@ -224,7 +236,7 @@ test('selecting LAN instead of WAN sends type LAN in the PUT body on Update Devi
     isApproved: initialDevice.isApproved,
     interfaces: [
       { ...initialDevice.interfaces[0], type: 'LAN' },
-      { ...initialDevice.interfaces[1] },
+      ...initialDevice.interfaces.slice(1),
     ],
   });
 
@@ -309,7 +321,7 @@ test('interface with type NONE shows NONE label with no option selected and choo
     isApproved: initialDevice.isApproved,
     interfaces: [
       { ...initialDevice.interfaces[0], type: 'WAN' },
-      { ...initialDevice.interfaces[1] },
+      ...initialDevice.interfaces.slice(1),
     ],
   });
 });
@@ -403,4 +415,121 @@ test('locked VLAN has no delete action', async () => {
   await renderInterfacesTab();
   expect(screen.getByText('VLAN 101')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /Delete VLAN/ })).not.toBeInTheDocument();
+});
+
+async function openInterface(name, device = makeSampleDevice()) {
+  stubDeviceApi(device);
+  await renderInterfacesTab();
+  fireEvent.click(within(screen.getByText(name).closest('tr')).getByRole('button'));
+  return within(await screen.findByRole('dialog'));
+}
+
+async function saveConfiguration(dialog, id) {
+  clickButton('Save Locally', dialog);
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  expect(devicePuts()).toHaveLength(0);
+  clickButton('Update Device');
+  await waitFor(() => expect(devicePuts()).toHaveLength(1));
+  const [request] = devicePuts()[0];
+  expect(request.url).toBe('/devices/dev-1');
+  return request.data.interfaces.find(iface => iface._id === id).configuration;
+}
+
+test('PPPoE row locks type and addressing while allowing assignment', async () => {
+  stubDeviceApi();
+  await renderInterfacesTab();
+  const row = within(screen.getByText('(PPPoE)').closest('tr'));
+  expect(row.getByRole('combobox')).toBeDisabled();
+  expect(row.getByPlaceholderText('IP/Mask')).toBeDisabled();
+  expect(row.getByPlaceholderText('Gateway')).toBeDisabled();
+  expect(row.getByRole('checkbox')).toBeEnabled();
+});
+
+test('PPPoE dialog explains Linux management and locks addressing and metric', async () => {
+  const dialog = await openInterface('ppp0');
+  expect(dialog.getByRole('alert')).toHaveTextContent(/Linux PPPoE configuration/);
+  expect(dialog.getByPlaceholderText('e.g. 192.168.1.1/24')).toBeDisabled();
+  expect(dialog.getByPlaceholderText('e.g. 24')).toBeDisabled();
+  expect(dialog.getByPlaceholderText('e.g. 192.168.1.254')).toBeDisabled();
+  expect(dialog.getByDisplayValue('42')).toBeDisabled();
+  expect(dialog.getByRole('combobox')).toBeEnabled();
+  expect(dialog.getByRole('spinbutton')).toBeEnabled();
+});
+
+test('LTE requires APN even when disabled and stages all six fields for Update Device', async () => {
+  const dialog = await openInterface('wwan0');
+  clickButton('Save Locally', dialog);
+  expect(dialog.getByRole('alert')).toHaveTextContent('APN is required');
+  changeField(dialog, 'APN', 'internet');
+  fireEvent.click(dialog.getByLabelText('Enable LTE'));
+  expect(await saveConfiguration(dialog, 'lte-1')).toEqual({
+    enable: true, apn: 'internet', auth: '', user: '', password: '', pin: '',
+  });
+});
+
+test('LTE fetches edge status and displays nested network data safely', async () => {
+  const dialog = await openInterface('wwan0');
+  expect(await dialog.findByText('Connectivity: Yes')).toBeInTheDocument();
+  expect(api).toHaveBeenCalledWith(expect.objectContaining({
+    method: 'GET', url: '/devices/dev-1/interfaces/lte-1/status?getEdgeData=true',
+  }));
+  expect(dialog.getByText('SIM status: Ready')).toBeInTheDocument();
+  expect(dialog.getByText(/registered/)).toBeInTheDocument();
+  expect(dialog.queryByText(/undefined|\[object Object\]/)).toBeNull();
+});
+
+test('confirmed LTE reset posts a reset job and shows its id', async () => {
+  const dialog = await openInterface('wwan0');
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    clickButton('Reset Modem', dialog);
+    expect(confirm).toHaveBeenCalledWith('Reset the LTE modem on this interface?');
+    expect(await dialog.findByText(/Reset LTE modem job queued.*job-1/)).toBeInTheDocument();
+    expect(api).toHaveBeenCalledWith(expect.objectContaining({
+      method: 'POST', url: '/devices/dev-1/interfaces/lte-1/action', data: { op: 'reset' },
+    }));
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
+test('WiFi validates SSID and regional channels despite status failure and normalizes the disabled band', async () => {
+  const dialog = await openInterface('wlan0');
+  expect(await dialog.findByText('Live status unavailable')).toBeInTheDocument();
+  expect(dialog.getByLabelText('Enable 5GHz')).not.toBeChecked();
+  fireEvent.click(dialog.getByLabelText('Enable 2.4GHz'));
+  clickButton('Save Locally', dialog);
+  expect(dialog.getByRole('alert')).toHaveTextContent('SSID is required');
+  const band = within(dialog.getByLabelText('Enable 2.4GHz').closest('fieldset'));
+  changeField(band, 'SSID', 'Branch');
+  changeField(band, 'Password', 'password');
+  changeField(band, 'Operation mode', 'n');
+  changeField(band, 'Region', 'US');
+  changeField(band, 'Channel', '12');
+  clickButton('Save Locally', dialog);
+  expect(dialog.getByRole('alert')).toHaveTextContent(/0 and 11/);
+  changeField(band, 'Channel', '11');
+  expect(await saveConfiguration(dialog, 'wifi-1')).toEqual({
+    '2.4GHz': {
+      enable: true, ssid: 'Branch', password: 'password', operationMode: 'n', channel: '11',
+      bandwidth: '20', securityMode: 'wpa2-psk', hideSsid: false, encryption: 'aes-ccmp', region: 'US',
+    },
+    '5GHz': {
+      enable: false, ssid: '', password: '', operationMode: '', channel: '0',
+      bandwidth: '20', securityMode: '', hideSsid: false, encryption: 'aes-ccmp', region: '',
+    },
+  });
+});
+
+test('legacy WEP fails password validation and even a valid length cannot bypass the security mode allow-list', async () => {
+  const device = makeSampleDevice();
+  device.interfaces[3].configuration = {
+    '5GHz': { enable: true, ssid: 'Legacy', password: 'abcd', securityMode: 'wep', operationMode: 'ac', region: 'DE' },
+  };
+  const dialog = await openInterface('wlan0', device);
+  clickButton('Save Locally', dialog);
+  expect(dialog.getByRole('alert')).toHaveTextContent('Invalid WEP password');
+  fireEvent.change(dialog.getByDisplayValue('abcd'), { target: { value: 'abcde' } });
+  clickButton('Save Locally', dialog);
+  expect(dialog.getByRole('alert')).toHaveTextContent('5GHz: Choose a supported security mode.');
 });

@@ -6,6 +6,7 @@ import DhcpDialog from '../components/device/DhcpDialog';
 import StaticRouteDialog from '../components/device/StaticRouteDialog';
 import VlanSubinterfaceDialog from '../components/device/VlanSubinterfaceDialog';
 import InterfaceDialog from '../components/device/InterfaceDialog';
+import InterfaceTypeDialog from '../components/device/InterfaceTypeDialog';
 import HardwareDialog from '../components/device/HardwareDialog';
 import DeviceTroubleshootingPanels from '../components/device/DeviceTroubleshootingPanels';
 import DeviceStatusPanels from '../components/device/DeviceStatusPanels';
@@ -838,6 +839,8 @@ const DeviceInfo = () => {
                 {[...retainedInterfaces, ...newVlans].map((iface, idx) => {
                   const pending = idx >= retainedInterfaces.length;
                   const isIfaceAssigned = (interfaceChanges[iface._id]?.isAssigned !== undefined) ? interfaceChanges[iface._id].isAssigned : iface.isAssigned;
+                  const isPppoe = iface.deviceType === 'pppoe';
+                  const pppoeTitle = isPppoe ? "PPPoE parameters come from the device's Linux PPPoE configuration." : undefined;
                   const isUnmanaged = !isIfaceAssigned && iface.deviceType !== 'lte';
                   const isUp = iface.linkStatus === 'up' || (iface.IPv4 && iface.IPv4.length > 0); // Simple heuristic for green status
                   const effectiveType = interfaceChanges[iface._id]?.type ?? iface.type ?? '';
@@ -864,6 +867,7 @@ const DeviceInfo = () => {
                         {pending && <small className="ms-2 text-muted">Pending</small>}
                         {iface.deviceType === 'lte' && <span className="text-muted small ms-1">(LTE)</span>}
                         {iface.deviceType === 'wifi' && <span className="text-muted small ms-1">(WiFi)</span>}
+                        {iface.deviceType === 'pppoe' && <span className="text-muted small ms-1">(PPPoE)</span>}
                       </td>
                       <td>
                         <div className="d-flex align-items-center gap-2">
@@ -875,6 +879,8 @@ const DeviceInfo = () => {
                               }
                             }}
                             size="sm"
+                            disabled={isPppoe}
+                            title={pppoeTitle}
                             aria-label={`Type for ${iface.name}`}
                             value={isKnownInterfaceType ? effectiveType : ''}
                             onChange={(e) => handleInterfaceEdit(iface, 'type', e.target.value)}
@@ -908,8 +914,8 @@ const DeviceInfo = () => {
                           value={interfaceChanges[iface._id]?.IPv4 !== undefined ? interfaceChanges[iface._id].IPv4 : (iface.IPv4 ? `${iface.IPv4}/${iface.IPv4Mask || '24'}` : '')}
                           onChange={(e) => handleInterfaceEdit(iface, 'IPv4', e.target.value)}
                           placeholder="IP/Mask"
-                          disabled={pending || isUnmanaged}
-                          title={isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : ''}
+                          disabled={isPppoe || pending || isUnmanaged}
+                          title={pppoeTitle || (isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : '')}
                           style={{ minWidth: '130px' }}
                         />
                       </td>
@@ -920,8 +926,8 @@ const DeviceInfo = () => {
                           value={(interfaceChanges[iface._id]?.gateway !== undefined ? interfaceChanges[iface._id].gateway : iface.gateway) || ''}
                           onChange={(e) => handleInterfaceEdit(iface, 'gateway', e.target.value)}
                           placeholder="Gateway"
-                          disabled={pending || isUnmanaged}
-                          title={isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : ''}
+                          disabled={isPppoe || pending || isUnmanaged}
+                          title={pppoeTitle || (isUnmanaged ? 'Unmanaged by FlexiManage (unassigned). Enable Assigned to edit.' : '')}
                           style={{ minWidth: '120px' }}
                         />
                       </td>
@@ -1355,7 +1361,10 @@ const DeviceInfo = () => {
       {/* Modals */}
       <HardwareDialog applyingConfig={applyingConfig} cpuOptimization={cpuOptimization} currentVRouterCores={currentVRouterCores} handleApplyHardwareConfig={handleApplyHardwareConfig} hwCpuCores={hwCpuCores} powerSaving={powerSaving} setPowerSaving={setPowerSaving} setShowHardwareModal={setShowHardwareModal} setVRouterCores={setVRouterCores} showHardwareModal={showHardwareModal} vRouterCores={vRouterCores} />
 
-      {editingInterface && (
+      {['lte', 'wifi'].includes(editingInterface?.deviceType) ? (
+        <InterfaceTypeDialog deviceId={deviceId} apiCall={apiCall} editingInterface={editingInterface}
+          handleInterfaceEdit={handleInterfaceEdit} interfaceChanges={interfaceChanges} setEditingInterface={setEditingInterface} />
+      ) : editingInterface && (
         <InterfaceDialog editingInterface={editingInterface} handleInterfaceEdit={handleInterfaceEdit} interfaceChanges={interfaceChanges} setEditingInterface={setEditingInterface} />
       )}
 

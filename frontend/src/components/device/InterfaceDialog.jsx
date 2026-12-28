@@ -1,18 +1,30 @@
 import React from 'react';
 import PermissionButton from '../common/PermissionButton';
-import { Modal, Form, Button, Row, Col } from 'react-bootstrap';
+import { Alert, Modal, Form, Button, Row, Col } from 'react-bootstrap';
 
 export default function InterfaceDialog({ editingInterface, handleInterfaceEdit, interfaceChanges, setEditingInterface }) {
+  const isPppoe = editingInterface.deviceType === 'pppoe';
+  const parameterProps = {
+    disabled: isPppoe,
+    title: isPppoe ? "PPPoE parameters come from the device's Linux PPPoE configuration." : undefined,
+  };
   return <>
 <Modal show={true} onHide={() => setEditingInterface(null)} centered size="lg">
           <Modal.Header closeButton><Modal.Title>Edit {editingInterface.name}</Modal.Title></Modal.Header>
           <Modal.Body>
+            {isPppoe && (
+              <Alert variant="info" className="small">
+                The device’s Linux PPPoE configuration manages these parameters. You cannot change them in flexiManage.
+                Assignment, routing and bandwidth remain editable.
+              </Alert>
+            )}
             <Form>
               <Row>
                 <Col md={6}>
                   <Form.Group className="mb-3">
                     <Form.Label>IPv4 Address / Mask</Form.Label>
                     <Form.Control
+                      {...parameterProps}
                       type="text"
                       value={(interfaceChanges[editingInterface._id]?.IPv4 !== undefined ? interfaceChanges[editingInterface._id].IPv4 : (editingInterface.IPv4 ? `${editingInterface.IPv4}/${editingInterface.IPv4Mask || '24'}` : '')) || ''}
                       onChange={(e) => handleInterfaceEdit(editingInterface, 'IPv4', e.target.value)}
@@ -24,6 +36,7 @@ export default function InterfaceDialog({ editingInterface, handleInterfaceEdit,
                   <Form.Group className="mb-3">
                     <Form.Label>Gateway</Form.Label>
                     <Form.Control
+                      {...parameterProps}
                       type="text"
                       value={(interfaceChanges[editingInterface._id]?.gateway !== undefined ? interfaceChanges[editingInterface._id].gateway : editingInterface.gateway) || ''}
                       onChange={(e) => handleInterfaceEdit(editingInterface, 'gateway', e.target.value)}
@@ -37,6 +50,7 @@ export default function InterfaceDialog({ editingInterface, handleInterfaceEdit,
                   <Form.Group className="mb-3">
                     <Form.Label>IPv4 Mask (Optional override)</Form.Label>
                     <Form.Control
+                      {...parameterProps}
                       type="text"
                       value={(interfaceChanges[editingInterface._id]?.IPv4Mask !== undefined ? interfaceChanges[editingInterface._id].IPv4Mask : editingInterface.IPv4Mask) || ''}
                       onChange={(e) => handleInterfaceEdit(editingInterface, 'IPv4Mask', e.target.value)}
@@ -45,7 +59,7 @@ export default function InterfaceDialog({ editingInterface, handleInterfaceEdit,
                   </Form.Group>
                 </Col>
                 <Col md={6}>
-                   <Form.Group className="mb-3"><Form.Label>Metric</Form.Label><Form.Control type="text" value={(interfaceChanges[editingInterface._id]?.metric !== undefined ? interfaceChanges[editingInterface._id].metric : editingInterface.metric) || ''} onChange={(e) => handleInterfaceEdit(editingInterface, 'metric', e.target.value)} /></Form.Group>
+                   <Form.Group className="mb-3"><Form.Label>Metric</Form.Label><Form.Control {...parameterProps} type="text" value={(interfaceChanges[editingInterface._id]?.metric !== undefined ? interfaceChanges[editingInterface._id].metric : editingInterface.metric) || ''} onChange={(e) => handleInterfaceEdit(editingInterface, 'metric', e.target.value)} /></Form.Group>
                 </Col>
               </Row>
 

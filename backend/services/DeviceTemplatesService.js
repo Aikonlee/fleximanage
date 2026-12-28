@@ -567,8 +567,8 @@ class DeviceTemplatesService {
       }
       const { destination, gateway } = routeResult;
 
-      const Devices = require('../models/devices');
-      const device = await Devices.findOne({ _id: deviceId, org: { $in: orgList } });
+      const { devices } = require('../models/devices');
+      const device = await devices.findOne({ _id: deviceId, org: { $in: orgList } });
       if (!device || (template.org && device.org && String(device.org) !== String(template.org))) {
         return Service.rejectResponse('Device not found', 404);
       }

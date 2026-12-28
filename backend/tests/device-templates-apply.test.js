@@ -13,7 +13,6 @@ jest.mock('../models/deviceTemplates', () => ({
 }));
 
 jest.mock('../models/devices', () => ({
-  findOne: jest.fn(),
   devices: {
     findOne: jest.fn(),
     findOneAndUpdate: jest.fn()
@@ -102,7 +101,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
     jest.clearAllMocks();
     getAccessTokenOrgList.mockResolvedValue([ownOrg]);
     DeviceTemplates.findOne.mockResolvedValue(makeTemplate());
-    Devices.findOne.mockResolvedValue(makeDevice());
+    Devices.devices.findOne.mockResolvedValue(makeDevice());
     DevicesService.devicesIdStaticroutesPOST.mockResolvedValue(
       Service.successResponse(
         {
@@ -127,7 +126,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
       expect(res.code).toBe(403);
       expect(getAccessTokenOrgList).not.toHaveBeenCalled();
       expect(DeviceTemplates.findOne).not.toHaveBeenCalled();
-      expect(Devices.findOne).not.toHaveBeenCalled();
+      expect(Devices.devices.findOne).not.toHaveBeenCalled();
       expect(DevicesService.devicesIdStaticroutesPOST).not.toHaveBeenCalled();
     });
 
@@ -144,7 +143,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
       expect(res.code).toBe(403);
       expect(getAccessTokenOrgList).toHaveBeenCalledWith(user, undefined, true, null, '', true);
       expect(DeviceTemplates.findOne).not.toHaveBeenCalled();
-      expect(Devices.findOne).not.toHaveBeenCalled();
+      expect(Devices.devices.findOne).not.toHaveBeenCalled();
       expect(DevicesService.devicesIdStaticroutesPOST).not.toHaveBeenCalled();
     });
 
@@ -216,14 +215,14 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
         { _id: templateId, org: { $in: [ownOrg] } },
         expect.objectContaining({ org: 1, version: 1, config: 1 })
       );
-      expect(Devices.findOne).not.toHaveBeenCalled();
+      expect(Devices.devices.findOne).not.toHaveBeenCalled();
       expect(DevicesService.devicesIdStaticroutesPOST).not.toHaveBeenCalled();
     });
 
     test(
       'foreign-org device (not returned by org-scoped query) returns 404 with no downstream call',
       async () => {
-        Devices.findOne.mockResolvedValue(null);
+        Devices.devices.findOne.mockResolvedValue(null);
 
         const res = await DeviceTemplatesService.devicetemplatesIdApplyPOST(
           { id: templateId, deviceId },
@@ -232,7 +231,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
         );
 
         expect(res.code).toBe(404);
-        expect(Devices.findOne).toHaveBeenCalledWith({
+        expect(Devices.devices.findOne).toHaveBeenCalledWith({
           _id: deviceId,
           org: { $in: [ownOrg] }
         });
@@ -245,7 +244,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
       async () => {
         getAccessTokenOrgList.mockResolvedValue([ownOrg, otherOrg]);
         DeviceTemplates.findOne.mockResolvedValue(makeTemplate({ org: ownOrg }));
-        Devices.findOne.mockResolvedValue(makeDevice({ org: otherOrg }));
+        Devices.devices.findOne.mockResolvedValue(makeDevice({ org: otherOrg }));
 
         const res = await DeviceTemplatesService.devicetemplatesIdApplyPOST(
           { id: templateId, deviceId },
@@ -276,7 +275,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
 
       expect(res.code).toBe(400);
       expect(DeviceTemplates.findOne).not.toHaveBeenCalled();
-      expect(Devices.findOne).not.toHaveBeenCalled();
+      expect(Devices.devices.findOne).not.toHaveBeenCalled();
       expect(DevicesService.devicesIdStaticroutesPOST).not.toHaveBeenCalled();
     });
   });
@@ -443,7 +442,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
 
         expect(res.code).toBe(400);
         expect(res.error).toBeTruthy();
-        expect(Devices.findOne).not.toHaveBeenCalled();
+        expect(Devices.devices.findOne).not.toHaveBeenCalled();
         expect(DevicesService.devicesIdStaticroutesPOST).not.toHaveBeenCalled();
       }
     );
@@ -474,7 +473,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
         expect(res.error).toBe(
           'Invalid template static route: default route 0.0.0.0/0 is not allowed'
         );
-        expect(Devices.findOne).not.toHaveBeenCalled();
+        expect(Devices.devices.findOne).not.toHaveBeenCalled();
         expect(DevicesService.devicesIdStaticroutesPOST).not.toHaveBeenCalled();
       }
     );
@@ -482,7 +481,7 @@ describe('DeviceTemplatesService.devicetemplatesIdApplyPOST', () => {
 
   describe('device approval state', () => {
     test('unapproved device returns 409 with exact message and ZERO downstream call', async () => {
-      Devices.findOne.mockResolvedValue(makeDevice({ isApproved: false }));
+      Devices.devices.findOne.mockResolvedValue(makeDevice({ isApproved: false }));
 
       const res = await DeviceTemplatesService.devicetemplatesIdApplyPOST(
         { id: templateId, deviceId },

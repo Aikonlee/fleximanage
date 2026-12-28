@@ -3,7 +3,8 @@
 jest.mock('../../models/devices', () => ({
   devices: {
     findOne: jest.fn(),
-    find: jest.fn()
+    find: jest.fn(),
+    countDocuments: jest.fn()
   }
 }));
 jest.mock('../../models/tunnels', () => ({
@@ -327,22 +328,38 @@ describe('link monitor CRUD device propagation', () => {
     );
   });
 
-  test('delete queues remove requests only for devices found in the authorized org', async () => {
-    devices.find.mockResolvedValue([
-      { _id: objectId(), machineId: 'machine-1', hostname: 'edge-1' }
-    ]);
+  test('rejects deleting a monitor referenced by an assigned WAN interface', async () => {
+    devices.countDocuments.mockResolvedValue(1);
+
+    const result = await LinkMonitorsService.linkmonitorsIdDELETE({ id: monitorId, org }, { user });
+
+    expect(result).toEqual({
+      error: 'Link monitor is in use by device interfaces',
+      code: 409,
+      data: {}
+    });
+    expect(devices.countDocuments).toHaveBeenCalledWith({
+      org,
+      interfaces: {
+        $elemMatch: { type: 'WAN', isAssigned: true, linkMonitor: monitorId }
+      }
+    });
+    expect(LinkMonitors.deleteOne).not.toHaveBeenCalled();
+    expect(queueAddJob).not.toHaveBeenCalled();
+  });
+
+  test('deletes an unreferenced monitor without queuing a device job', async () => {
+    devices.countDocuments.mockResolvedValue(0);
     LinkMonitors.deleteOne.mockResolvedValue({ deletedCount: 1 });
 
     const result = await LinkMonitorsService.linkmonitorsIdDELETE({ id: monitorId, org }, { user });
 
     expect(result.code).toBe(204);
-    expect(devices.find.mock.calls[0][0]).toEqual(expect.objectContaining({ org }));
-    expect(queueAddJob).toHaveBeenCalledTimes(1);
-    expect(queueAddJob.mock.calls[0][3].tasks).toEqual([{
-      entity: 'agent',
-      message: 'remove-link-monitor',
-      params: { id: monitorId.toString() }
-    }]);
+    expect(LinkMonitors.deleteOne).toHaveBeenCalledWith({
+      org: { $in: [org] },
+      _id: monitorId
+    });
+    expect(queueAddJob).not.toHaveBeenCalled();
   });
 
   describe('device modification link monitor tasks', () => {
@@ -548,17 +565,5 @@ describe('link monitor CRUD device propagation', () => {
     expect(result.code).toBe(201);
     expect(devices.find).not.toHaveBeenCalled();
     expect(queueAddJob).not.toHaveBeenCalled();
-  });
-
-  test('returns a service error when a device job cannot be queued', async () => {
-    devices.find.mockResolvedValue([
-      { _id: objectId(), machineId: 'machine-1', hostname: 'edge-1' }
-    ]);
-    LinkMonitors.deleteOne.mockResolvedValue({ deletedCount: 1 });
-    queueAddJob.mockRejectedValue(new Error('queue unavailable'));
-
-    const result = await LinkMonitorsService.linkmonitorsIdDELETE({ id: monitorId, org }, { user });
-
-    expect(result).toEqual({ error: 'queue unavailable', code: 500, data: {} });
   });
 });

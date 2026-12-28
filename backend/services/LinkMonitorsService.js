@@ -28,7 +28,7 @@ const selectFields = {
   name: 1, type: 1, servers: 1, urls: 1, timeout: 1, threshold: 1, attempts: 1
 };
 
-const queueMonitorChange = async (id, org, user, monitor, message) => {
+const queueMonitorChange = async (id, org, user, monitor) => {
   const referencingDevices = await devices.find({
     org,
     interfaces: {
@@ -36,22 +36,20 @@ const queueMonitorChange = async (id, org, user, monitor, message) => {
     }
   }, { _id: 1, machineId: 1, hostname: 1 });
   const params = { id: id.toString() };
-  if (message === 'modify-link-monitor') {
-    if (monitor.type === 'icmp') {
-      params.icmp = {
-        servers: monitor.servers || [],
-        timeout: monitor.timeout,
-        attempts: monitor.attempts,
-        threshold: monitor.threshold
-      };
-    } else {
-      params.http = {
-        urls: monitor.urls || [],
-        timeout: monitor.timeout,
-        attempts: monitor.attempts,
-        threshold: monitor.threshold
-      };
-    }
+  if (monitor.type === 'icmp') {
+    params.icmp = {
+      servers: monitor.servers || [],
+      timeout: monitor.timeout,
+      attempts: monitor.attempts,
+      threshold: monitor.threshold
+    };
+  } else {
+    params.http = {
+      urls: monitor.urls || [],
+      timeout: monitor.timeout,
+      attempts: monitor.attempts,
+      threshold: monitor.threshold
+    };
   }
 
   for (const device of referencingDevices) {
@@ -61,7 +59,7 @@ const queueMonitorChange = async (id, org, user, monitor, message) => {
       org,
       {
         title: `Modify link monitor for device ${device.hostname}`,
-        tasks: [{ entity: 'agent', message, params }]
+        tasks: [{ entity: 'agent', message: 'modify-link-monitor', params }]
       },
       {
         method: 'linkmonitors',
@@ -175,8 +173,7 @@ class LinkMonitorsService {
         id,
         orgList[0],
         user,
-        linkMonitor,
-        'modify-link-monitor'
+        linkMonitor
       );
       return Service.successResponse(linkMonitor);
     } catch (e) {
@@ -190,6 +187,16 @@ class LinkMonitorsService {
   static async linkmonitorsIdDELETE ({ id, org }, { user }) {
     try {
       const orgList = await getAccessTokenOrgList(user, org, true);
+      const referencingDevices = await devices.countDocuments({
+        org: orgList[0],
+        interfaces: {
+          $elemMatch: { type: 'WAN', isAssigned: true, linkMonitor: id }
+        }
+      });
+      if (referencingDevices > 0) {
+        return Service.rejectResponse('Link monitor is in use by device interfaces', 409);
+      }
+
       const { deletedCount } = await LinkMonitors.deleteOne({
         org: { $in: orgList }, _id: id
       });
@@ -198,7 +205,6 @@ class LinkMonitorsService {
         return Service.rejectResponse('Not found', 404);
       }
 
-      await queueMonitorChange(id, orgList[0], user, null, 'remove-link-monitor');
       return Service.successResponse(null, 204);
     } catch (e) {
       return Service.rejectResponse(e.message || 'Internal Server Error', e.status || 500);

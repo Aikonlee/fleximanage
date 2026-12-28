@@ -10,7 +10,7 @@ Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRA
 
 - Jobs and Host OS Upgrade UI are source complete. Live Kue verification for Jobs and live verification of the upgrade UI remain pending.
 - Network Healing status is source complete. Packet Trace now has an accurate placeholder.
-- Link Monitors wording reflects current behavior. End-to-end verification of live probes is pending.
+- Link Monitors: WAN interface binding UI and device GET/PUT round-trip are implemented (`0d2114db`, `08f3ab7c`) and the full management→device→probe-stats loop was verified on lab X-1 (agent 6.6.7). The served frontend build is older (`08a2d00b`) and does not yet include the selector; probe statistics are not displayed in the UI.
 - Maintain the [feature status registry](FEATURE-STATUS.md) and complete the menu acceptance matrix.
 
 ## Phase 1 — Parity

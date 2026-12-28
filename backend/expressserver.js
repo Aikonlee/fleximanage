@@ -77,6 +77,7 @@ const applications = require('./periodic/applications')();
 const statusesInDb = require('./periodic/statusesInDb')();
 const componentReleasePoller = require('./periodic/componentReleasePoller')();
 const networkAnalyticsRollup = require('./periodic/networkAnalyticsRollup')();
+const netflowReconcile = require('./periodic/netflowReconcile')();
 
 require('./applicationLogic/initializeApps');
 
@@ -591,6 +592,7 @@ class ExpressServer {
     tunnelSelfHealing.start();
     componentReleasePoller.start();
     networkAnalyticsRollup.start();
+    netflowReconcile.start();
   }
 
   isWorkerCapabilityLifecycleEnabled () {

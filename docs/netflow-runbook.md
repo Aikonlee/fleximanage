@@ -2,10 +2,18 @@
 
 ## Current status
 
-Default OFF. The compiled allowlist in `backend/netflow/acceptedBuilds.js` is
-empty. Enable requests return HTTP 409 `EXPORT_UNAVAILABLE`. The reconcile
-library has no startup wiring, session hooks or scheduler. Management dispatches
-no device tasks. No lab evidence has been collected for this package.
+Default OFF. Management wiring is present, but the scheduler starts only when
+`NETFLOW_ENABLED=true`. Its tick interval is `NETFLOW_RECONCILE_PERIOD`
+(default 60000 ms) and its lease is 110000 ms. It fetches an advertisement
+per tick with `get-device-info`; disconnect implicitly invalidates that
+advertisement. The compiled allowlist in `backend/netflow/acceptedBuilds.js` is
+empty, so enable requests return HTTP 409 `EXPORT_UNAVAILABLE`. No lab evidence
+has been collected for this package.
+
+The scheduler intentionally does not create a Kue `netflow.reconcile` job.
+Reconcile intent is durable in `netflowSettings`; a task-free device-queue job
+breaks sync bookkeeping, while a task-bearing job would send
+`netflow.configure` twice.
 
 ## Open lab checklist and promotion
 

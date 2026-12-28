@@ -294,6 +294,7 @@ const configEnv = {
     // payloads). Strictly OFF by default until subsequent phases complete acceptance gates.
     brokerPreDispatchFenceEnabled: process.env.BROKER_PRE_DISPATCH_FENCE_ENABLED === 'true',
     netflowEnabled: process.env.NETFLOW_ENABLED === 'true',
+    netflowReconcilePeriod: parseInt(process.env.NETFLOW_RECONCILE_PERIOD || '60000', 10),
     networkAnalyticsEnabled: process.env.NETWORK_ANALYTICS_ENABLED === 'true',
     linuxAppDiversionEnabled: process.env.LINUX_APP_DIVERSION_ENABLED === 'true',
     vrfEnabled: process.env.VRF_ENABLED === 'true',

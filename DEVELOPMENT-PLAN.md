@@ -94,6 +94,8 @@ Add NetFlow, network analytics, VRF segmentation, Linux application diversion an
 
 ## Per-package workflow
 
+- P2-DEPLOY-1 (2026-12-29): runtime-scoped staging deploy of the `deda27d4` backend closure (14 missing + 8 changed runtime files: vrf/appDiversion reconcile wiring, periodic schedulers, generation models, netflowSettings snapshots, membership permission sections, analytics indexes, monitorntop handler, migrations as files, expressserver/configs wiring). Snapshot `/var/lib/fleximanage/deploy-runtime-deda27d4-20261229T025652Z` with rollback.sh; all deployed hashes equal HEAD blobs; restart `MainPID 1758803`, `/api/version` 200, protected API 401, all gates false, journal clean, baseline 4/4 devices + 6/6 tunnels up. Open: dependency-manifest install (axios ^1.23.0 / node-forge ^1.5.0), permission migration execution, full tracked-tree parity.
+
 An external agent works in a detached worktree. Hermes reviews the changes. Run targeted tests, lint and build before `fleximanage-dev` commits locally. Publish only to an authorized existing ref. No production deployment.
 
 ## Acceptance gate

@@ -5,6 +5,7 @@ This file is the single source of menu and feature status. Update it with each a
 ## Baseline and acceptance
 
 - flexiManage remote `origin/dev` includes `d36e38bf` (NTOP-NG application handler) and `d954d3aa` (VLAN sub-interface UI). Earlier accepted packages include `9e51f52f` (Getting Started checklist), `1c4dd592` (Jobs), `32c2b2b9` (Host OS Upgrade UI) and `08f9329f` (Network Healing status).
+- 2026-12-29 runtime closure deployed to `/opt/fleximanage-stage` from `deda27d4` (CI run 128 success): all accepted backend runtime files for VRF/app-diversion reconcile wiring, NetFlow settings snapshots, permission schema sections, analytics source indexes and the App Store ntopng handler are live with every feature gate OFF (snapshot `/var/lib/fleximanage/deploy-runtime-deda27d4-20261229T025652Z`). Live dependency versions (axios 1.21.1, node-forge 1.4.5) and the permission backfill migrations are intentionally not yet applied.
 - Canonical flexiEdge main `e979c5c` / final13. Core final13 fleet acceptance is recorded for that baseline. It does not establish end-to-end acceptance for each menu.
 
 | State | Meaning |

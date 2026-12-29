@@ -38,16 +38,20 @@ const defaults = {
   errorCode: null
 };
 
+let fetchAdvertisement, allowlist;
 let server, user, enabled, row, model, devices, organizations, find;
 beforeEach(async () => {
   user = { _id: id(), defaultAccount: { _id: account }, defaultOrg: { _id: org, group: 'old' } };
   enabled = true;
+  fetchAdvertisement = jest.fn().mockResolvedValue(null);
+  allowlist = [];
   row = null;
   find = jest.spyOn(Membership, 'find')
     .mockResolvedValue([new Membership({ perms: { netflow: 5 } })]);
   organizations = { findById: jest.fn().mockResolvedValue({ account, group: 'real' }) };
   devices = {
-    findOne: jest.fn(async q => q.org === org && q._id === device ? { _id: device } : null)
+    findOne: jest.fn(async q =>
+      q.org === org && q._id === device ? { _id: device, machineId: 'edge' } : null)
   };
   model = {
     findOne: jest.fn(async () => row),
@@ -71,7 +75,9 @@ beforeEach(async () => {
     next();
   });
   app.use(router({
-    service: new Service({ model, devices }), organizations, isEnabled: () => enabled
+    service: new Service({ model, devices, fetchAdvertisement, allowlist }),
+    organizations,
+    isEnabled: () => enabled
   }));
   await new Promise(resolve => { server = app.listen(0, '127.0.0.1', resolve); });
 });
@@ -179,6 +185,69 @@ test('enablement is unavailable', async () => {
     status: 409, body: { code: 'EXPORT_UNAVAILABLE', field: null }
   });
   expect(model.create).not.toHaveBeenCalled();
+});
+
+describe('export capability', () => {
+  const builds = { agentBuild: 'agent-1', vppBuild: 'vpp-1' };
+  const ad = { ...builds, contract: 1, versions: [10] };
+  const body = { ...draft, enabled: true, version: 10 };
+
+  beforeEach(() => {
+    allowlist.push({ ...builds, version: 10 });
+    fetchAdvertisement.mockResolvedValue(ad);
+  });
+
+  async function unavailable (revision = 0) {
+    expect(await request('PUT', { ...body, revision })).toEqual({
+      status: 409, body: { code: 'EXPORT_UNAVAILABLE', field: null }
+    });
+    expect(model.create).not.toHaveBeenCalled();
+    expect(model.findOneAndUpdate).not.toHaveBeenCalled();
+  }
+
+  test('creates enabled settings for an accepted build', async () => {
+    expect((await request('PUT', body)).status).toBe(200);
+    expect(row).toMatchObject({ ...body, revision: 1, state: 'pending' });
+    expect(fetchAdvertisement).toHaveBeenCalledWith('edge');
+    expect(devices.findOne).toHaveBeenCalledWith({ _id: device, org }, { _id: 1, machineId: 1 });
+  });
+
+  test('enables an existing draft with a session advertisement', async () => {
+    await request('PUT', draft);
+    fetchAdvertisement.mockResolvedValue({ netflow: ad });
+    expect(await request('PUT', { ...body, revision: 1 })).toMatchObject({
+      status: 200, body: { enabled: true, revision: 2 }
+    });
+    expect(row).toMatchObject({ enabled: true, revision: 2, state: 'pending' });
+  });
+
+  test.each([null, { ...ad, contract: 2 }, { ...ad, versions: [9] }])(
+    'rejects unavailable or incompatible advertisement %j', async value => {
+      fetchAdvertisement.mockResolvedValue(value);
+      await unavailable();
+    });
+
+  test('rejects an unlisted tuple', async () => {
+    allowlist.length = 0;
+    await unavailable(1);
+  });
+
+  test('rejects sender failures', async () => {
+    fetchAdvertisement.mockRejectedValue(new Error());
+    await unavailable();
+  });
+
+  test('requires a machine ID before contacting the sender', async () => {
+    devices.findOne.mockResolvedValue({ _id: device });
+    await unavailable();
+    expect(fetchAdvertisement).not.toHaveBeenCalled();
+  });
+
+  test('disabled drafts skip the sender', async () => {
+    fetchAdvertisement.mockRejectedValue(new Error());
+    expect((await request('PUT', draft)).status).toBe(200);
+    expect(fetchAdvertisement).not.toHaveBeenCalled();
+  });
 });
 
 test('disabled draft creates once and updates atomically, retaining observation', async () => {

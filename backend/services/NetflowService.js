@@ -1,5 +1,8 @@
 const Service = require('./Service');
 const Settings = require('../models/netflowSettings');
+const {
+  ACCEPTED_BUILDS, parseAdvertisement, isAcceptedBuild
+} = require('../netflow/acceptedBuilds');
 
 const defaults = {
   enabled: false,
@@ -72,10 +75,12 @@ function parseCursor (text) {
 class NetflowService {
   constructor ({
     model = Settings, devices = require('../models/devices').devices, flowsModel,
-    now = () => new Date()
+    now = () => new Date(), fetchAdvertisement = null, allowlist = ACCEPTED_BUILDS
   } = {}) {
     this.flowsModel = flowsModel;
     this.now = now;
+    this.fetchAdvertisement = fetchAdvertisement;
+    this.allowlist = allowlist;
     this.flowsGET = this.flowsGET.bind(this);
     this.model = model;
     this.devices = devices;
@@ -87,10 +92,11 @@ class NetflowService {
     const org = request.user.defaultOrg._id;
     const device = request.params.deviceId;
     try {
-      if (!await this.devices.findOne({ _id: device, org }, { _id: 1 })) {
+      const found = await this.devices.findOne({ _id: device, org }, { _id: 1, machineId: 1 });
+      if (!found) {
         return reject(404, 'NOT_FOUND');
       }
-      return await operation({ org, device });
+      return await operation({ org, device }, found);
     } catch (err) {
       return reject(503, 'SERVICE_UNAVAILABLE');
     }
@@ -152,13 +158,34 @@ class NetflowService {
     return this.scoped(request, async scope => representation(await this.model.findOne(scope)));
   }
 
+  async canEnable (machineId, version) {
+    if (typeof machineId !== 'string' || !machineId.trim()) return false;
+    try {
+      let ad;
+      if (this.fetchAdvertisement !== null) {
+        ad = await this.fetchAdvertisement(machineId);
+      } else {
+        const connections = require('../websocket/Connections')();
+        const sender = require('../netflow/wiring').createNetflowDeviceSender({ connections });
+        ad = await sender.fetchAdvertisement(machineId);
+      }
+      const parsed = parseAdvertisement(ad?.netflow !== undefined ? ad : { netflow: ad });
+      return parsed && parsed.versions.includes(version) && isAcceptedBuild({
+        agentBuild: parsed.agentBuild, vppBuild: parsed.vppBuild, version
+      }, this.allowlist);
+    } catch (err) {
+      return false;
+    }
+  }
+
   async settingsPUT (_, request) {
-    return this.scoped(request, async scope => {
+    return this.scoped(request, async (scope, device) => {
       const invalid = validate(request.body);
       if (invalid) return invalid;
       const { revision, ...settings } = request.body;
-      // Only disabled drafts can be staged until binding and capability checks exist.
-      if (settings.enabled) return reject(409, 'EXPORT_UNAVAILABLE');
+      if (settings.enabled && !await this.canEnable(device.machineId, settings.version)) {
+        return reject(409, 'EXPORT_UNAVAILABLE');
+      }
       const conflict = () => reject(409, 'REVISION_CONFLICT');
       if (revision === 0) {
         try {

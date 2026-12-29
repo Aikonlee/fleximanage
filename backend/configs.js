@@ -55,6 +55,10 @@ const configEnv = {
     userRefreshTokenExpiration: 604800,
     // The time to wait for job response before declaring the job as timeout
     jobTimeout: 180000,
+    jobTaskTimeouts: {
+      'add-app-install': 600000,
+      'remove-app-install': 600000
+    },
     // The time to wait for deviceSendMessage response before declaring the req as timeout
     directMessageTimeout: 15000,
     // Period to send get-device-stats message to all connected devices, in msec
@@ -588,6 +592,24 @@ class Configs {
     if (this.config_values.environment !== 'testing') {
       assertTokenSecrets(this.config_values);
     }
+  }
+
+  // Nested requests inherit the agent entity from their aggregate.
+  jobTaskTimeout (task) {
+    if (task?.entity !== 'agent') return undefined;
+    const overrides = this.get('jobTaskTimeouts');
+    const resolve = request => {
+      if (request?.entity && request.entity !== 'agent') return 0;
+      const timeout = overrides[request?.message];
+      let maximum = Number.isFinite(timeout) ? timeout : 0;
+      if (request?.message === 'aggregated' && Array.isArray(request.params?.requests)) {
+        for (const nested of request.params.requests) {
+          maximum = Math.max(maximum, resolve(nested));
+        }
+      }
+      return maximum;
+    };
+    return resolve(task) || undefined;
   }
 
   getEnv () {

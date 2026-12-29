@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const configs = require('../configs')();
 const connections = require('../websocket/Connections')();
 const logger = require('../logging/logging')({ module: module.filename, type: 'job' });
 
@@ -37,9 +38,10 @@ const sendMsg = (org, machineID, msg, job, curTask, tasksLength, options = null)
     typeof options === 'object' &&
     typeof options.beforeSocketSend === 'function'
   );
+  const timeout = configs.jobTaskTimeout?.(msg);
   const sendPromise = hasSendOptions
-    ? connections.deviceSendMessage(org, machineID, msg, undefined, job.id, undefined, options)
-    : connections.deviceSendMessage(org, machineID, msg, undefined, job.id);
+    ? connections.deviceSendMessage(org, machineID, msg, timeout, job.id, undefined, options)
+    : connections.deviceSendMessage(org, machineID, msg, timeout, job.id);
   sendPromise
     .then((rmsg) => {
       if (rmsg !== null && rmsg.ok === 1) {

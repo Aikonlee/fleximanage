@@ -290,9 +290,13 @@ class DeviceQueues {
         jobUpdated: false
       };
 
+      let timeout = configs.get('jobTimeout', 'number');
+      for (const task of message?.tasks || []) {
+        timeout = Math.max(timeout, configs.jobTaskTimeout?.(task) || 0);
+      }
       const job = this.queue
         .create(deviceId, { message, response, metadata })
-        .ttl(configs.get('jobTimeout', 'number') + 60000);
+        .ttl(timeout + 60000);
 
       if (priority) job.priority(priority);
       if (attempts) job.attempts(attempts);

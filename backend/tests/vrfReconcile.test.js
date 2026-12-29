@@ -25,7 +25,7 @@ const sent = buildReplacePayload({ rows, generation: 7 });
 const actual = payload => ({
   ...payload,
   vrfs: payload.vrfs.map(v => ({
-    ...v, members: [...v.members].reverse(), linuxTableId: v.vrfId, vppTableId: v.vrfId
+    ...v, members: [...v.members].reverse(), linuxTableId: null, vppTableId: v.vrfId
   })).reverse()
 });
 
@@ -74,12 +74,23 @@ test('empty replacement requires a positive generation', () => {
     .toEqual({ contract: 1, generation: 8, vrfs: [] });
 });
 
-test('read-back ignores order but detects stale artifacts and missing tables', () => {
+test('read-back ignores order but detects stale artifacts and missing table fields', () => {
   const read = actual(sent);
   expect(readBackMatches(sent, read)).toBe(true);
   expect(readBackMatches(sent, { ...read, vrfs: [...read.vrfs, read.vrfs[0]] })).toBe(false);
   expect(readBackMatches(sent, { ...read, generation: 6 })).toBe(false);
   delete read.vrfs[0].linuxTableId;
+  expect(readBackMatches(sent, read)).toBe(false);
+});
+
+test('read-back requires a null Linux table and the matching VPP table', () => {
+  const read = actual(sent);
+  const domain = read.vrfs[0];
+  domain.linuxTableId = domain.vrfId;
+  expect(readBackMatches(sent, read)).toBe(false);
+  domain.linuxTableId = null;
+  expect(readBackMatches(sent, read)).toBe(true);
+  domain.vppTableId = domain.vrfId + 1;
   expect(readBackMatches(sent, read)).toBe(false);
 });
 

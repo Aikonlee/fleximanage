@@ -70,7 +70,7 @@ function canonical (domains, read) {
   for (const domain of domains) {
     if (!positive(domain?.vrfId)) return null;
     const { linuxTableId, vppTableId, ...copy } = domain;
-    if (read && (linuxTableId !== domain.vrfId || vppTableId !== domain.vrfId)) return null;
+    if (read && (linuxTableId !== null || vppTableId !== domain.vrfId)) return null;
     for (const key of ['members', 'routes', 'exports', 'tunnels', 'policies']) {
       if (!Array.isArray(copy[key])) return null;
       // Wire entries are flat objects. Normalize field order before sorting.

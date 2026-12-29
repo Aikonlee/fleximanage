@@ -16,7 +16,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const configs = require('../configs')();
-const Joi = require('joi');
+const { validateDeviceInfoMessage } = require('./deviceInfoSchema');
 const Devices = require('./Devices');
 const modifyDeviceDispatcher = require('../deviceLogic/modifyDevice');
 const DeviceEvents = require('../deviceLogic/events');
@@ -28,7 +28,7 @@ const Accounts = require('../models/accounts');
 const tunnelsModel = require('../models/tunnels');
 const logger = require('../logging/logging')({ module: module.filename, type: 'websocket' });
 const notificationsMgr = require('../notifications/notifications')();
-const { verifyAgentVersion, isSemVer, isVppVersion, getMajorVersion } = require('../versioning');
+const { verifyAgentVersion, getMajorVersion } = require('../versioning');
 const { getRenewBeforeExpireTime, queueCreateIKEv2Jobs } = require('../deviceLogic/IKEv2');
 const { TypedError, ErrorTypes } = require('../utils/errors');
 const { reconfigErrorsLimiter } = require('../limiters/reconfigErrors');
@@ -1142,60 +1142,6 @@ class Connections {
    * @return {void}
    */
   async sendDeviceInfoMsg (machineId, deviceId, org, isNewConnection = false) {
-    const validateDevInfoMessage = msg => {
-      const devInfoSchema = Joi.object().keys({
-        device: Joi
-          .string()
-          .pattern(/^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/)
-          .required(),
-        components: Joi.object({
-          agent: Joi.object()
-            .keys({ version: Joi.string().required() })
-            .required(),
-          router: Joi.object()
-            .keys({ version: Joi.string().required() })
-            .required(),
-          vpp: Joi.object()
-            .keys({ version: Joi.string().required() })
-            .required(),
-          frr: Joi.object()
-            .keys({ version: Joi.string().required() })
-            .required(),
-          edgeui: Joi.object()
-            .keys({ version: Joi.string().required() })
-            .optional()
-        }),
-        stats: Joi.object().optional(),
-        network: Joi.object().optional(),
-        tunnels: Joi.array().optional(),
-        jobs: Joi.array().optional(),
-        reconfig: Joi.string().allow('').optional(),
-        ikev2: Joi.object({
-          certificateExpiration: Joi.string().allow('').optional(),
-          error: Joi.string().allow('').optional()
-        }).allow({}).optional(),
-        cpuInfo: Joi.object().optional(),
-        distro: Joi.object().optional()
-      }).custom((obj, helpers) => {
-        for (const [component, info] of Object.entries(
-          obj.components
-        )) {
-          const ver = info.version;
-          if (!(isSemVer(ver) || isVppVersion(ver))) {
-            return helpers.message(`invalid ${component} version ${ver}`);
-          }
-        }
-        return obj;
-      });
-
-      const result = devInfoSchema.validate(msg);
-      if (result.error) {
-        return { valid: false, err: result.error.details[0].message };
-      }
-
-      return { valid: true, err: '' };
-    };
-
     try {
       const emptyTunnels = await this.getTunnelsWithEmptyKeys(deviceId);
       const message = { entity: 'agent', message: 'get-device-info', params: { tunnels: [] } };
@@ -1224,7 +1170,7 @@ class Connections {
         message,
         undefined,
         '',
-        validateDevInfoMessage
+        validateDeviceInfoMessage
       );
 
       logger.debug('Device info message sent', { params: { deviceId: deviceId } });

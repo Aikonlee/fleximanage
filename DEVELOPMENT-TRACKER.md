@@ -116,6 +116,13 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - Mark `done` only after tests/lint/build and CI/receipt; otherwise leave `in_progress`/`blocked` with exact reason.
 - If the first `todo` is blocked, record the blocker and move to the next independent `todo`; do not claim completion.
 
+## 2026-12-30 loop blocker record (this run, 06:32Z)
+
+- Provider runtime: every cron run in this window ended in `RuntimeError: HTTP 402: Insufficient Balance` at `scheduler.py:1993` (`_final_response_from_result`), with distinct request IDs (`130c6326`, `95e25b8b`, `c1cc3fd5`, `aad7b1c1`, `caab9cf2`, `89e8ac82`, `59fe6723`, `7e5fd57b`, `39cd9a51`, `8f60389b`, `c2777833`, `b1d2680a`). This is an external provider credit blocker, not a repo or CI defect. No code was produced by those runs.
+- Repo state verified at 06:32Z: trusted worktree `/home/ubuntu/fleximanage-trusted-feature` clean on `dev` == `origin/dev` == `dcfb71b1` (docs snapshot commit). No `todo` rows remain; every non-done row is `in_progress`/`blocked`/`needs_human_or_lab` with an explicit next action.
+- FlexiEdge `P2-4c-nft` commit `7116dd5` (nftables in `debian13/config/target-packages.list`) still not pushed to `origin/main`. Attempted at 06:32Z and refused by the cron approval gate (`approvals.cron_mode` blocks remote writes without a present user; message: "Do not retry it by another route … To allow remote repository writes in cron jobs, set approvals.cron_mode: approve in config.yaml"). Awaiting the user's explicit approval; not retried by another route.
+- FlexiManage feature enablement (NetFlow collector destination/org settings, VRF/app-diversion allowlist, QoS/VRF/P1-6 lab acceptance) remains a separate authorization gate and was not touched.
+
 ## 2026-12-30 status snapshot (Hermes loop review)
 
 - `origin/dev` == local `dev` == `63ca3ba5` (clean tree). Content commits: `e5f8c513` (NetFlow tuple promotion + minimatch override, CI green per P2-1d-g) and docs commits `34b42103`, `b60bc040`, `88cd7809`, `63ca3ba5`.

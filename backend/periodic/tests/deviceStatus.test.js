@@ -215,6 +215,41 @@ describe('validateDevStatsMessage', () => {
   });
 });
 
+describe('setDeviceStatus WAN monitoring', () => {
+  const machineId = 'wan-monitor';
+  const org = '64b000000000000000000001';
+  const report = { state: 'running', period: 30, stats: {} };
+  const monitoring = {
+    'pci:0000:02:00.00': {
+      connected: true,
+      drop_rate: 0,
+      rtt: 208.1,
+      ifname: 'GigabitEthernet2/0/0'
+    }
+  };
+
+  beforeEach(async () => {
+    deviceStatus.status[machineId] = { state: 'running' };
+    await deviceStatus.setDeviceStatus(machineId, { org }, { ...report, wan_monitoring: monitoring });
+  });
+
+  afterEach(() => deviceStatus.removeDeviceStatus(machineId));
+
+  it('stores a copy of the probe statistics keyed by interface devId', () => {
+    const stored = deviceStatus.getDeviceStatus(machineId).wan_monitoring;
+    expect(stored).toEqual(monitoring);
+    expect(stored).not.toBe(monitoring);
+  });
+
+  it.each([['absent', {}], ['empty', { wan_monitoring: {} }]])(
+    'clears previous probe statistics when wan_monitoring is %s',
+    async (_, update) => {
+      await deviceStatus.setDeviceStatus(machineId, { org }, { ...report, ...update });
+      expect(deviceStatus.getDeviceStatus(machineId).wan_monitoring).toEqual({});
+    }
+  );
+});
+
 describe('HA tunnel status deltas', () => {
   const org = '64b000000000000000000001';
   const tunnelNum = 42;

@@ -1180,6 +1180,9 @@ class DeviceStatus {
       this.setDeviceBgpStatus(machineId, rawStats.bgp);
     }
 
+    // Replace WAN probe statistics on each report to clear unbound monitors.
+    this.status[machineId].wan_monitoring = { ...rawStats.wan_monitoring };
+
     // Set tunnel status in memory for now
     const tunnelStatus = rawStats.tunnel_stats;
     if (rawStats.hasOwnProperty('tunnel_stats') && Object.entries(tunnelStatus).length !== 0) {

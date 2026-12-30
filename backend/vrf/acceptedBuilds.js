@@ -1,6 +1,10 @@
 'use strict';
 
-const ACCEPTED_BUILDS = Object.freeze([]);
+// Verified on lab X-1 (final18 image, 2026-12-30): VPP-only VRF apply, read-back,
+// rollback and reboot replay evidence is recorded in DEVELOPMENT-TRACKER.md.
+const ACCEPTED_BUILDS = Object.freeze([
+  Object.freeze({ agentBuild: '6.6.7', linuxBuild: '13-trixie', vppBuild: '26.02-rc0' })
+]);
 const keys = ['agentBuild', 'linuxBuild', 'vppBuild'];
 const exact = (value, fields) => value !== null && typeof value === 'object' &&
   !Array.isArray(value) && Reflect.ownKeys(value).length === fields.length &&

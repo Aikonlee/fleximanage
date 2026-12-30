@@ -142,7 +142,9 @@ test('isolates rows, binds each sender to its machine and logs only counts', asy
   expect(first.generationModel).toBe(model);
   expect(first.taskTimeoutMs).toBe(10000);
   expect(first.allowlist).toBe(require('../vrf/acceptedBuilds').ACCEPTED_BUILDS);
-  expect(first.allowlist).toEqual([]);
+  expect(first.allowlist).toEqual([
+    { agentBuild: '6.6.7', linuxBuild: '13-trixie', vppBuild: '26.02-rc0' }
+  ]);
   expect(first.isEnabled()).toBe(true);
   get.mockReturnValue('true');
   expect(first.isEnabled()).toBe(false);

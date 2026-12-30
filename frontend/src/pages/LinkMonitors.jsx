@@ -9,8 +9,51 @@ import '../styles/unified-table.css';
 
 const EMPTY_FORM = { name: '', type: 'icmp', servers: '', urls: '', timeout: 2000, threshold: 60, attempts: 3 };
 
+const ProbeTable = ({ monitors, devices }) => {
+  const byId = new Map(monitors.map((monitor) => [monitor._id, monitor]));
+  const rows = [];
+  let hasBindings = false;
+  for (const device of devices) {
+    for (const iface of device.interfaces || []) {
+      const monitor = byId.get(iface.linkMonitor);
+      if (!monitor) continue;
+      hasBindings = true;
+      const stats = device.deviceStatus?.wan_monitoring?.[iface.devId];
+      if (!device.isConnected || !stats) continue;
+      const label = iface.name || iface.devId;
+      rows.push(
+        <tr key={`${device._id}-${iface._id}`}>
+          <td>{monitor.name}</td>
+          <td>{device.name}</td>
+          <td>{label}{stats.ifname && stats.ifname !== label && ` (${stats.ifname})`}</td>
+          <td>{stats.connected == null ? '—' : stats.connected ? 'Yes' : 'No'}</td>
+          <td>{Number.isFinite(stats.rtt) ? stats.rtt : '—'}</td>
+          <td>{Number.isFinite(stats.drop_rate) ? stats.drop_rate : '—'}</td>
+        </tr>
+      );
+    }
+  }
+
+  if (!rows.length) {
+    return <p className="text-muted">{hasBindings ? 'No probe statistics reported yet.' : 'No interfaces are bound to a link monitor.'}</p>;
+  }
+  return (
+    <div className="table-responsive">
+      <table className="table table-sm" aria-label="Probe statistics">
+        <thead>
+          <tr><th>Monitor</th><th>Device</th><th>Interface</th><th>Connected</th><th>RTT (ms)</th><th>Drop Rate (%)</th></tr>
+        </thead>
+        <tbody>{rows}</tbody>
+      </table>
+    </div>
+  );
+};
+
 const LinkMonitors = () => {
   const [monitors, setMonitors] = useState([]);
+  const [devices, setDevices] = useState([]);
+  const [deviceError, setDeviceError] = useState(false);
+  const [refreshing, setRefreshing] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [showModal, setShowModal] = useState(false);
@@ -30,7 +73,21 @@ const LinkMonitors = () => {
     }
   }, []);
 
-  useEffect(() => { fetchMonitors(); }, [fetchMonitors]);
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    const monitorsRequest = fetchMonitors();
+    try {
+      const { data } = await api.get('/devices?response=detailed');
+      setDevices(Array.isArray(data) ? data : data.devices || data.items || []);
+      setDeviceError(false);
+    } catch {
+      setDeviceError(true);
+    }
+    await monitorsRequest;
+    setRefreshing(false);
+  }, [fetchMonitors]);
+
+  useEffect(() => { refresh(); }, [refresh]);
 
   const openCreate = () => {
     setEditingId(null);
@@ -110,8 +167,8 @@ const LinkMonitors = () => {
       />
       <p className="text-muted small mb-2">
         Link monitors are pushed to flexiEdge devices (agent 6.4 and newer) and bound to individual WAN
-        interfaces from the device’s interface settings. Devices report probe results, but this page does
-        not yet display per-interface probe statistics.
+        interfaces from the device’s interface settings. Probe statistics below come from the device status
+        cache and appear for connected devices that have reported them.
       </p>
       {error && <Alert variant="danger" onClose={() => setError(null)} dismissible>{error}</Alert>}
       {loading ? (
@@ -124,6 +181,20 @@ const LinkMonitors = () => {
           emptyMessage="No link monitors configured yet."
         />
       )}
+
+      <section className="mt-4">
+        <div className="d-flex align-items-center justify-content-between mb-2">
+          <h2 className="h5 mb-0">Probe statistics</h2>
+          <Button variant="outline-primary" size="sm" onClick={refresh} disabled={refreshing}>Refresh</Button>
+        </div>
+        {refreshing ? (
+          <p className="text-muted">Loading...</p>
+        ) : deviceError ? (
+          <p className="text-muted small">Unable to load device probe statistics</p>
+        ) : (
+          <ProbeTable monitors={monitors} devices={devices} />
+        )}
+      </section>
 
       <Modal show={showModal} onHide={() => setShowModal(false)} centered>
         <Modal.Header closeButton><Modal.Title>{editingId ? 'Edit Link Monitor' : 'New Link Monitor'}</Modal.Title></Modal.Header>

@@ -185,3 +185,12 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - CI green on `51aa7211` (Validation run `52753087625`), which contains the appDiversion tuple promotion `7f053427` and final19 tracker/status updates `6ac0c2ec`; VRF re-verified on final19 X-1 at 12:47-12:48Z (see `P2-5c-final19`).
 
 - Final loop state: P2-4c, P2-5c, P2-4c-lab, P2-5c-lab, P2-1d-lab all closed. Remaining non-done rows are enablement/authorization gates (NetFlow/VRF/appDiversion flags; P1-5, P1-6; P2-1d) or external blockers (P1-6-NAT lab topology, P1-6-QoS VPP 26.02-rc0 HQoS).
+
+## 2026-12-30 13:25Z run note (no executable todo; blockers re-confirmed read-only)
+
+- CI verified green on `dev` HEAD `aef312a3` (check-runs backend/frontend/policy all success). Staging `/api/version` 200 (`6.6.0`, device `6.6.7`), no feature-flag env set in the process; management DB read-only: 4/4 devices connected/running, 6/6 tunnels `up` with both conf flags, 0 pending.
+- No row has status `todo`. Re-confirmed the remaining external blockers read-only:
+  - `P1-6-QoS`: jump build VPP source `/home/boler/projects/flexiEdge-debian13/.work/repos/flexiRouterVPP` (HEAD `ab40f96`, VPP 26.02-rc0 vendor tree) has `hqos` only under `extras/deprecated/dpdk-hqos/` — no `hqos-threads` CPU thread type anywhere in `src/`, so `vpp_setup_hqos` (`corelist-hqos-threads`) cannot be satisfied by rebuilding the current source. Real build/capability blocker; not a management bug.
+  - `P1-5` QBR/DIA failover and `P1-6-NAT`: lab fleet has one usable WAN per device and one shared public IP/flat LAN — needs a lab topology change (second WAN/NAT path), not code.
+- Enablement gates remain deliberately untouched: `netflowEnabled`, `networkAnalyticsEnabled`, `vrfEnabled`, `linuxAppDiversionEnabled` stay OFF; enabling any of them (collector destination/org settings for NetFlow, org policies for VRF/app-diversion) requires the user's separate enablement decision.
+- Docs-only update this run: `FEATURE-STATUS.md` VRF and Linux app diversion rows now record the promoted accepted-build tuples (`d8743cda`, `7f053427`), final19 X-1 verification and that their gates remain OFF.

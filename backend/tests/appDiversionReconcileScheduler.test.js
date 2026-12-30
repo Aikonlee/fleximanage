@@ -169,7 +169,9 @@ test('rows use injected models, gate, accepted builds and counts-only logs', asy
   expect(options.tunnelModel).toBe(require('../models/tunnels'));
   expect(options.deviceModel).toBe(devices);
   expect(options.allowlist).toBe(require('../appDiversion/acceptedBuilds').ACCEPTED_BUILDS);
-  expect(options.allowlist).toEqual([]);
+  expect(options.allowlist).toEqual([{
+    agentBuild: '6.6.7', linuxBuild: '13-trixie', vppBuild: '26.02-rc0', identityKind: 'app'
+  }]);
   expect(options.taskTimeoutMs).toBe(10000);
   expect(options.isEnabled()).toBe(true);
   get.mockReturnValue(false);

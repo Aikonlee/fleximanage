@@ -1,6 +1,13 @@
 'use strict';
 
-const ACCEPTED_BUILDS = Object.freeze([]);
+// Verified on lab X-1 (final19 image, 2026-12-30): steering apply, traffic
+// diversion, VPP main-FIB isolation after rollback and replay evidence is
+// recorded in DEVELOPMENT-TRACKER.md.
+const ACCEPTED_BUILDS = Object.freeze([
+  Object.freeze({
+    agentBuild: '6.6.7', linuxBuild: '13-trixie', vppBuild: '26.02-rc0', identityKind: 'app'
+  })
+]);
 const builds = ['agentBuild', 'linuxBuild', 'vppBuild'];
 const keys = [...builds, 'identityKind'];
 const exact = (value, fields) => value !== null && typeof value === 'object' &&

@@ -297,3 +297,11 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - No lab mutation this run: read-only checks only (git/CI state, jump-host and device reachability, flexiagent/VPP source inspection). `fleximanage-staging` was not restarted and no feature gate was enabled (`netflowEnabled`, `networkAnalyticsEnabled`, `vrfEnabled`, `linuxAppDiversionEnabled` all OFF).
 - Overall acceptance: `PARTIAL / NOT PASS`. Core data-plane baseline intact at the last recorded check (4/4 devices connected/running, 6/6 tunnels up, both conf flags), but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop.
 - Next executable package once prerequisites exist: QBR second-WAN lab (lab infra change) or P1-6-QOS flexiagent classify-API rewrite plus VPP hqos build. Both are larger than one unattended package and were not started, to avoid a partial unverified image or config change.
+
+## 2026-12-30 22:30Z run note (re-verify: no executable package, blockers unchanged)
+
+- Trusted worktree clean on `dev` at `ecbb7a30138cb6e0556350ceb79ad3aceefd1904` == `origin/dev`; no new branches. `fleximanage-staging` active, `/api/version` 200 (`6.6.0` / device `6.6.7`), journal clean.
+- Read-only management DB re-check: 4/4 devices connected/running; every device has exactly one assigned WAN (`enp2s0`; `enp1s0`/`enp4s0` unassigned LAN with no link); 6/6 tunnels `up`. QBR/DIA and NAT traversal remain topology-blocked for the same reason as the 21:55 note (one uplink per device, shared public IP `158.101.149.157` on one flat `192.168.100.0/24`).
+- `P1-6-QoS` remains blocked at the flexiEdge/VPP source: installed VPP 26.02-rc0 has no `hqos-threads` thread type and no `classifier_acls_*` API, while the flexiagent QoS path calls `classifier_acls_set_acls` etc. The `appIdentification.clients` unbind leak was already fixed and deployed in `24233fd8` (2026-12-28) and is not re-opened here.
+- No code, deploy, flag or lab mutation this run; feature gates stay OFF. Overall acceptance remains `PARTIAL / NOT PASS`.
+- Next executable package (still blocked on external prerequisites): a second WAN/uplink on one lab device for QBR/DIA, a second NAT path or an approved public-endpoint forcing session for NAT traversal, or a flexiEdge VPP build with `hqos-threads` plus an agent rewrite to the 26.02 classify API for QoS.

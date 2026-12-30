@@ -115,3 +115,13 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - Commit with `fleximanage-dev`; push to existing `dev` only; no branches, no production deploy, no production data changes.
 - Mark `done` only after tests/lint/build and CI/receipt; otherwise leave `in_progress`/`blocked` with exact reason.
 - If the first `todo` is blocked, record the blocker and move to the next independent `todo`; do not claim completion.
+
+## 2026-12-30 status snapshot (Hermes loop review)
+
+- `origin/dev` == local `dev` == `63ca3ba5` (clean tree). Content commits: `e5f8c513` (NetFlow tuple promotion + minimatch override, CI green per P2-1d-g) and docs commits `34b42103`, `b60bc040`, `88cd7809`, `63ca3ba5`.
+- No row has status `todo`. Rows left non-done and why:
+  - `P2-1d` (in_progress): feature work is closed by P2-1d-g (single accepted tuple, 103 netflow tests, default OFF). Residual is the separate enablement decision (collector destination + org-wide settings), which needs explicit authorization; the flag stays OFF.
+  - `P2-4c-lab`, `P2-5c-lab`, `P2-1d-lab`: the canary evidence rows exist — P2-4c-replay (`290d9fc2`, X-1 replay + reboot restore), P2-5c-vpponly (`dee7528c`) + P2-5c-final16-lab, P2-1d-reboot-lab (`P2-1d-i`/final16 X-1). Residual for all three: promote their tuples into `acceptedBuilds.js` and ship a final18 image carrying `290d9fc2` (app diversion replay) + nftables + VPP-only VRF. That image was not built in this run.
+  - `P2-4c-nft`: local flexiEdge commit `7116dd5` (nftables in `debian13/config/target-packages.list`) is unpushed. `git push origin main` was refused by the cron approval gate (`approvals.cron_mode`); this is an external blocker, not a code defect. Needs the user's approval gate or an interactive push.
+  - `P1-6-NAT` / `P1-6-QoS`: still blocked by lab topology (one shared public IP, one usable WAN) and flexiEdge/VPP 26.02-rc0 lacking HQoS thread support, respectively. Unchanged by this run.
+- Deliberately not done: enabling any NetFlow/VRF/appDiversion flag, production data changes, new branches, or any flexiEdge push that the approval gate refused.

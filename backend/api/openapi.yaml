@@ -10422,6 +10422,12 @@ paths:
                 $ref: '#/components/schemas/PurchasedApplication'
           x-content-type: application/json
           description: Successful operation
+        "202":
+          description: Device application action accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplyJobsResponse'
         "400":
           content:
             application/json:
@@ -15484,6 +15490,10 @@ components:
         action:
           type: string
         params:
+          description: >-
+            For ntopng install and uninstall, provide deviceId as a 24-character
+            hexadecimal string. Install also requires interfaces, an array of
+            1 to 16 unique interface IDs or names.
           type: object
     VrrpDeviceInterfacesResponse:
       type: object

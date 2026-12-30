@@ -518,6 +518,54 @@ class ApplicationsService {
         return Service.rejectResponse('Invalid application id', 500);
       }
 
+      const identifier = app.appStoreApp.identifier;
+      if (identifier === 'com.flexiwan.monitorntop') {
+        if (!['install', 'uninstall'].includes(action)) {
+          return Service.rejectResponse(`The action ${action} is not supported`, 400);
+        }
+        if (!params || typeof params !== 'object' || Array.isArray(params) ||
+          typeof params.deviceId !== 'string' || params.deviceId.length !== 24 ||
+          !ObjectId.isValid(params.deviceId)) {
+          return Service.rejectResponse('Invalid device id', 400);
+        }
+
+        const device = await devices.findOne({ _id: params.deviceId, org: { $in: orgList } });
+        if (!device) return Service.rejectResponse('Device not found', 404);
+
+        const entry = device.applications?.find(item => String(item.app) === String(app._id));
+        const meta = { op: action, id: String(app._id) };
+        if (action === 'install') {
+          if (!Array.isArray(params.interfaces) || !params.interfaces.length) {
+            return Service.rejectResponse('At least one interface is required', 400);
+          }
+          meta.deviceConfiguration = { interfaces: params.interfaces };
+          const config = await appsLogic.validateDeviceConfigurationRequest(
+            identifier, app, meta.deviceConfiguration, [device]);
+          if (!config.valid) return Service.rejectResponse(config.err, 400);
+
+          const install = await appsLogic.validateInstallRequest(identifier, app, device);
+          if (!install.valid) return Service.rejectResponse(install.err, 400);
+          if (['installed', 'installing'].includes(entry?.status)) {
+            return Service.rejectResponse('Application is already installed on this device', 409);
+          }
+        } else {
+          if (!entry) {
+            return Service.rejectResponse('Application is not installed on this device', 400);
+          }
+          if (entry.status === 'uninstalling') {
+            return Service.rejectResponse(
+              'Application is already being uninstalled from this device', 409);
+          }
+          const { valid, err } = await appsLogic.validateUninstallRequest(
+            identifier, app, [device]);
+          if (!valid) return Service.rejectResponse(err, 400);
+        }
+
+        const { ids, status, message } = await dispatcher.apply(
+          [device], 'application', user, { org: orgList[0], meta });
+        return Service.successResponse({ ids, status, message }, 202);
+      }
+
       const { err } = await appsLogic.performApplicationAction(
         app.appStoreApp.identifier, app, action, params);
 

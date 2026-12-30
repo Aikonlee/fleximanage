@@ -1,5 +1,12 @@
 // Promote exact tuples only after completing docs/netflow-runbook.md.
-const ACCEPTED_BUILDS = Object.freeze([]);
+const ACCEPTED_BUILDS = Object.freeze([
+  // X-1 final16 lab capture (2026-12-29): netflow contract 1 / version 10,
+  // agent 6.6.7 with VPP 26.02-rc0 exported 12 real IPFIX v10 packets to
+  // 192.168.100.163:9995, netflow.read expired to disabled, and the reboot
+  // capture was repeated.  The tuple is exactly the device advertisement
+  // recorded in DEVELOPMENT-TRACKER.md (agentBuild "6.6.7", vppBuild "26.02-rc0").
+  Object.freeze({ agentBuild: '6.6.7', vppBuild: '26.02-rc0', version: 10 })
+]);
 const validBuild = value => typeof value === 'string' && value.trim().length > 0;
 const validVersion = value => [5, 9, 10].includes(value);
 const exactKeys = (value, keys) => value !== null && typeof value === 'object' &&

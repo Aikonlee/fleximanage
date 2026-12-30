@@ -58,7 +58,11 @@ test.each([
 });
 
 test('only exact injected tuples pass', () => {
-  expect(ACCEPTED_BUILDS).toEqual([]);
+  // The production allowlist carries the verified 6.6.7 / 26.02-rc0 / v10
+  // tuple; this test uses its own synthetic tuple, so it must not match it.
+  expect(ACCEPTED_BUILDS).toEqual([
+    { agentBuild: '6.6.7', vppBuild: '26.02-rc0', version: 10 }
+  ]);
   expect(Object.isFrozen(ACCEPTED_BUILDS)).toBe(true);
   expect(isAcceptedBuild(tuple)).toBe(false);
   expect(isAcceptedBuild(tuple, allowlist)).toBe(true);

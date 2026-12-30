@@ -3,6 +3,10 @@ import { Spinner } from 'react-bootstrap';
 import StatusBadge from '../common/StatusBadge';
 
 export default function DeviceStatusPanels({ activeTab, bgpStatus, currentSubTab, device, routingTable, statistics, statusLoading, vrrpStatus }) {
+  const { peers, neighbors } = bgpStatus?.status ?? {};
+  const peerEntries = peers && typeof peers === 'object' && !Array.isArray(peers) ? Object.entries(peers) : [];
+  const hasPeers = peerEntries.length > 0;
+
   return <>
 {activeTab === 'status' && currentSubTab === 'apps' && (
           <div className="table-container-template">
@@ -21,12 +25,26 @@ export default function DeviceStatusPanels({ activeTab, bgpStatus, currentSubTab
 {activeTab === 'status' && currentSubTab === 'bgp-neighbors' && (
           <div>
             {statusLoading ? <Spinner animation="border" size="sm" /> : (
-              bgpStatus?.status?.neighbors?.length > 0 ? (
+              hasPeers || (Array.isArray(neighbors) && neighbors.length > 0) ? (
                 <div className="table-container-template">
                   <table className="custom-table-template">
-                    <thead><tr><th>#</th><th>Neighbor</th></tr></thead>
+                    <thead>
+                      <tr>
+                        <th>#</th><th>Neighbor</th>
+                        {hasPeers && <><th>Remote AS</th><th>State</th><th>Uptime</th><th>Prefixes</th></>}
+                      </tr>
+                    </thead>
                     <tbody>
-                      {bgpStatus.status.neighbors.map((n, idx) => <tr key={idx}><td>{idx + 1}</td><td>{n}</td></tr>)}
+                      {hasPeers ? peerEntries.map(([ip, peer], idx) => (
+                        <tr key={ip}>
+                          <td>{idx + 1}</td>
+                          <td>{ip}</td>
+                          <td>{peer.remoteAs ?? '—'}</td>
+                          <td>{peer.state || peer.peerState || '—'}</td>
+                          <td>{peer.peerUptime ?? '—'}</td>
+                          <td>{peer.pfxRcd != null && peer.pfxSnt != null ? `${peer.pfxRcd}/${peer.pfxSnt}` : '—'}</td>
+                        </tr>
+                      )) : neighbors.map((n, idx) => <tr key={idx}><td>{idx + 1}</td><td>{n}</td></tr>)}
                     </tbody>
                   </table>
                 </div>

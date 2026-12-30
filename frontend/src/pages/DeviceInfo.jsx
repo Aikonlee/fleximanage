@@ -530,14 +530,14 @@ const DeviceInfo = () => {
   const fetchBgpStatus = useCallback(async () => {
     setStatusLoading(true);
     try {
-      const response = await apiCall(`/devices/${deviceId}/bgp/status`);
+      const response = await apiCall(`/devices/${deviceId}/bgp/status${device?.isConnected ? '?getEdgeData=true' : ''}`);
       if (response && response.ok) setBgpStatus(response.data);
     } catch (err) {
       console.error('Failed to fetch BGP status:', err);
     } finally {
       setStatusLoading(false);
     }
-  }, [deviceId, apiCall]);
+  }, [deviceId, apiCall, device?.isConnected]);
 
   const fetchRoutingTable = useCallback(async () => {
     setStatusLoading(true);

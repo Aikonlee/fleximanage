@@ -61,7 +61,7 @@
     "validator": "^13.7.0",
     "winston": "^3.7.2",
     "winston-mongodb": "^7.0.1",
-    "ws": "^8.13.0",
+    "ws": "^8.23.2",
     "dotenv": "^17.0.0",
     "yaml": "^2.9.1"
   },
@@ -104,11 +104,17 @@
     "winston-mongodb": {
       "mongodb": "$mongodb"
     },
+    "express-openapi-validator": {
+      "js-yaml": "^4.3.3"
+    },
+    "@eslint/eslintrc": {
+      "js-yaml": "^4.3.3"
+    },
     "stylus": {
-      "glob": "14.0.9"
+      "glob": "^15.0.5"
     },
     "rimraf": {
-      "glob": "14.0.9"
+      "glob": "^15.0.5"
     },
     "easyrsa": {
       "del": "^6.1.1"

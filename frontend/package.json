@@ -39,5 +39,10 @@
   },
   "engines": {
     "node": ">=22.22.2 <23"
+  },
+  "overrides": {
+    "@eslint/eslintrc": {
+      "js-yaml": "^4.3.3"
+    }
   }
 }

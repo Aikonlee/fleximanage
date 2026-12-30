@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
-Updated: 2026-12-30 20:40 UTC
-Baseline: `origin/dev` at `106427cc` (P1-6-BGP-STATUS frontend commit)
+Updated: 2026-12-30 23:15 UTC
+Baseline: `origin/dev` at `d8c034ef` (docs-only tracker note; queue has no `todo` row)
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 
@@ -304,4 +304,13 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - Read-only management DB re-check: 4/4 devices connected/running; every device has exactly one assigned WAN (`enp2s0`; `enp1s0`/`enp4s0` unassigned LAN with no link); 6/6 tunnels `up`. QBR/DIA and NAT traversal remain topology-blocked for the same reason as the 21:55 note (one uplink per device, shared public IP `158.101.149.157` on one flat `192.168.100.0/24`).
 - `P1-6-QoS` remains blocked at the flexiEdge/VPP source: installed VPP 26.02-rc0 has no `hqos-threads` thread type and no `classifier_acls_*` API, while the flexiagent QoS path calls `classifier_acls_set_acls` etc. The `appIdentification.clients` unbind leak was already fixed and deployed in `24233fd8` (2026-12-28) and is not re-opened here.
 - No code, deploy, flag or lab mutation this run; feature gates stay OFF. Overall acceptance remains `PARTIAL / NOT PASS`.
+- Next executable package (still blocked on external prerequisites): a second WAN/uplink on one lab device for QBR/DIA, a second NAT path or an approved public-endpoint forcing session for NAT traversal, or a flexiEdge VPP build with `hqos-threads` plus an agent rewrite to the 26.02 classify API for QoS.
+
+## 2026-12-30 23:15Z run note (state re-verify; docs-only baseline pointer fix; no executable package)
+
+- Provider credit stable; CI verified green on `dev` HEAD `d8c034ef` (Validation run success) before any change. Trusted worktree clean on `dev` == `origin/dev` == `d8c034ef`; no new branches.
+- `fleximanage-staging` active, `/api/version` 200 (`6.6.0` / device `6.6.7`); read-only management DB re-read: 4 devices / 4 connected, 6 tunnels / 6 `status: up` (same as the 22:30Z record; per-tunnel `deviceAconf`/`deviceBconf` not re-read this run). No deploy, restart, flag or lab mutation this run.
+- No `todo` row exists. Remaining non-`done` rows are unchanged external blockers: `P1-5`/`P1-6-NAT` need a second WAN/NAT lab path; `P1-6-QoS` needs a flexiEdge/VPP build with `hqos-threads` plus the `classifier_acls_*` API and an agent rewrite; `P1-6` follows them.
+- Docs-only correction: the tracker header baseline (`106427cc`) and the plan baseline (`cc7e9cdb`) were stale; both now point at `d8c034ef` with the blocker summary. No code, tests, deployment or production-data change.
+- Overall acceptance remains `PARTIAL / NOT PASS`: the core data-plane baseline is intact, but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop.
 - Next executable package (still blocked on external prerequisites): a second WAN/uplink on one lab device for QBR/DIA, a second NAT path or an approved public-endpoint forcing session for NAT traversal, or a flexiEdge VPP build with `hqos-threads` plus an agent rewrite to the 26.02 classify API for QoS.

@@ -9,6 +9,10 @@ import StatusBadge from '../components/common/StatusBadge';
 import './AppStore.css';
 
 const AppStore = () => {
+  const { can } = useAuth();
+  const canPost = can('applications', 'post');
+  const [deviceAction, setDeviceAction] = useState(null);
+  const [queued, setQueued] = useState(null);
   const [catalog, setCatalog] = useState([]);
   const [purchased, setPurchased] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -67,6 +71,14 @@ const AppStore = () => {
 
   return (
     <div className="page-container">
+      {canPost && deviceAction && (
+        <DeviceActionModal {...deviceAction} onClose={() => setDeviceAction(null)}
+          onQueued={() => {
+            setQueued(deviceAction);
+            setDeviceAction(null);
+            fetchData();
+          }} />
+      )}
       {selected && (
         <NtopngModal app={selected} onClose={() => setSelectedId(null)}
           onSaved={updated => setPurchased(items => items.map(item => item._id === selectedId ? updated : item))}
@@ -78,6 +90,13 @@ const AppStore = () => {
       />
       {error && <Alert variant="danger" onClose={() => setError(null)} dismissible>{error}</Alert>}
 
+      {queued && purchased.some(p => p._id === queued.appId) && (
+        <Alert variant="success" dismissible onClose={() => setQueued(null)}>
+          <p>{queued.action === 'install' ? 'Install' : 'Uninstall'} job queued.</p>
+          <h6>Device status (observed)</h6>
+          <DeviceStatus path={`/appstore/purchased/${queued.appId}`} />
+        </Alert>
+      )}
       <h6 className="fw-bold mb-2">Installed Applications</h6>
       {purchased.length === 0 ? (
         <div className="app-empty-card mb-4">No applications installed yet.</div>
@@ -94,9 +113,22 @@ const AppStore = () => {
                   <StatusBadge status={p.status || 'running'} label={p.status || 'installed'} />
                 </div>
                 {p.appStoreApp?.identifier === 'com.flexiwan.monitorntop' && (
-                  <Button variant="outline-primary" size="sm" className="mt-3 me-2" onClick={() => setSelectedId(p._id)}>
-                    Configure
-                  </Button>
+                  <>
+                    <Button variant="outline-primary" size="sm" className="mt-3 me-2" onClick={() => setSelectedId(p._id)}>
+                      Configure
+                    </Button>
+                    {canPost && ['install', 'uninstall'].map(action => (
+                      <PermissionButton key={action} permKey="applications" method="post"
+                        variant={action === 'install' ? 'outline-primary' : 'outline-danger'}
+                        size="sm" className="mt-3 me-2" disabled={busyId === p._id}
+                        onClick={() => {
+                          setQueued(null);
+                          setDeviceAction({ appId: p._id, action });
+                        }}>
+                        {action === 'install' ? 'Install on device' : 'Remove from device'}
+                      </PermissionButton>
+                    ))}
+                  </>
                 )}
                 <PermissionButton permKey="applications" method="delete" variant="outline-danger" size="sm" className="mt-3" disabled={busyId === p._id} onClick={() => handleUninstall(p)}>
                   <FaTrash className="me-1" /> Remove
@@ -137,6 +169,114 @@ const AppStore = () => {
     </div>
   );
 };
+
+function DeviceActionModal({ appId, action, onClose, onQueued }) {
+  const installing = action === 'install';
+  const [devices, setDevices] = useState(null);
+  const [deviceId, setDeviceId] = useState('');
+  const [interfaces, setInterfaces] = useState([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api.get('/devices?response=detailed').then(({ data }) => {
+      if (!Array.isArray(data)) throw new Error('Failed to load devices.');
+      if (active) setDevices(data);
+    }).catch(err => {
+      if (active) setError(err.response?.data?.error || err.message || 'Failed to load devices.');
+    });
+    return () => { active = false; };
+  }, []);
+
+  const selected = devices?.find(device => device._id === deviceId);
+  const installed = installing ? [] : devices?.flatMap(device => {
+    const entry = device.applications?.find(item => String(item.app?._id || item.app) === String(appId));
+    return entry ? [{ device, status: entry.status }] : [];
+  });
+
+  const submit = async device => {
+    if (busy) return;
+    if (!device) return setError('Select a device.');
+    if (installing && !interfaces.length) return setError('Select at least one interface.');
+    if (interfaces.length > 16) return setError('Select up to 16 interfaces.');
+    if (!installing && !window.confirm(`Remove ntopng from ${device.name || device.machineId}?`)) return;
+
+    const params = { deviceId: device._id };
+    if (installing) params.interfaces = interfaces;
+    setBusy(true);
+    setError('');
+    try {
+      await api.post(`/appstore/purchased/${appId}/action`, { action, params });
+      onQueued();
+    } catch (err) {
+      setError(err.response?.data?.error || err.message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal show size="lg" onHide={() => { if (!busy) onClose(); }} aria-labelledby="device-action-title">
+      <Modal.Header closeButton={!busy}>
+        <Modal.Title id="device-action-title">{installing ? 'Install on device' : 'Remove from device'}</Modal.Title>
+      </Modal.Header>
+      <Modal.Body>
+        {error && <Alert variant="danger">{error}</Alert>}
+        {!devices && !error && <p>Loading devices...</p>}
+        {devices && installing && (
+          <fieldset disabled={busy}>
+            <Form.Group controlId="ntopng-device" className="mb-2">
+              <Form.Label>Device</Form.Label>
+              <Form.Select value={deviceId} onChange={event => {
+                setDeviceId(event.target.value);
+                setInterfaces([]);
+                setError('');
+              }}>
+                <option value="">Select a device</option>
+                {devices.map(device => (
+                  <option key={device._id} value={device._id}>{device.name || device.machineId}</option>
+                ))}
+              </Form.Select>
+            </Form.Group>
+            {selected && <h6>Interfaces (select up to 16)</h6>}
+            {selected && !selected.interfaces?.length && <p>No interfaces available.</p>}
+            {selected?.interfaces?.map(iface => {
+              const value = iface.devId || iface.name;
+              return (
+                <Form.Check key={iface._id || value} id={`iface-${iface._id || value}`}
+                  label={iface.devId ? `${iface.name} (${iface.devId})` : iface.name}
+                  checked={interfaces.includes(value)} onChange={event => {
+                    setError('');
+                    setInterfaces(event.target.checked ? [...interfaces, value] : interfaces.filter(id => id !== value));
+                  }} />
+              );
+            })}
+          </fieldset>
+        )}
+        {devices && !installing && (installed.length ? (
+          <Table responsive size="sm">
+            <thead><tr><th>Device name</th><th>Connected</th><th>Application status</th><th>Action</th></tr></thead>
+            <tbody>
+              {installed.map(({ device, status }) => (
+                <tr key={device._id}>
+                  <td>{device.name || device.machineId}</td>
+                  <td>{device.isConnected ? 'Yes' : 'No'}</td>
+                  <td>{status || '—'}</td>
+                  <td><Button variant="outline-danger" size="sm" disabled={busy}
+                    onClick={() => submit(device)}>Remove</Button></td>
+                </tr>
+              ))}
+            </tbody>
+          </Table>
+        ) : <p>No devices have this application installed.</p>)}
+      </Modal.Body>
+      <Modal.Footer>
+        <Button variant="secondary" disabled={busy} onClick={onClose}>Close</Button>
+        {installing && devices && <Button disabled={busy} onClick={() => submit(selected)}>Install</Button>}
+      </Modal.Footer>
+    </Modal>
+  );
+}
 
 function monitoringText(values) {
   if (!values || typeof values !== 'object' || Array.isArray(values)) return '—';

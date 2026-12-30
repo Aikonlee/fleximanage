@@ -656,7 +656,7 @@ class NotificationsService {
           data: { error: invalidNotifications }
         });
       }
-      await notificationsConf.update({ account: account }, { $set: { account: account, rules } }, { upsert: true });
+      await notificationsConf.updateOne({ account: account }, { $set: { account: account, rules } }, { upsert: true });
 
       return Service.successResponse(
         { status: 'completed', message: 'Current settings successfully established as the default for new organizations' }, 202

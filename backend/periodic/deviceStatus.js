@@ -779,7 +779,7 @@ class DeviceStatus {
         this.lastApplicationsStatusTime[deviceID] = msgTime;
 
         // update the db
-        applicationStats.update(
+        applicationStats.updateOne(
           // Query
           { org: deviceInfo.org, device: deviceInfo.deviceObj, app: identifier, time: msgTime },
           // Update

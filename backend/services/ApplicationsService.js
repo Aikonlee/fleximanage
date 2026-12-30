@@ -146,6 +146,10 @@ class ApplicationsService {
         .select('-configuration.authentications.gsuite.domains.privateKey')
         .populate('appStoreApp').lean();
 
+      if (!app) {
+        return Service.rejectResponse('Application not found', 404);
+      }
+
       const parsed = await ApplicationsService.selectApplicationParams(app);
       return Service.successResponse(parsed);
     } catch (e) {

@@ -8,12 +8,22 @@ const OpenApiValidator = require('express-openapi-validator');
 const { Types: { ObjectId } } = require('mongoose');
 const Service = require('../services/Service');
 const { ApplicationsService } = require('../services');
+const applications = require('../models/applications');
+const realService = require('../services/ApplicationsService');
 const openapiRouter = require('../utils/openapiRouter');
 
 jest.mock('../services', () => ({ ApplicationsService: {} }));
 
+jest.mock('../models/applications', () => ({ findOne: jest.fn() }));
+jest.mock('../deviceLogic/dispatcher', () => ({}));
+jest.mock('../periodic/deviceStatus', () => () => ({}));
+jest.mock('../applicationLogic/applications', () => () => ({
+  selectConfigurationParams: (_, configuration) => configuration
+}));
+
 const org = new ObjectId().toString();
-const basePath = '/api/appstore/purchased/' + new ObjectId().toString();
+const appId = new ObjectId().toString();
+const basePath = '/api/appstore/purchased/' + appId;
 const action = {
   action: 'install',
   params: { deviceId: new ObjectId().toString(), interfaces: ['eth0'] }
@@ -26,7 +36,14 @@ beforeAll(async () => {
   const app = express();
   app.use(express.json());
   app.use((req, res, next) => {
-    req.user = { perms: { applications: 0xf } };
+    req.user = {
+      perms: { applications: 0xf },
+      accessToken: true,
+      tokenTo: 'organization',
+      tokenOrganization: org,
+      role: 'manager',
+      defaultAccount: { organizations: [org] }
+    };
     next();
   });
   app.use(OpenApiValidator.middleware({
@@ -65,3 +82,37 @@ test.each([
     expect(handler).toHaveBeenCalledTimes(1);
     expect(handler.mock.calls[0][0].org).toBe(expectedOrg);
   });
+
+describe('GET /appstore/purchased/{id} with an organization access token', () => {
+  const notFound = { error: 'Application not found' };
+  beforeAll(() => {
+    ApplicationsService.appstorePurchasedIdGET = realService.appstorePurchasedIdGET;
+    applications.findOne.mockImplementation(({ _id, org: { $in: orgList } }) => ({
+      select: jest.fn().mockReturnThis(),
+      populate: jest.fn().mockReturnThis(),
+      lean: () => _id === appId && orgList.includes(org)
+        ? {
+            _id: appId,
+            org,
+            appStoreApp: { _id: new ObjectId(), identifier: 'test', versions: [] },
+            configuration: {}
+          }
+        : null
+    }));
+  });
+
+  test.each([
+    ['accessible application', appId, org, 200, { _id: appId, org }],
+    ['unknown application', new ObjectId().toString(), org, 404, notFound],
+    ['foreign organization', appId, new ObjectId().toString(), 404, notFound],
+    ['missing org', appId, undefined, 500, {
+      error: 'Organization query parameter must be specified for this operation'
+    }]
+  ])('%s', async (_, id, requestedOrg, status, body) => {
+    const query = requestedOrg ? '?org=' + requestedOrg : '';
+    const url = `http://127.0.0.1:${server.address().port}/api/appstore/purchased/${id}${query}`;
+    const response = await fetch(url, { headers: { Authorization: 'Bearer test-token' } });
+    const result = { status: response.status, body: await response.json() };
+    expect(result).toMatchObject({ status, body });
+  });
+});

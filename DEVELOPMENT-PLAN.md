@@ -119,3 +119,5 @@ An external agent works in a detached worktree. Hermes reviews the changes. Run 
 ## Acceptance gate
 
 Record evidence for the model/API, UI, job/agent handling, read-back, persistence across restarts, upgrade and rollback, negative tests, RBAC and tenant isolation, telemetry and documentation.
+
+- 2026-12-31 20:45Z: **P1-6-VRRP-MULTI accepted** (lab X-1/X-2, no management code change): three VRRP groups (VRID 42/43/44, VIPs 192.168.1.100/101/102) on the patched `fwrouter_api.py` `9c6f83e3…` — Master X-1 tap held all 3 VIPs, `vrrp4-arp-input` disabled, X-3 pinged each VIP 3/3 via X-1 physical MAC; single-group failover (VRID 43 to X-2) moved only `.101` to X-2 tap with pings 3/3 via X-2 physical MAC while `.100/.102` stayed on X-1; preemption restored all; groups and runtime patch rolled back, baseline 4/4 devices and 6/6 tunnels. Remaining: `P1-5` (second WAN) and `P1-6-NAT` (second NAT path / public-endpoint forcing) lab-topology-blocked; flexiEdge pin `f34b215` needs a coherent next-release pin/lock update; overall acceptance `PARTIAL / NOT PASS`.

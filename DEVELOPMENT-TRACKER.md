@@ -357,3 +357,15 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - Feature-enablement gates stay OFF as a separate enablement decision.
 - Overall acceptance remains `PARTIAL / NOT PASS`: the core data-plane baseline is intact, but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop, and the VRRP VIP dataplane patch is not durable in a published build.
 - Next executable package: still none; blocked on the same external prerequisites.
+
+## 2026-12-31 03:35Z run note (re-verify with fresh read-only evidence; no executable package)
+
+- The provider 402 exits recorded in the 02:44Z note are behind this run; this execution completed the re-verify with live reads after the model provider accepted the request again.
+- CI verified on `dev` HEAD `71affba22a` == `origin/dev` == local HEAD: Validation run id `52888927833` (run 206), jobs frontend/policy/backend all `success`, created 2026-12-31T02:47:28Z.
+- Read-only management Mongo re-read (no write): 4 devices / 4 `isConnected:true` / `status:running`; 6 tunnels / 6 `status:up` / 0 `isPending`; every device has exactly 1 WAN interface (assigned) and 3 LAN interfaces (2 unassigned), all with `PublicIP` `158.101.149.157`. This confirms the `P1-5` and `P1-6-NAT` blockers are lab-topology facts (single WAN, single public IP on one flat LAN), not management-side gaps; no second uplink or NAT path exists in this lab.
+- Jump build host (`boler@100.96.0.16`): only `vpp-6.5.1-matched` runtime and base ISOs under `/home/boler`; no 26.02 VPP source/build tree with `hqos-threads` or `classifier_acls_*` exists, and final19 remains the newest image with the same 26.02-rc0 limitation. `P1-6-QoS` therefore cannot be unblocked by a lab retry in the current build environment; the required work is a new VPP build plus the agent rewrite.
+- No code, tests, deployment, flag, production-data or lab mutation this run; worktree clean on `dev`.
+- `P1-6` umbrella remains `needs_human_or_lab` (aggregate of done BGP/VRRP-DP and blocked NAT/QoS); no `todo` row exists.
+- Feature-enablement gates (`netflowEnabled`, `networkAnalyticsEnabled`, `vrfEnabled`, `linuxAppDiversionEnabled`) stay OFF as a separate enablement decision.
+- Overall acceptance remains `PARTIAL / NOT PASS`: the core data-plane baseline is intact (4/4 devices, 6/6 tunnels up), but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop, and the VRRP VIP dataplane patch is not durable in a published build (`f34b215` not pushed to public flexiEdge `main`).
+- Next executable package: none. Blocked on a second WAN/uplink or NAT path, or a new flexiEdge VPP build with `hqos-threads` + `classifier_acls_*` plus the agent rewrite; `f34b215` still needs an authorized push and ISO rebuild for multi-VIP/multi-group stress.

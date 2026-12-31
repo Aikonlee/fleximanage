@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
-Updated: 2026-12-30 23:55 UTC
-Baseline: `origin/dev` at `81ac111b` (P0-11 dependency audit re-triage; queue has no `todo` row)
+Updated: 2026-12-31 02:10 UTC
+Baseline: `origin/dev` at `0feb130a` (2026-12-31 docs-only re-verify; queue has no `todo` row)
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 
@@ -339,3 +339,11 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - Management DB read-only re-read: 4 devices / 4 `isConnected:true` / `sync.state=synced`; 6 tunnels / 6 `status=up` / 0 `isPending`. `/opt/fleximanage-stage` active (`MainPID 2209757` since 2026-12-30 19:53:33Z), `/api/version` 200 (`6.6.0` / device `6.6.7`), feature flags remain OFF.
 - No code, tests, deployment, flag or lab mutation this run; no `todo` row exists. Overall acceptance remains `PARTIAL / NOT PASS`: the core data-plane baseline is intact, but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop, and the VRRP VIP dataplane patch is not durable in a published build.
 - Next executable package (still blocked on external prerequisites): a second WAN/uplink on one lab device for QBR/DIA, a second NAT path or an approved public-endpoint forcing session for NAT traversal, or a flexiEdge VPP build with `hqos-threads` plus the `classifier_acls_*` API and an agent rewrite for QoS; plus a public `f34b215` pin push and ISO rebuild for multi-VIP/multi-group stress.
+
+## 2026-12-31 02:10Z run note (no executable package; re-verify)
+
+- CI verified green on `dev` HEAD `9e4b7951` (Validation run `52871228770`, backend/frontend/policy all success) before the docs-only commit `0feb130a`; this run changed only tracker/plan baseline pointers, no code, tests, deployment, flags or production data.
+- Trusted worktree clean on `dev`, local `dev` == `origin/dev` == `0feb130a`; no new branches. `/opt/fleximanage-stage` active (MainPID 2209757 since 2026-12-30 19:53:33Z), `/api/version` 200 (`6.6.0` / device `6.6.7`). Read-only management DB: 4 devices / 4 `isConnected:true`, 6 tunnels / 6 `status:up` / 0 `isPending`.
+- No `todo` row exists. Remaining non-`done` rows unchanged: `P1-5` and `P1-6-NAT` need a second WAN/uplink or NAT path on the lab (all devices one usable WAN, shared public IP on one flat LAN); `P1-6-QoS` needs a flexiEdge/VPP build with `hqos-threads` plus the `classifier_acls_*` API and an agent rewrite; umbrella `P1-6` follows them. `f34b215` is still absent from public flexiEdge `main` (`7116dd5`), so `P1-6-VRRP-DP` remains runtime-hotfix-only; the pin push was refused by the cron approval gate and is not retried without authorization.
+- Feature-enablement gates (`netflowEnabled`, `networkAnalyticsEnabled`, `vrfEnabled`, `linuxAppDiversionEnabled`) stay OFF as a separate enablement decision.
+- Overall acceptance remains `PARTIAL / NOT PASS`: the core data-plane baseline is intact, but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop, and the VRRP VIP dataplane patch is not durable in a published build.

@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
-Updated: 2026-12-31 08:45 UTC
-Baseline: `origin/dev` at `dbbc8f3c` (2026-12-31 07:37Z docs commit; code HEAD `eb058df0`, CI run `52905123837` green). Queue has no `todo` rows: `P1-6-QOS-CLASSIFIER` is `done` (classifier_acls port + build + runtime smoke, patch sha256 `febebaf6bf4cba5467d8c95b9c85bd59c98c5910119f6d300349145ec1b61d20ab44`, 6 debs, gates + smoke exit 0); `P1-6-QOS` is `in_progress` — final20 ISO build + X-1 QoS canary is the next executable package; `P1-6-QOS-PORT` is `done` (hqos-threads port compiled; classifier landed in the follow-up row).
+Updated: 2026-12-31 08:55 UTC
+Baseline: `origin/dev` at `1136f90f` (2026-12-31 08:53Z docs commit recording this package; last code change `81ac111b` fix(deps), 2026-12-30 23:48Z; CI on `dbbc8f3c` run `52924872962` success, on `1136f90f` run `52934886109`). Queue has no `todo` rows: `P1-6-QOS-CLASSIFIER` is `done` (classifier_acls port + build + runtime smoke, patch sha256 `febebaf6bf4cba5467d8c985bd59c98c5910119f6d300349145ec1b61d20ab44`, 6 debs, gates + smoke exit 0); `P1-6-QOS` is `in_progress` — final20 ISO build + X-1 QoS canary is the next executable package; `P1-6-QOS-PORT` is `done` (hqos-threads port compiled; classifier landed in the follow-up row).
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 

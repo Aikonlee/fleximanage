@@ -2,7 +2,7 @@
 
 **Status** ACTIVE
 
-**Baseline** flexiManage `origin/dev` at `b2acedab` (2026-12-31 docs-only tracker re-verify; queue has no `todo` row). Phase 0 packages, Axios audit remediation, the Getting Started checklist, the NTOP-NG backend handler, VRF/NetFlow/analytics layers and the Phase 1 interface/app-store UIs up to P1-4b have been accepted. Remaining non-`done` rows are external blockers only: `P1-5`/`P1-6-NAT` need a second WAN/NAT lab path, `P1-6-QoS` needs a flexiEdge/VPP build with `hqos-threads` plus the `classifier_acls_*` API and an agent rewrite, and `P1-6` follows them.
+**Baseline** flexiManage `origin/dev` at `9e4b7951` (2026-12-31 docs-only tracker re-verify; queue has no `todo` row). Phase 0 packages, Axios audit remediation, the Getting Started checklist, the NTOP-NG backend handler, VRF/NetFlow/analytics layers and the Phase 1 interface/app-store UIs up to P1-4b have been accepted. Remaining non-`done` rows are external blockers only: `P1-5`/`P1-6-NAT` need a second WAN/NAT lab path, `P1-6-QoS` needs a flexiEdge/VPP build with `hqos-threads` plus the `classifier_acls_*` API and an agent rewrite, and `P1-6` follows them.
 
 Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRACKER.md).
 

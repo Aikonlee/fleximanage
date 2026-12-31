@@ -490,3 +490,8 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - Next QoS canary steps (when X-1 is reachable): (1) confirm the installed `/usr/bin/vpp`+`libvnet` carry the message and the running VPP PID started after the install; (2) set `vRouterCores >= 2` (grub/threads) **before** binding the policy and confirm `/etc/vpp/startup.conf` has `cpu.corelist-hqos-threads` and `vppctl show threads` lists an hqos worker; (3) bind policy, confirm `show classifier-acls`/shaper counters under traffic, then unbind and restore baseline.
 - CI: GitHub Actions API remains unauthenticated (401) for this repo; last recorded green Validation run remains `52905123837` on `eb058df0`; all commits after it are docs/tracker only. Worktree clean, `HEAD` == `origin/dev` == `d00ebfdb`.
 - No code, test, deployment, flag, production-data or lab mutation this run. Overall acceptance remains `PARTIAL / NOT PASS`; blockers unchanged: X-1 out-of-band console/presence, second WAN/uplink (`P1-5`), second NAT path (`P1-6-NAT`), `f34b215` pin not in public flexiEdge `main`.
+
+## 2026-12-31 15:42Z Hermes serial recheck (correction)
+
+- Jump host `/dev/ttyUSB0` is **X-1's serial console**, not the jump host console. Read-only probe at 15:42Z reached `admin@flexiwan-router:~$`; host uptime `1:32`, `vpp` and `flexiwan-router` active, `NetworkManager` inactive, `enp1s0`/`enp4s0` DOWN, `tap_enp3s0.ntop` present.
+- Linux `ip -br addr` showed only `lo` and `tap_enp3s0.ntop`; no Linux IPv4 route. `vppctl` is permission-denied for `admin`; use lab elevation flow, not password guessing. X-1 is powered and console-reachable, so the prior "no out-of-band console" blocker is cleared; network/QoS recovery still needs the lab elevation path.

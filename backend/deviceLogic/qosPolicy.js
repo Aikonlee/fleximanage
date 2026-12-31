@@ -167,7 +167,11 @@ const convertParameters = (policy) => {
   const params = {
     name,
     interfaces: [],
-    inbound: { policerBandwidthLimitPercent },
+    inbound: {
+      enabled: true,
+      enforceRxBandwidthLimit: false,
+      policerBandwidthLimitPercent
+    },
     outbound: { scheduling }
   };
 
@@ -837,5 +841,6 @@ module.exports = {
   remove: remove,
   sync: sync,
   applyPolicy,
+  convertParameters,
   getDevicesQOSJobInfo
 };

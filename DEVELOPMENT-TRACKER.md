@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
-Updated: 2026-12-31 06:45 UTC
-Baseline: `origin/dev` at `7d2b4420` (2026-12-31 06:45Z docs-only re-verify and P1-6-QOS port scoping; queue has one `todo` row P1-6-QOS-PORT)
+Updated: 2026-12-31 06:50 UTC
+Baseline: `origin/dev` at `a5035d12` (2026-12-31 06:50Z FEATURE-STATUS update after the 06:45Z re-verify/port scoping; queue has one `todo` row P1-6-QOS-PORT)
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 
@@ -415,3 +415,4 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - No code, tests, deployment, flag, production-data or lab mutation this run. Feature gates (`netflowEnabled`, `networkAnalyticsEnabled`, `vrfEnabled`, `linuxAppDiversionEnabled`) stay OFF.
 - Overall acceptance remains `PARTIAL / NOT PASS`: core data-plane baseline intact (4/4 devices, 6/6 tunnels up), but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop, and the VRRP VIP patch is not in a published flexiEdge build.
 - Next executable package: `P1-6-QOS-PORT` (todo), then the final20/X-1 QoS canary lab package.
+- 06:50Z: FEATURE-STATUS updated in `a5035d12`; HEAD == origin/dev == `a5035d12`.

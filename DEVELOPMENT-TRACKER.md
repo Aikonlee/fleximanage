@@ -1,7 +1,7 @@
 # flexiManage development tracker
 
 Updated: 2026-12-31 02:10 UTC
-Baseline: `origin/dev` at `6ccd4f8c` (2026-12-31 docs-only tracker re-verify; queue has no `todo` row)
+Baseline: `origin/dev` at `84970eb8` (2026-12-31 docs-only tracker re-verify; queue has no `todo` row)
 
 This file is the execution queue for the autonomous development loop. Each run must read this file first, pick the first `todo` package, and update status/commit/evidence after acceptance. The feature truth source remains [FEATURE-STATUS.md](FEATURE-STATUS.md); the plan remains [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md).
 
@@ -369,3 +369,16 @@ See [AUTONOMOUS-AUTHORIZATION.md](AUTONOMOUS-AUTHORIZATION.md): on 2026-12-28 th
 - Feature-enablement gates (`netflowEnabled`, `networkAnalyticsEnabled`, `vrfEnabled`, `linuxAppDiversionEnabled`) stay OFF as a separate enablement decision.
 - Overall acceptance remains `PARTIAL / NOT PASS`: the core data-plane baseline is intact (4/4 devices, 6/6 tunnels up), but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop, and the VRRP VIP dataplane patch is not durable in a published build (`f34b215` not pushed to public flexiEdge `main`).
 - Next executable package: none. Blocked on a second WAN/uplink or NAT path, or a new flexiEdge VPP build with `hqos-threads` + `classifier_acls_*` plus the agent rewrite; `f34b215` still needs an authorized push and ISO rebuild for multi-VIP/multi-group stress.
+
+## 2026-12-31 04:10Z run note (re-verify; refined P1-6-QOS source-cache blocker)
+
+- CI verified green on the current HEAD `84970eb894` == `origin/dev` == local HEAD: Validation run `52893743061` (created 2026-12-31T03:25:44Z), backend/frontend/policy all `success`. This run changed only tracker/plan docs, no code, tests, deployment, flags or production data.
+- `/opt/fleximanage-staging` active (`MainPID 2209757`, unchanged since 2026-12-30T19:53:33Z); public `/api/version` 200 → `6.6.0` / device `6.6.7` / `upgradeDeadline 2027-01-07T03:33:00Z`. No deployment was made.
+- Lab reachability re-checked read-only: jump host `boler@100.96.0.16` answers, `/dev/ttyUSB0` is attached (serial path available), `wlp3s0` is `192.168.100.163/24`, and all four appliances ping `UP` (`192.168.100.157/.113/.175/.171`). No device, agent or config was changed this run.
+- **P1-6-QOS blocker refined (new evidence, corrects the 03:35Z "no source tree" wording)**: a `flexiRouterVPP` checkout does exist at `/home/boler/projects/flexiEdge-debian13/.work/repos/flexiRouterVPP` (HEAD `ab40f96`, `.version` `v26.02-rc0-0-g4b0a9eb`, shallow depth-1 at `4b0a9eb`), but it is not a complete VPP source: there is no `src/vpp/api/core`, no `classifier_acls_*` API definition and no `hqos-threads` thread-type definition. The final19 target rootfs likewise contains no `classifier_acls.api.json` (only `opt/flexiwan` test/example references). `git fetch --unshallow` fails with `pack has 682 unresolved deltas`, and `git fsck` reports missing commit `25730a46` (referenced by `34ec61cb`). So the build cache cannot produce a VPP carrying `hqos-threads` + `classifier_acls_*`; the requirement is a complete VPP 26.02 source at `4b0a9eb` plus the three vendor commits (`9a7e0fe`, `ab40f96`, `3c39c34`), or a prebuilt VPP package that already contains both capabilities.
+- `P1-5` and `P1-6-NAT` blockers unchanged: one usable WAN per device and all devices reporting `PublicIP 158.101.149.157` on one flat `192.168.100.0/24` LAN (last read 2026-12-31 03:35Z), so QBR path selection/DIA and a two-NAT path cannot be exercised without a lab network change.
+- No `todo` row exists. Remaining non-`done` rows are exactly `P1-5` (needs a second WAN/uplink), `P1-6-NAT` (needs a second NAT path or an approved public-endpoint forcing API/UI session), `P1-6-QoS` (needs a complete VPP 26.02 source or prebuilt package with both capabilities), and the `P1-6` umbrella.
+- Feature-enablement gates (`netflowEnabled`, `networkAnalyticsEnabled`, `vrfEnabled`, `linuxAppDiversionEnabled`) stay OFF as a separate enablement decision.
+- Overall acceptance remains `PARTIAL / NOT PASS`: the core data-plane baseline is intact (4/4 devices connected, 6/6 tunnels up per the 03:35Z read), but QBR path selection, NAT traversal and the QoS dataplane still have no complete acceptance loop, and the VRRP VIP dataplane patch is not durable in a published build (`f34b215` local-only).
+- Next actions, in order: (1) repair or replace the VPP 26.02 source cache (complete source or a prebuilt package with both capabilities), then rebuild the VPP debs, build a final20 ISO, reinstall X-1 and run the QoS canary; (2) provide a second WAN/uplink lab path for `P1-5`; (3) provide a second NAT path or an approved public-endpoint forcing API/UI session for `P1-6-NAT`.
+- Note for the next run: `/home/ubuntu/flexiedge-work` (main `836283c`) has uncommitted WIP in `flexiagent/fwtranslate_add_tunnel.py`, `fwtranslate_start_router.py`, `fw_nat_command_helpers.py` and `fwutils.py` plus untracked `debian13/dist/` — do not build or commit from that tree; it is an untrusted scratch tree and must be reconciled or discarded before any final20 build.

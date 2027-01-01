@@ -12,7 +12,7 @@ Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRA
 - Network Healing status is source complete. Packet Trace now has an accurate placeholder.
 - Link Monitors: WAN interface binding UI and device GET/PUT round-trip are implemented (`0d2114db`, `08f3ab7c`) and the full management→device→probe-stats loop was verified on lab X-1 (agent 6.6.7). The served frontend build was refreshed to `5f76f2c2` (`tools/deploy-frontend.sh`, asset `static/index-B8sffYrT.js`, snapshot `/var/lib/fleximanage/frontend-deploy-5f76f2c2-20261228T044918Z`), so the selector and other dev pages are now served; probe statistics are still not displayed in the UI.
 - Device Templates apply/rollback verified end to end on X-1 after fixing `5f76f2c2` (`Devices.findOne` on the real `{devices}` model export broke every apply with HTTP 500): template apply created route `198.51.100.0/24 via 192.168.100.1`, device config + VPP FIB + host route confirmed, DELETE route restored the device and template delete returned the org to baseline.
-- Maintain the [feature status registry](FEATURE-STATUS.md) and complete the menu acceptance matrix.
+- Maintain the [feature status registry](FEATURE-STATUS.md) and complete the menu acceptance matrix. Matrix completed 2027-01-01 as `docs/menu-acceptance-matrix.md` (`fe0aeacb`): 34 sidebar entries + 14 non-sidebar routes + 21 DeviceInfo sub-tabs + 4 flexiEdge UI sections, 0 shipped / 72 partial / 1 placeholder (Packet Traces); maintenance rule in section 7.
 
 ## Phase 1 — Parity
 

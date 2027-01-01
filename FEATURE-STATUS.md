@@ -117,3 +117,20 @@ Customer input is an ongoing process. Track requests in the active plan and upda
 - 2027-01-01 05:10Z: sealed-image label canary attempt (no code/deploy change). CI green on `origin/dev` `49132440` (runs `49132440`/`9fad0f4d` success; `74e4ba34` cancelled); trusted worktree clean, `HEAD == origin/dev`. Created a temporary org-manager access token for org `aikonint` (deleted afterwards, 0 remaining) to exercise the final22 label canary without a UI session. `PUT /api/devices/:id` with the full interface list: name-only and no-op interface PUTs `200`; setting WAN `pathlabels: [LABEL]` returns `500 Cannot read properties of undefined (reading 'toString')`; setting `multilink.labels: [LABEL]` returns `200` but the read-back and X-1 agent config show no label (not persisted/applied). Label `CANARY-DIA` deleted (`204`), temp token deleted, temp files removed. X-1 after the attempts: services active, VPP MainPID `693` unchanged, OSPF 3 Full, 3 vxlan, `fwabf link` empty, no `multilink`/`pathlabel` in agent config — no residue. The on-image final22 add/detach regression therefore remains **unverified, not failed** (the fix is present in the image: installed `fwtranslate_add_interface.py` `f04323a8…` == d0d60153). The `pathlabels` 500 is a reproducible API-side defect and should be its own fix/package with a regression test. Still open: `P1-6-QOS` end-to-end canary on final22 (classifier port done), `P1-5`/`P1-6-NAT` lab-topology-blocked, stale tunnel doc `6b36e5a6d8d6ec07f00209e3` purge (live DB data change, not authorized), VRRP pin `f34b215` unpublished. Overall acceptance remains `PARTIAL / NOT PASS`.
 
 - 2027-01-01 05:30Z: **device PUT 500 on WAN `pathlabels` fixed, deployed, and the sealed-image label canary re-run PASS.** Fix commit `1b4d5c4d` (isolated codex run `c69a62ed`): `DevicesService.devicesIdPUT` normalizes string path-label IDs to `{ _id }` before the org check, with a regression in `backend/deviceLogic/tests/interfaceInventory.test.js`. Base RED (new test 500) → patched 41/41; full backend 2,774 passed / 13 failed (all pre-existing `utils/__tests__/deviceQueue.test.js` Redis/Kue failures, identical on base) / 33 skipped / 8 suites skipped. Deployed to staging with snapshot `/var/lib/fleximanage/deploy-1b4d5c4d-20270101T0520Z` (old sha `648f0926…`, new live sha `ca912011…`), restart MainPID `2673238`, `/api/version` 200. Live API: `PUT pathlabels` → 202 with populated read-back, detach → 202 with `[]`, temp label/token cleaned. Sealed-image final22 canary on X-1 PASS: attach/detach non-disruptive, VPP MainPID `693` unchanged, OSPF 3 Full, fwabf link label applied/removed in place. Remaining: `P1-6-QOS` end-to-end canary on final22, `P1-5`/`P1-6-NAT` lab-topology-blocked, stale tunnel doc `6b36e5a6d8d6ec07f00209e3` purge (live DB data change, not authorized), VRRP pin `f34b215` unpublished. Overall remains `PARTIAL / NOT PASS`.
+
+## Menu acceptance matrix
+
+`docs/menu-acceptance-matrix.md` (added 2027-01-01 on `fe0aeacb`) enumerates every
+management sidebar entry (34), non-sidebar route (14), DeviceInfo tab/sub-tab (21)
+and flexiEdge UI section (4) with permission key, state and source basis. Result at
+this revision: 0 `shipped`, 72 `partial`, 1 `placeholder` (Packet Traces — explicit
+build limitation, `DeviceTroubleshootingPanels.jsx:35`). No menu entry is accepted as
+shipped without the model/API, handler, read-back and evidence rows above.
+
+Corrections carried into the matrix from later tracker rows (supersede older text in
+the table): QoS inbound policer/HQoS/classifier accepted on final20/final22
+(`P1-6-QOS-F20`/`F22`), leaving only the outbound per-queue rate residual; Link
+Monitors probe-statistics display and backend exposure accepted (`P1-3d`/`P1-3e`),
+leaving multi-device rollout and authenticated browser render; App Store ntopng
+management install/uninstall live-verified (`P1-4c`); `Host OS Upgrade` is an action
+on `/device-upgrade`, not a separate menu entry.

@@ -8,6 +8,8 @@
 
 Execution queue and per-package status: [DEVELOPMENT-TRACKER.md](DEVELOPMENT-TRACKER.md).
 
+Latest re-verification (2027-01-01 20:45Z, no functional delta): `HEAD == origin/dev == fa476c08` (clean); CI check-runs on that SHA are 3/3 success (20:07:38Z); deployed `DevicesService.js`/`expressserver.js` hashes equal HEAD; staging active (`MainPID 2673238`) with `/api/version` 200 and only the three false replay/automatic-upgrade flags; Mongo 4/4 devices connected/running/synced, 7 tunnels (6 `up` with both conf flags, 0 pending, 1 inactive stale doc with zero references), 0 gated collections; lab all four appliances ping UP with one WAN/LAN each — no second WAN/NAT path; queue 115 `done` / 3 `blocked`, no `todo`/`in_progress`/`needs_human_or_lab`; no executable package. See `docs/run-2027-01-01T2045Z.md`.
+
 ## Phase 0 — Truthfulness and menu closure
 
 - Jobs and Host OS Upgrade UI are source complete. Live Kue job listing is verified against the deployed stage (`GET /api/jobs` returned the live `add-route` job in ~0.27 s); Host OS upgrade execution itself was not run on the Debian 13 lab fleet (destructive `upgrade-linux-sw`/`upgrade-from: bionic` job).

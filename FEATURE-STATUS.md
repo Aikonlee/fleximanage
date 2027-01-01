@@ -136,3 +136,12 @@ Monitors probe-statistics display and backend exposure accepted (`P1-3d`/`P1-3e`
 leaving multi-device rollout and authenticated browser render; App Store ntopng
 management install/uninstall live-verified (`P1-4c`); `Host OS Upgrade` is an action
 on `/device-upgrade`, not a separate menu entry.
+
+## 2027-01-01 17:17Z re-verification (no executable package; CI green on HEAD)
+
+- Trusted worktree clean on `dev`; `HEAD == origin/dev == 51fe2e43873da06b811d00fc65bedeec64f64960`; `git diff 1b4d5c4d HEAD -- backend frontend/src` empty; deployed `DevicesService.js` sha256 `ca9120116ced74aae0a1bd76a2b1ea5372544a23516832bf9743f3c90093db88` and `expressserver.js` `b57e3579680be989ec344ae880bd555b4314888da99ab5935ce95691aba2f5a9` equal HEAD file hashes; functional deploy remains `1b4d5c4d`.
+- CI check-runs on `51fe2e43` are queryable via the public GitHub API and all 3 succeeded (`policy` 16:46:28Z, `frontend` 16:46:55Z, `backend` 16:48:38Z); the stored token still returns 401. No code commit was made this run, so no new run was required.
+- Staging active (`MainPID 2673238`, unchanged since 05:32:02Z); `/api/version` 200 local and public (`6.6.0` / device `6.6.7`, upgradeDeadline `2027-01-07T03:33:00.000Z`); effective env only the three false replay/automatic-upgrade flags — all feature gates OFF.
+- Management Mongo: 4/4 devices connected/running/synced; 7 tunnel docs (6 `up` with both conf flags, 0 pending); stale doc `6b36e5a6d8d6ec07f00209e3` present with zero references in all 40 collections (re-verified this run); 0 `qosPolicies`/`vrrps`/`netflowSettings`/`vrfs`/`appDiversions`/`netflowFlows`/`vrfGenerations`/`appDiversionGenerations`.
+- Lab: jump host reachable, `/dev/ttyUSB0` present, `enp4s0` DOWN, all four appliances ping UP; one usable WAN and one LAN per appliance, `enp1s0`/`enp4s0` down carrier 0, `enp2s0`/`enp3s0` DPDK-bound — no second uplink/NAT path; `P1-5`/`P1-6-NAT` hardware-blocked, `P1-6` inherits.
+- Queue 118 logical rows — 115 `done`, 3 `blocked`; no `todo`/`in_progress`/`needs_human_or_lab`; no executable package. `P2-1d` enablement decision not authorized; stale-doc purge held for explicit data-change approval; VRF exports/Packet Traces need separate flexiEdge packages/requests. Overall acceptance remains **PARTIAL / NOT PASS**.

@@ -1,6 +1,6 @@
 # flexiManage feature status
 
-This file is the single source of menu and feature status. Update it with each accepted package, including the revision, evidence and remaining gaps. See the [active development plan](DEVELOPMENT-PLAN.md). This baseline makes no production deployment claim. Latest re-verification 2027-01-01 21:57Z: `HEAD == origin/dev == 45ff12df`, CI 3/3 on `45ff12df` (read 21:5xZ), deployed runtime git blobs equal HEAD, staging active with all gates OFF, Mongo 4/4 devices (each 1 assigned WAN/1 LAN) and 6/6 tunnels `up` plus 1 inactive stale doc with zero references, queue 117 `done` / 3 `blocked`, no executable package (see `docs/run-2027-01-01T2157Z.md`).
+This file is the single source of menu and feature status. Update it with each accepted package, including the revision, evidence and remaining gaps. See the [active development plan](DEVELOPMENT-PLAN.md). This baseline makes no production deployment claim. Latest re-verification 2027-01-01 23:24Z: `HEAD == origin/dev == 238011a2`, CI 3/3 on `238011a2` (22:49Z, docs-only HEAD on `831f63a0`; last functional commit `1b4d5c4d`), deployed runtime hashes equal HEAD, staging active with all gates OFF, Mongo 4/4 devices and 6/6 tunnels `up` plus 1 inactive stale doc with zero references, queue 115 `done` / 3 `blocked` (118 rows parsed programmatically), no executable package (see `docs/run-2027-01-01T2324Z.md`).
 
 ## Baseline and acceptance
 

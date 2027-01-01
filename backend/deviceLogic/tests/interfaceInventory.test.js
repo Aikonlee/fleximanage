@@ -2043,7 +2043,8 @@ describe('interfaceInventory', () => {
     }
   });
 
-  test('DevicesService.devicesIdPUT runs deviceDisconnect/reconfig reset only after commit, and preserves stored _id for PUT rows matched by devId', async () => {
+  const setupWanPut = () => {
+    const labelId = new mongoose.Types.ObjectId();
     const orgId = new mongoose.Types.ObjectId();
     const deviceId = new mongoose.Types.ObjectId();
     const eth0Id = new mongoose.Types.ObjectId();
@@ -2097,7 +2098,7 @@ describe('interfaceInventory', () => {
 
     const updateDeviceInfoMock = jest.fn();
     const deviceDisconnectMock = jest.fn();
-    let abortOnUpdate = true;
+    let abortOnUpdate = false;
 
     const findOneMock = jest.fn(() => makeChainable(() => makePutDoc(dbState)));
     const findOneAndUpdateMock = jest.fn((filter, update) => makeChainable(() => {
@@ -2119,7 +2120,7 @@ describe('interfaceInventory', () => {
         dhcpModel: {}
       }),
       '../../models/tunnels': () => ({ find: () => makeChainable(() => []) }),
-      '../../models/pathlabels': () => ({ find: () => makeChainable(() => []) }),
+      '../../models/pathlabels': () => ({ find: () => makeChainable(() => [{ _id: labelId }]) }),
       '../../models/vrrp': () => ({ aggregate: () => ({ allowDiskUse: async () => [] }) }),
       '../../websocket/Connections': () => () => ({
         devices: { updateDeviceInfo: updateDeviceInfoMock },
@@ -2141,6 +2142,49 @@ describe('interfaceInventory', () => {
     DevicesService.setLocationHeader = jest.fn();
     DevicesService.selectDeviceParams = jest.fn(async (d) => d);
 
+    return {
+      DevicesService,
+      deviceId,
+      orgId,
+      eth0Id,
+      labelId,
+      dbState,
+      deviceDisconnectMock,
+      updateDeviceInfoMock,
+      getStoredDevice: () => dbState,
+      setAbort: value => { abortOnUpdate = value; }
+    };
+  };
+
+  test('devicesIdPUT accepts a WAN path label ID and stores the reference', async () => {
+    const { DevicesService, deviceId, orgId, labelId, dbState, getStoredDevice } = setupWanPut();
+    const put = fields => DevicesService.devicesIdPUT({
+      id: deviceId.toString(),
+      org: orgId.toString(),
+      interfaces: [{ ...dbState.interfaces[0], ...fields }]
+    }, { user: { username: 'admin' }, server: 'localhost' }, {});
+    const id = labelId.toString();
+    expect((await put({ pathlabels: [] })).code).toBe(200);
+    expect((await put({ multilink: { labels: [id] } })).code).toBe(200);
+    expect((await put({ pathlabels: [id] })).code).toBe(200);
+    const stored = new DeviceModel({ interfaces: getStoredDevice().interfaces }).interfaces[0];
+    expect(stored.pathlabels.map(String)).toEqual([id]);
+
+    // Simulate population of the saved reference before generating the agent configuration.
+    const wan = stored.toObject();
+    wan.pathlabels = wan.pathlabels.map(_id => ({ _id, type: 'DIA' }));
+    expect(buildInterfaces([wan], {}, '6.2.0')[0].multilink.labels).toEqual([id]);
+
+    expect((await put({ pathlabels: [{ _id: id }] })).code).toBe(200);
+    expect((await put({ pathlabels: [new mongoose.Types.ObjectId().toString()] })).code).toBe(400);
+  });
+
+  test('DevicesService.devicesIdPUT runs deviceDisconnect/reconfig reset only after commit, and preserves stored _id for PUT rows matched by devId', async () => {
+    const {
+      DevicesService, deviceId, orgId, eth0Id, dbState, deviceDisconnectMock,
+      updateDeviceInfoMock, setAbort, getStoredDevice
+    } = setupWanPut();
+    setAbort(true);
     // B: Aborted/rolled-back transaction must NOT call deviceDisconnect or updateDeviceInfo
     const abortRes = await DevicesService.devicesIdPUT(
       {
@@ -2159,7 +2203,7 @@ describe('interfaceInventory', () => {
 
     // C + B committed: PUT unassigns eth0 while replacing/omitting _id, and sets isApproved:false ->
     // stored _id is preserved on eth0 (keeping true->false transition intact) and post-commit disconnect runs once.
-    abortOnUpdate = false;
+    setAbort(false);
     const spoofedId = new mongoose.Types.ObjectId();
     const okRes = await DevicesService.devicesIdPUT(
       {
@@ -2173,8 +2217,8 @@ describe('interfaceInventory', () => {
       {}
     );
     expect(okRes.code).toBe(200);
-    expect(dbState.interfaces[0]._id.toString()).toBe(eth0Id.toString());
-    expect(dbState.interfaces[0].isAssigned).toBe(false);
+    expect(getStoredDevice().interfaces[0]._id.toString()).toBe(eth0Id.toString());
+    expect(getStoredDevice().interfaces[0].isAssigned).toBe(false);
     expect(updateDeviceInfoMock).toHaveBeenCalledTimes(1);
     expect(deviceDisconnectMock).toHaveBeenCalledTimes(1);
     expect(deviceDisconnectMock).toHaveBeenCalledWith('mach-post-commit');

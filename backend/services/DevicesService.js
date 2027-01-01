@@ -2246,10 +2246,13 @@ class DevicesService {
                 }
               }
               if (Array.isArray(ifc.pathlabels)) {
-                ifc.pathlabels.forEach(pl => {
-                  if (!orgPathLabels.includes(pl._id.toString())) {
+                // The API accepts IDs as well as populated labels. The diff expects _id.
+                ifc.pathlabels = ifc.pathlabels.map(pl => {
+                  const label = typeof pl === 'string' ? { _id: pl } : pl;
+                  if (!orgPathLabels.includes(label?._id?.toString())) {
                     notAllowedPathLabels.push(pl);
                   }
+                  return label;
                 });
               }
             });

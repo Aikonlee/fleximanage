@@ -300,3 +300,16 @@ Record evidence for the model/API, UI, job/agent handling, read-back, persistenc
 - Blocker: immediately after staging the jump host `100.96.0.16` became unreachable (`No route to host`; ping loss from the management VM overlay `100.96.0.23`; `10.42.95.208` also timed out). Canaries A–E could not be dispatched, so the un-canaried staging was rolled back: restored `7595854f…`, restarted the agent (PID 2653350), verified 3 OSPF Full / 3 VXLAN up / both services active; management re-read 4/4 connected/running, 6/6 tunnels `up`, 0 pending.
 - No management code/deploy change; no gate enabled; no ISO; no other device touched; no branch. The `2ff90bcf` code + tests remain on `debian-13/6.6.4` and are the candidate for the next canary.
 - Overall acceptance remains **PARTIAL / NOT PASS**; `P2-5-exports` remains `partial` (code + tests; lab canary blocked by the external jump-host outage). Remaining: (1) re-run the X-1 canary A–E when the jump host is reachable; (2) ISO final23 + tuple promotion + reboot persistence after a passing canary; (3) physical second WAN/NAT topology for `P1-5`/`P1-6-NAT`; (4) Packet Traces explicit placeholder stays.
+
+## 2027-01-02 10:4xZ run note (P2-5-exports runtime canary A/B/C/E pass, D not executable on X-1, clean baseline)
+
+- Preflight: clean worktree on `dev`, `HEAD == origin/dev == fba87164`, CI 3/3 success on `fba87164`; functional deploy `1b4d5c4d`; staging gates OFF.
+- Staging: backup `/root/backup-vrf-exports-20270102T103414Z/backend.py` (`7595854f…`), installed `2ff90bcf` `42a5e05c…`, `flexiwan-router` PID 2653350→2673236, post-restart 3 OSPF Full / 3 VXLAN up (STAGE_OK).
+- Canary A job 1943 gen1 `ok:true`: table 2001 has `192.0.2.0/24 via 192.168.1.2 Ge3/0/0`, table 2000 source, table 0 clean.
+- Canary B job 1945 gen2 `ok:true`: withdrawal, 2001 route removed, 2000 intact.
+- Canary C job 1946 gen3 `ok:false APPLY_FAILED` (missing source route): no mutation, state gen2.
+- Canary D **not executable**: the order's blue member `Ge4 pci:0000:04:00.00` does not exist on X-1 (only Ge2/0/0 and Ge3/0/0; `enp1s0`/`enp4s0` `NO-CARRIER`); blue with `members: []` accepts but cannot own a prefix, so the target-ownership guard is unit-tested only — order/hardware assumption error, not a code failure.
+- Canary E job 1947 gen4 `ok:false APPLY_FAILED` (bogus second VRF `pci:0000:99:00.00`): rolled back to gen2, no orphan in 2001, no table 2002.
+- Clean job 1948 gen5 `ok:true`: only table 0, 3 OSPF Full, 3 VXLAN up, state `{"vrfs":[]}`.
+- Final: 4/4 devices, 6/6 tunnels up, 0 pending; X-1 backend remains staged at `42a5e05c` (final23 candidate), backup `/root/backup-vrf-exports-20270102T103414Z/backend.py` (`7595854f…`); agent PID 2673236; no ISO, no gate, no tuple promotion, no reboot, no other device touched.
+- Overall acceptance remains **PARTIAL / NOT PASS**; `P2-5-exports` remains `partial` (canary A/B/C/E pass, D hardware-limited; ISO/tuple/reboot persistence pending). Remaining: (1) final23 ISO from `2ff90bcf` + X-1 install/reboot persistence; (2) `acceptedBuilds` tuple promotion; (3) only then consider the `vrfEnabled` enablement gate (separate authorization); (4) physical second WAN/NAT topology for `P1-5`/`P1-6-NAT`; (5) Packet Traces explicit placeholder stays.

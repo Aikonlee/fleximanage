@@ -6,7 +6,7 @@
 
 **Latest re-verification (2027-01-02 06:50Z):** queue empty (116 `done` including `SEC-1` + 3 `blocked` on one shared lab-topology blocker); CI 3/3 success on `3a8d1df3`; staging active with all gates OFF; 4/4 devices and 6/6 tunnels `up` plus 1 inactive stale doc; no code/deploy/lab/production-data change; no executable package; overall acceptance remains **PARTIAL / NOT PASS**.
 
-**Latest re-verification (2027-01-02 08:10Z):** queue empty (117 `done` / 3 `blocked`, one shared hardware blocker); no executable package; HEAD == origin/dev == f5a7961c, CI 3/3 success, functional deploy remains 1b4d5c4d, staging active with all gates OFF, Mongo 4/4 / 6 tunnels up / no num 8, jump enp4s0 DOWN; no code/deploy/lab/production-data change. See docs/run-2027-01-02T0810Z.md.
+**Latest re-verification (2027-01-02 08:10Z):** queue empty (117 `done` / 3 `blocked`, one shared hardware blocker); no executable package; HEAD == origin/dev == 9646ae26, CI 3/3 success on 9646ae26, functional deploy remains 1b4d5c4d, staging active with all gates OFF, Mongo 4/4 / 6 tunnels up / no num 8, jump enp4s0 DOWN; no code/deploy/lab/production-data change. See docs/run-2027-01-02T0810Z.md.
 
 **Latest re-verification (2027-01-02 07:20Z):** queue empty (117 `done` / 3 `blocked` parsed, one shared hardware blocker); stale-tunnel purge independently verified (tunnels 6, nums 2–7 `up`, no num 8, 4/4 devices connected/running/synced, 0 gated collections); CI 3/3 success on `6560e2ee`; staging active MainPID 2912268 with all gates OFF; deployed runtime hashes equal `1b4d5c4d`; lab ping/enp4s0 OK, no second WAN; no code/deploy/lab/production-data change; no executable package; overall acceptance remains **PARTIAL / NOT PASS**.
 
